@@ -80,12 +80,22 @@ impl BitmapContainer {
     /// Reject alternate representations and trailing bytes rather than silently
     /// normalizing data whose content hash may already be stored.
     pub fn decode(container_id: ContainerId, bytes: &[u8]) -> Result<Self, BitmapError> {
-        let values = RoaringBitmap::deserialize_from(bytes).map_err(BitmapError::Decode)?;
-        let container = Self::new(container_id, values)?;
+        let container = Self::decode_hashed(container_id, bytes)?;
         if container.encode()? != bytes {
             return Err(BitmapError::NonCanonicalEncoding);
         }
         Ok(container)
+    }
+
+    /// Decode bytes whose leaf hash the caller checks against the trie, skipping
+    /// the re-encode. Only canonical bytes are hashed, so a match also proves
+    /// them canonical.
+    pub(crate) fn decode_hashed(
+        container_id: ContainerId,
+        bytes: &[u8],
+    ) -> Result<Self, BitmapError> {
+        let values = RoaringBitmap::deserialize_from(bytes).map_err(BitmapError::Decode)?;
+        Self::new(container_id, values)
     }
 
     /// The container's ID: the top 48 bits its record IDs share.

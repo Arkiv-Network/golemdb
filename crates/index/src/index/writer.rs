@@ -101,8 +101,9 @@ impl<H: HashProvider> Index<'_, H> {
                 let before = stored
                     .as_ref()
                     .map(|bytes| self.trie.leaf_hash(&path, bytes));
+                // `before` is checked against the root by the trie update.
                 let mut bitmap = match &stored {
-                    Some(bytes) => BitmapContainer::decode(container_id, bytes)?,
+                    Some(bytes) => BitmapContainer::decode_hashed(container_id, bytes)?,
                     None => BitmapContainer::empty(container_id),
                 };
                 let mut dirty = false;
