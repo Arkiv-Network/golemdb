@@ -273,7 +273,7 @@ fn later_commits_are_in_the_future() {
 #[test]
 fn commits_before_the_window_are_outside_history() {
     let dir = tempfile::tempdir().unwrap();
-    let config = OpenConfig::new(genesis())
+    let config = OpenConfig::new(genesis(PricingConfig::zero()))
         .with_mode(OpenMode::CreateNew)
         .with_pruning(PruningConfig::new(1));
     let db = Database::open(dir.path(), &config).unwrap();
