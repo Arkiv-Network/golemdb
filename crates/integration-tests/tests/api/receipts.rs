@@ -47,6 +47,7 @@ fn effects_follow_actual_user_changes_and_failed_patches_are_atomic() {
         assert_eq!(created.result.unwrap(), KEY);
         let details = created.receipt.details;
         assert_eq!(created.receipt.priced_at, Some(head));
+        assert_eq!(created.receipt.evaluated_at, None);
         assert_eq!(created.receipt.cost, 0);
         assert_eq!(created.receipt.ledger.count("write.admission.entry"), 2);
         assert_eq!(created.receipt.ledger.count("write.admission.byte"), 15);
@@ -106,6 +107,7 @@ fn effects_follow_actual_user_changes_and_failed_patches_are_atomic() {
         );
         let before = db.get(ReadTarget::Branch(branch), RecordOp::get(KEY, BUDGET));
         unchanged(&before, Some(head));
+        assert_eq!(before.receipt.evaluated_at, Some(head));
         assert_eq!(before.receipt.ledger.count("read.cell_scan"), 2);
         let before = before.result.unwrap();
         assert_eq!(
@@ -394,19 +396,25 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
         let query = db.query(None, QueryOp::from_filter(filter("color"), BUDGET));
         unchanged(&query, Some(head));
         assert!(query.receipt.ledger.is_empty());
-        assert_eq!(query.result.unwrap().records.len(), 1);
+        let page = query.result.unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.evaluated_at, head);
+        assert_eq!(query.receipt.evaluated_at, Some(page.evaluated_at));
         let count = db.count(None, CountOp::filter(filter("color"), BUDGET));
         unchanged(&count, Some(head));
         assert!(count.receipt.ledger.is_empty());
+        assert_eq!(count.receipt.evaluated_at, Some(head));
         assert_eq!(count.result.unwrap(), 1);
         let invalid = db.query(None, QueryOp::from_filter(filter("bad name"), BUDGET));
         unchanged(&invalid, Some(head));
+        assert_eq!(invalid.receipt.evaluated_at, Some(head));
         assert!(matches!(
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
         ));
         let invalid = db.count(None, CountOp::filter(filter("bad name"), BUDGET));
         unchanged(&invalid, Some(head));
+        assert_eq!(invalid.receipt.evaluated_at, Some(head));
         assert!(matches!(
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
@@ -425,21 +433,26 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
         for requested in [CommitId::GENESIS, CommitId::new(head.get() + 1)] {
             let get = db.get(ReadTarget::Commit(requested), RecordOp::get(KEY, BUDGET));
             unchanged(&get, Some(head));
-            assert!(matches!(
-                get.result,
-                Err(ApiError::CommitUnavailable { .. })
-            ));
+            if requested == CommitId::GENESIS {
+                assert!(matches!(get.result, Err(ApiError::NotFound)));
+                assert_eq!(get.receipt.ledger.count("read.key"), 1);
+            } else {
+                assert!(matches!(get.result, Err(ApiError::CommitInFuture { .. })));
+                assert!(get.receipt.ledger.is_empty());
+            }
             let query = db.query(
                 Some(requested),
                 QueryOp::from_filter(filter("color"), BUDGET),
             );
             unchanged(&query, Some(head));
+            assert_eq!(query.receipt.evaluated_at, None);
             assert!(matches!(
                 query.result,
                 Err(ApiError::CommitUnavailable { .. })
             ));
             let count = db.count(Some(requested), CountOp::filter(filter("color"), BUDGET));
             unchanged(&count, Some(head));
+            assert_eq!(count.receipt.evaluated_at, None);
             assert!(matches!(
                 count.result,
                 Err(ApiError::CommitUnavailable { .. })
@@ -620,6 +633,7 @@ fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
             .expect("reader completes after resuming");
         task.join().unwrap();
         unchanged(&outcome, Some(old_head));
+        assert_eq!(outcome.receipt.evaluated_at, Some(old_head));
         assert_eq!(outcome.result.unwrap(), 1);
         assert!(new_head > old_head);
     }
@@ -641,6 +655,7 @@ fn inability_to_select_a_snapshot_has_no_pricing_commit() {
     ];
     for call in calls {
         unchanged(&call, None);
+        assert_eq!(call.receipt.evaluated_at, None);
         assert!(matches!(call.result, Err(ApiError::Internal { .. })));
     }
 }
