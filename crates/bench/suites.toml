@@ -1,12 +1,55 @@
-[standard]
+# Groups of benchmarks for a benchmark runner. A suite's scenarios run through `just <run> <scenario> <out>
+# <db_dir>` after `just <build>`; without `build` and `run` these are the load benchmark's recipes. Each
+# scenario leaves its numbers in `<out>/summary.json`.
+# `measured_by` lists what defines the measurement: results compare only between commits where it is the
+# same. Without it, that is this whole crate and `just/bench.just`.
+
+[criterion]
+build = "criterion_bench_build"
+run = "criterion_bench"
+scenarios = ["write", "query"]
+time_limit_minutes = 60
+measured_by = ["crates/bench/criterion", "crates/bench/Cargo.toml", "just/bench.just"]
+
+[load-standard]
 scenarios = ["arkiv"]
 time_limit_minutes = 90
 memory_max = "8G"
+measured_by = ["crates/bench/load", "crates/bench/Cargo.toml", "just/bench.just"]
+# In a result comment: metrics too noisy between runs to compare, the ones where more is better, and
+# the numbers it leads with as [label, metric, optionally a metric to divide it by]; where a pattern
+# matches several commits, the last one counts.
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'
+headline = [
+    ["Throughput", 'throughput'],
+    ["Block time, median", 'block p50 at commit \d+'],
+    ["Block time, p99", 'block p99 at commit \d+'],
+    ["Seal time, median", 'seal p50 at commit \d+'],
+    ["Database file", 'file size'],
+    ["Write amplification", 'written per payload byte'],
+    ["Space amplification", 'file size', 'table Cell'],
+]
 
-[large]
+[load-large]
 scenarios = ["arkiv-large"]
 time_limit_minutes = 900
+measured_by = ["crates/bench/load", "crates/bench/Cargo.toml", "just/bench.just"]
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'
+headline = [
+    ["Throughput", 'throughput'],
+    ["Block time, median", 'block p50 at commit \d+'],
+    ["Block time, p99", 'block p99 at commit \d+'],
+    ["Seal time, median", 'seal p50 at commit \d+'],
+    ["Database file", 'file size'],
+    ["Write amplification", 'written per payload byte'],
+    ["Space amplification", 'file size', 'table Cell'],
+]
 
-[smoke]
+[load-smoke]
 scenarios = ["smoke"]
 time_limit_minutes = 5
+measured_by = ["crates/bench/load", "crates/bench/Cargo.toml", "just/bench.just"]
+hide = 'query .* (first|p99) at commit \d+'
+higher_is_better = 'throughput'

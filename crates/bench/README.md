@@ -1,4 +1,10 @@
-# Load benchmarks
+# Benchmarks
+
+The benchmarks that run against the whole database. `criterion/` holds the Criterion suites `write`, `query`
+and `index`: small operations repeated for a precise time, described in `docs/benchmarks.md`. `load/` holds the load
+benchmarks, which the rest of this page is about.
+
+## Load benchmarks
 
 Scenarios that load Golem DB through its public `Api` the way a host does: blocks of creates, updates and
 deletes on a database that grows from empty to hundreds of GiB, with queries run in between. They show what
@@ -10,7 +16,7 @@ just load_bench smoke                     # seconds; results in target/bench-out
 just load_bench arkiv /data/out /data/db  # where the results and the database go
 ```
 
-`<scenario>` is a name under `crates/bench/scenarios` or a path to a `.toml` file; relative paths are taken
+`<scenario>` is a name under `crates/bench/load/scenarios` or a path to a `.toml` file; relative paths are taken
 from the repository root. The database directory is deleted and recreated first. Needs `just` and clang (MDBX's bindings are generated at build time).
 
 ## Results
@@ -48,9 +54,12 @@ query's times. `started_unix_ms` is when the workload started, the zero of `elap
 
 ## Suites
 
-`crates/bench/suites.toml` names groups of scenarios for a benchmark runner, with the memory cap and time limit
-each runs under: `standard` is the default, `large` takes hours. A runner needs only that file,
-`just load_bench_build`, `just load_bench <scenario> <out> <db_dir>`, and the result files above.
+`crates/bench/suites.toml` names groups of benchmarks for a benchmark runner, with the memory cap and time
+limit each runs under and how its results are to be read: `load-standard` and `load-large` (which takes
+hours) are scenarios from here, and `criterion` is the Criterion suites `write` and `query`. A runner needs
+only that file, the suite's recipes (`just load_bench_build` and `just load_bench <scenario> <out> <db_dir>`,
+or `just criterion_bench_build` and `just criterion_bench <suite> <out>`), and `<out>/summary.json`, which
+both kinds of benchmark write in the same format.
 
 While it runs, a scenario prints a line of progress every 30 seconds.
 

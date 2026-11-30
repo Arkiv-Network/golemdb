@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+# The load generator (load/) and the Criterion suites (criterion/, docs/benchmarks.md).
+[[bin]]
+name = "golemdb-bench"
+path = "load/src/main.rs"
+
 [dependencies]
 golemdb-api.workspace = true
 golemdb-storage.workspace = true
@@ -19,3 +24,25 @@ rand_distr = "0.5"
 serde.workspace = true
 serde_json = "1"
 toml = "0.9"
+
+[dev-dependencies]
+golemdb-cells.workspace = true
+golemdb-index.workspace = true
+golemdb-merkle.workspace = true
+criterion.workspace = true
+tempfile = "3"
+
+[[bench]]
+name = "write"
+path = "criterion/write/main.rs"
+harness = false
+
+[[bench]]
+name = "index"
+path = "criterion/index.rs"
+harness = false
+
+[[bench]]
+name = "query"
+path = "criterion/query.rs"
+harness = false

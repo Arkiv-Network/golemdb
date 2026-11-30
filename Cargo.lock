@@ -542,7 +542,11 @@ name = "golemdb-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "criterion",
  "golemdb-api",
+ "golemdb-cells",
+ "golemdb-index",
+ "golemdb-merkle",
  "golemdb-storage",
  "golemdb-storage-mdbx",
  "libmdbx",
@@ -551,6 +555,7 @@ dependencies = [
  "rand_distr",
  "serde",
  "serde_json",
+ "tempfile",
  "toml",
 ]
 
@@ -612,7 +617,6 @@ dependencies = [
 name = "golemdb-integration-tests"
 version = "0.1.0"
 dependencies = [
- "criterion",
  "golemdb-api",
  "golemdb-branch",
  "golemdb-cells",
