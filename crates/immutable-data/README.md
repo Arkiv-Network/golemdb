@@ -26,7 +26,7 @@ Column names retain the cell user-name grammar in genesis configuration.
 | `truncate(segment, from)` | Remove the physical tail `[from, end)`, including later files. |
 | `sync()` | Synchronize pending data, offsets, configurations and directory entries. |
 | `recover(tx, commit)` | Restore physical tails to the supplied durable commit-range snapshot, without changing metadata. |
-| `bind_key(tx, segment, key, ordinal)` | Stage a unique bidirectional binding to an existing physical row. |
+| `bind_key(tx, segment, key, ordinal)` | Stage a bidirectional binding to an existing physical row; a key already bound moves to the new row. |
 | `get_by_key(tx, segment, key, &options)` | Resolve the binding from the supplied transaction and read that ordinal. |
 | `record_commit_range(tx, segment, commit, range)` | Stage one nonempty range contained in that commit's file span. |
 | `rows_of(tx, segment, commit, &options)` | Read the stored ordinal range, or return an empty vector when there is no entry. |

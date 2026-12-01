@@ -304,8 +304,8 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
     }
 
     /// Stage a complete row before or after seal, without writing files or KV.
-    /// Ordinals start at the published segment end and remain provisional. Keys
-    /// are unique against published bindings and this branch's own pending rows.
+    /// Ordinals start at the published segment end and remain provisional. A key
+    /// already bound is rebound to the new row at commit: the newest row wins.
     /// This operation never changes cell checkpoints or BranchInfo::version.
     pub fn immutable_data_append(
         &self,
@@ -325,8 +325,8 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
 
     /// Remove only this branch's pending tail [from_ordinal, staged_end), before
     /// or after seal. The bound must lie between the origin's published end and
-    /// the staged end, inclusive. Removed keys and ordinals become reusable in
-    /// this branch. Live cells, their checkpoints and committed rows are untouched.
+    /// the staged end, inclusive. Removed ordinals become reusable in this
+    /// branch. Live cells, their checkpoints and committed rows are untouched.
     pub fn immutable_data_truncate(
         &self,
         branch_id: BranchId,

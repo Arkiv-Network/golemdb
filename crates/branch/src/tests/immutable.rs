@@ -1,8 +1,9 @@
 use super::*;
 use golemdb_cells::{CellKey, CellNameRef, CellType, CellValue, Width};
 use golemdb_immutable_data::{
-    ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig, ImmutableDataSegment,
-    ImmutableDataStorageError as DataError, metadata,
+    ImmutableDataAddress, ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig,
+    ImmutableDataReadOptions, ImmutableDataSegment, ImmutableDataStorageError as DataError,
+    metadata,
 };
 use golemdb_merkle::Keccak256Hasher;
 use golemdb_storage::{MemoryStore, Table, WriteTransaction, scan_prefix};
@@ -165,10 +166,6 @@ fn staging_is_independent_of_cell_frames_and_remains_editable_after_seal() {
         branches.read(id, |cells| cells.get(&cell)).unwrap(),
         Some(CellValue::from_u64(1))
     );
-    assert!(matches!(
-        branches.immutable_data_append(id, "events", Some(key(1)), row(1)),
-        Err(BranchError::ImmutableData(DataError::AlreadyExists))
-    ));
     let version = branches.branch_info(id).unwrap().version;
     let sealed = branches.seal(id).unwrap();
     assert_eq!(append(&branches, id, 2), 1);
@@ -228,10 +225,6 @@ fn branch_local_reservations_and_lifecycle_release() {
         0
     );
     branches.immutable_data_truncate(a, "events", 0).unwrap();
-    assert!(matches!(
-        branches.immutable_data_append(b, "events", Some(key(1)), row(2)),
-        Err(BranchError::ImmutableData(DataError::AlreadyExists))
-    ));
     assert_eq!(append(&branches, a, 1), 0);
     let held = entry(&branches, a);
     branches.discard(a).unwrap();
@@ -269,12 +262,11 @@ fn branch_local_reservations_and_lifecycle_release() {
 }
 
 #[test]
-fn published_ranges_keys_and_invalid_operations_preserve_pending_rows() {
+fn published_ranges_and_invalid_operations_preserve_pending_rows() {
     let db = store(9);
     let first_ordinal = u32::MAX as u64 + 10;
     let mut tx = db.begin_write().unwrap();
     metadata::record_commit_range(&mut tx, 0, 3, 0..first_ordinal).unwrap();
-    metadata::bind_key(&mut tx, 0, key(1), first_ordinal - 1).unwrap();
     metadata::record_commit_range(&mut tx, 1, 8, 0..4).unwrap();
     tx.commit().unwrap();
     let before = snapshot(&db);
@@ -297,12 +289,6 @@ fn published_ranges_keys_and_invalid_operations_preserve_pending_rows() {
         first_ordinal + 1
     );
     let pending = staging(&branches, id);
-    for key in [key(1), key(2)] {
-        assert!(matches!(
-            branches.immutable_data_append(id, "events", Some(key), row(0)),
-            Err(BranchError::ImmutableData(DataError::AlreadyExists))
-        ));
-    }
     for bad in [
         ImmutableDataRow::default(),
         ImmutableDataRow::new(vec![CellValue::from_str("bad")]),
@@ -375,21 +361,16 @@ fn staging_and_seal_do_not_open_a_writer() {
 }
 
 #[test]
-fn ordinal_overflow_and_corrupt_metadata_do_not_reserve_keys_or_rows() {
+fn ordinal_overflow_does_not_reserve_rows() {
     let db = store(1);
     let mut tx = db.begin_write().unwrap();
     metadata::record_commit_range(&mut tx, 0, 1, 0..u64::MAX).unwrap();
-    metadata::bind_key(&mut tx, 1, key(1), 0).unwrap(); // no corresponding published range
     tx.commit().unwrap();
     let branches = synthetic_metadata_branches(db);
     let id = branches.begin().unwrap();
     assert!(matches!(
         branches.immutable_data_append(id, "events", Some(key(1)), row(1)),
         Err(BranchError::ImmutableData(DataError::Overflow))
-    ));
-    assert!(matches!(
-        branches.immutable_data_append(id, "receipts", Some(key(1)), row(1)),
-        Err(BranchError::ImmutableData(DataError::Corrupt(_)))
     ));
     assert_eq!(staging(&branches, id), ImmutableStaging::default());
     branches
@@ -415,7 +396,6 @@ impl Store for AdvanceOnRead {
         if self.advance.swap(false, Ordering::SeqCst) {
             let mut tx = self.db.begin_write()?;
             metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
-            metadata::bind_key(&mut tx, 0, key(1), 0).unwrap();
             head(&mut tx, 1);
             tx.commit()?;
         }
@@ -427,7 +407,7 @@ impl Store for AdvanceOnRead {
 }
 
 #[test]
-fn head_key_and_first_ordinal_use_the_same_snapshot() {
+fn head_and_first_ordinal_use_the_same_snapshot() {
     let advance = Arc::new(AtomicBool::new(false));
     let branches = Branches::new(
         AdvanceOnRead {
@@ -452,7 +432,7 @@ fn head_key_and_first_ordinal_use_the_same_snapshot() {
 }
 
 #[test]
-fn concurrent_appends_share_reservations_and_allocate_distinct_ordinals() {
+fn concurrent_appends_allocate_distinct_ordinals() {
     let branches = Branches::new(
         store(0),
         Keccak256Hasher,
@@ -461,42 +441,33 @@ fn concurrent_appends_share_reservations_and_allocate_distinct_ordinals() {
     )
     .unwrap();
     let id = branches.begin().unwrap();
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    let workers: Vec<_> = (0..2)
+    let workers = 2;
+    let rows_per_worker = 9;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
+    let handles: Vec<_> = (0..workers)
         .map(|_| {
             let branches = branches.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                let keyed = branches.immutable_data_append(id, "events", Some(key(1)), row(1));
-                let ordinals: Vec<_> = (0..8)
+                // Every worker reuses the same key on its first row.
+                (0..rows_per_worker)
                     .map(|i| {
                         branches
-                            .immutable_data_append(id, "events", None, row(i))
+                            .immutable_data_append(id, "events", (i == 0).then(|| key(1)), row(i))
                             .unwrap()
                     })
-                    .collect();
-                (keyed, ordinals)
+                    .collect::<Vec<_>>()
             })
         })
         .collect();
-    let mut ordinals = Vec::new();
-    let mut successes = 0;
-    for worker in workers {
-        let (keyed, unkeyed) = worker.join().unwrap();
-        match keyed {
-            Ok(ordinal) => {
-                ordinals.push(ordinal);
-                successes += 1;
-            }
-            Err(BranchError::ImmutableData(DataError::AlreadyExists)) => (),
-            other => panic!("unexpected result: {other:?}"),
-        }
-        ordinals.extend(unkeyed);
-    }
-    assert_eq!(successes, 1);
+    let mut ordinals: Vec<_> = handles
+        .into_iter()
+        .flat_map(|handle| handle.join().unwrap())
+        .collect();
     ordinals.sort_unstable();
-    assert_eq!(ordinals, (0..17).collect::<Vec<_>>());
+    let total = workers as u64 * rows_per_worker;
+    assert_eq!(ordinals, (0..total).collect::<Vec<_>>());
 }
 
 struct FailMetadata {
@@ -513,11 +484,6 @@ impl<T: ReadTransaction> ReadTransaction for MetadataRead<T> {
     where
         Self: 'a;
     fn get(&self, table: Table, key: &[u8]) -> golemdb_storage::Result<Option<Vec<u8>>> {
-        if table == metadata::KEYS && self.fail.load(Ordering::SeqCst) {
-            return Err(golemdb_storage::StorageError::Backend(
-                "injected key read failure".into(),
-            ));
-        }
         self.inner.get(table, key)
     }
     fn cursor(&self, table: Table, key: &[u8]) -> golemdb_storage::Result<Self::Cursor<'_>> {
@@ -535,11 +501,6 @@ impl<T: ReadTransaction> ReadTransaction for MetadataRead<T> {
         key: &[u8],
         inspect: impl FnOnce(Option<&[u8]>) -> Output,
     ) -> golemdb_storage::Result<Output> {
-        if table == metadata::KEYS && self.fail.load(Ordering::SeqCst) {
-            return Err(golemdb_storage::StorageError::Backend(
-                "injected key read failure".into(),
-            ));
-        }
         self.inner.with_value(table, key, inspect)
     }
 }
@@ -558,7 +519,7 @@ impl Store for FailMetadata {
 }
 
 #[test]
-fn metadata_read_errors_leave_rows_keys_and_ordinals_retryable() {
+fn metadata_read_errors_leave_rows_and_ordinals_retryable() {
     let fail = Arc::new(AtomicBool::new(false));
     let branches = Branches::new(
         FailMetadata {
@@ -574,12 +535,10 @@ fn metadata_read_errors_leave_rows_keys_and_ordinals_retryable() {
     assert_eq!(append(&branches, id, 1), 0);
     let before = staging(&branches, id);
     fail.store(true, Ordering::SeqCst);
-    for segment in ["events", "receipts"] {
-        assert!(matches!(
-            branches.immutable_data_append(id, segment, Some(key(2)), row(2)),
-            Err(BranchError::ImmutableData(DataError::Store(_)))
-        ));
-    }
+    assert!(matches!(
+        branches.immutable_data_append(id, "receipts", Some(key(2)), row(2)),
+        Err(BranchError::ImmutableData(DataError::Store(_)))
+    ));
     assert!(matches!(
         branches.immutable_data_truncate(id, "receipts", 0),
         Err(BranchError::ImmutableData(DataError::Store(_)))
@@ -592,5 +551,45 @@ fn metadata_read_errors_leave_rows_keys_and_ordinals_retryable() {
             .immutable_data_append(id, "receipts", Some(key(2)), row(2))
             .unwrap(),
         0
+    );
+}
+
+#[test]
+fn newest_row_wins_a_reused_key() {
+    let db = store(0);
+    let storage = ImmutableDataStorage::in_memory(config(), [7; 32]).unwrap();
+    let reader = storage.reader();
+    let branches = Branches::new(db.clone(), Keccak256Hasher, Some(storage), None).unwrap();
+    let id = branches.begin().unwrap();
+    assert_eq!(append(&branches, id, 1), 0);
+    branches.commit(id).unwrap();
+    let id = branches.begin().unwrap();
+    assert_eq!(append(&branches, id, 1), 1);
+    assert_eq!(
+        branches
+            .immutable_data_append(id, "events", Some(key(1)), row(2))
+            .unwrap(),
+        2
+    );
+    let head = branches.commit(id).unwrap().get();
+    let tx = db.begin_read().unwrap();
+    let get = |address| {
+        reader
+            .get(
+                &tx,
+                head,
+                "events",
+                address,
+                &ImmutableDataReadOptions::all(),
+            )
+            .unwrap()
+    };
+    assert_eq!(get(ImmutableDataAddress::Key(key(1))), row(2));
+    assert_eq!(get(ImmutableDataAddress::Ordinal(0)), row(1));
+    assert_eq!(
+        (0..3)
+            .map(|ordinal| metadata::key_for_ordinal(&tx, 0, ordinal).unwrap())
+            .collect::<Vec<_>>(),
+        [None, None, Some(key(1))]
     );
 }

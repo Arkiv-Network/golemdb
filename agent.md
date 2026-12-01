@@ -535,9 +535,9 @@ removes only the branch's pending suffix. Both work before/after seal, leave sea
 roots unchanged, and do not affect cell checkpoints, rollback or branch version.
 Each batch’s `first_ordinal` is resolved lazily using `metadata::end_ordinal_at` from the
 latest published range at/before origin in the same snapshot as the head check.
-Key uniqueness covers committed bindings and that branch's own batch; competing
-branches may reserve the same key/ordinal. Discard/stale invalidation release rows
-and keys. Errors leave staging unchanged. No files or KV metadata are written.
+A key already bound, published or staged, is rebound to the newest row at commit;
+competing branches may reserve the same ordinal. Discard/stale invalidation release
+rows. Errors leave staging unchanged. No files or KV metadata are written.
 
 The constructor owns the supplied storage and recovers under a store writer
 before use.
