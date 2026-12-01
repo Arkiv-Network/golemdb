@@ -25,7 +25,7 @@ Column names retain the cell user-name grammar in genesis configuration.
 | `end_ordinal(segment)` | Report the next physical ordinal, including successful buffered appends; zero when empty. |
 | `truncate(segment, from)` | Remove the physical tail `[from, end)`, including later files. |
 | `sync()` | Synchronize pending data, offsets, configurations and directory entries. |
-| `recover(tx, commit)` | Restore physical tails to the supplied durable commit-range snapshot, without changing metadata. |
+| `recover(tx, commit, floor)` | Restore physical tails to the supplied durable commit-range snapshot, without changing metadata (see Recovery). |
 | `bind_key(tx, segment, key, ordinal)` | Stage a bidirectional binding to an existing physical row; a key already bound moves to the new row. |
 | `get_by_key(tx, segment, key, &options)` | Resolve the binding from the supplied transaction and read that ordinal. |
 | `record_commit_range(tx, segment, commit, range)` | Stage one nonempty range contained in that commit's file span. |
@@ -174,26 +174,34 @@ until recovery drops it and restores the published prefix.
 ## Recovery
 
 `open` acquires directory ownership; it cannot recover without a published KV
-snapshot. The branch constructor calls `recover(tx, published_commit)` under a
-store writer before allowing access. Direct callers must exclude other publishers
-and supply an authoritative snapshot; recovery waits for file readers internally.
-Recovery does not inspect or
-write `Superblock/head` and never changes key/range metadata.
+snapshot. The branch constructor calls `recover(tx, published_commit, floor)`,
+with the history floor, under a store writer before allowing access. Direct
+callers must exclude other publishers and supply an authoritative snapshot;
+recovery waits for file readers internally. Recovery does not inspect or write
+`Superblock/head` and never changes key/range metadata.
+
+Rows of commits before `floor` may be pruned. Files wholly before it are
+deleted, except each segment's newest, which records the published end. Pruning
+must remove ranges oldest first and keep each segment's last range before the
+floor, where the remaining ordinals start; otherwise recovery reports a gap or
+restarts ordinals at 0. The floor must never decrease: deleted files cannot be
+recovered.
 
 Recovery scans ranges once per segment, checks contiguous ordinals and rejects
 future entries, then groups them by file span. Required file identities, row counts
-and prefix boundaries must cover all published rows. Missing committed data is an
-error. Buffered writers are dropped before any trimming. Recovery trims offsets
-and syncs them first, then trims and syncs data, and finally lets NippyJar reduce
-the configuration's row count to the validated prefix. Wholly unpublished files
-and incomplete creation companions are removed; directory changes are synced.
+and prefix boundaries must cover all published rows in kept spans. Missing
+committed data is an error. Buffered writers are dropped before any trimming.
+Recovery trims offsets and syncs them first, then trims and syncs data, and
+finally lets NippyJar reduce the configuration's row count to the validated
+prefix. Wholly unpublished files and incomplete creation companions are removed;
+directory changes are synced.
 
 The pinned NippyJar version syncs data and offsets before atomically replacing its
 configuration through a synced temporary file and rename. Thus an interrupted
 append retains a configuration covering at least the published prefix. Recovery
 needs no additional journal and is repeatable after interruption. This assumes
 durable KV commits and filesystem sync/atomic-rename guarantees; it is not a full
-payload corruption audit. Retention will need to preserve recovery boundaries.
+payload corruption audit.
 
 The directory has a single owner enforced by an OS lock shared by the writer and
 reader handles. Mappings do not escape individual calls. Independent branch staging is implemented in `golemdb-branch`.

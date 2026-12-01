@@ -102,6 +102,12 @@ impl Pruner {
         history::validate(tx, head, min_retention)
     }
 
+    /// The history floor in this snapshot: reads before it are refused. 0 until
+    /// something is pruned; it never decreases.
+    pub fn history_floor(tx: &impl ReadTransaction, head: u64) -> Result<u64> {
+        history::read_floor(tx, head)
+    }
+
     /// Validate a historical target using this snapshot's head and history metadata.
     /// The supported interval respects both the configured window and earlier
     /// cleanup. Disabling pruning cannot restore history already removed.
