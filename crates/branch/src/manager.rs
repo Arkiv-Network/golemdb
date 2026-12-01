@@ -140,7 +140,9 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
     /// Only this manager and its clones may publish head or immutable metadata
     /// while it owns immutable storage. The store must provide durable commit
     /// and authoritative snapshots after commit errors.
-    /// A missing, malformed or unreadable head is rejected before recovery.
+    /// A missing, malformed or unreadable head is rejected before recovery, and
+    /// with immutable storage, a history floor that is missing, malformed or
+    /// above the head.
     /// `pruning` prunes inside every commit with these settings; `None` disables it.
     pub fn new(
         store: S,
@@ -165,7 +167,9 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
             let segments = ImmutableSegments::new(storage.config().clone())?;
             // Exclude publishers while recovering against an authoritative snapshot.
             let tx = inner.store.begin_write()?;
-            storage.recover(&tx, read_head(&tx)?.get())?;
+            let head = read_head(&tx)?.get();
+            // Immutable rows follow the history floor; those of commits before it may be pruned.
+            storage.recover(&tx, head, Pruner::history_floor(&tx, head)?)?;
             drop(tx);
             inner.immutable_segments = segments;
             inner.immutable_writer = Some(Mutex::new(ImmutableWriter {

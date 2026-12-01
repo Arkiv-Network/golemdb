@@ -201,7 +201,9 @@ pub(crate) fn publish(
                     }
                     Ok(true)
                 } else if actual == before {
-                    storage.recover(&tx, before.commit_id.get())?;
+                    let head = before.commit_id.get();
+                    // Immutable rows follow the history floor; those of commits before it may be pruned.
+                    storage.recover(&tx, head, Pruner::history_floor(&tx, head)?)?;
                     Ok(false)
                 } else {
                     Err(BranchError::RecoveryRequired)
