@@ -197,7 +197,8 @@ impl ImmutableDataStorage {
     }
 
     /// Stage a segment-scoped key binding in the caller's transaction. The row
-    /// must already exist physically. Abort the transaction on any mutation error.
+    /// must already exist physically. A key already bound moves to this row.
+    /// Abort the transaction on any mutation error.
     pub fn bind_key(
         &self,
         tx: &mut impl WriteTransaction,

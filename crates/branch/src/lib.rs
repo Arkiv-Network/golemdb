@@ -141,11 +141,11 @@
 //! returning a provisional segment ordinal. Its first staged ordinal is the ending ordinal from
 //! the latest published commit range at or before the branch origin, resolved
 //! lazily in the same snapshot as the head check. Empty commit gaps need no entries.
-//! Published keys and this branch's pending keys cannot be reused. Separate
-//! competing branches may stage the same key/ordinal; losing branches become stale.
+//! A key already bound, published or staged, moves to the newest row at commit.
+//! Separate competing branches may stage the same ordinal; losing branches become stale.
 //!
 //! [`Branches::immutable_data_truncate`] removes a staged suffix and releases its
-//! keys and ordinals. Both operations work before and after seal, leave the sealed
+//! ordinals. Both operations work before and after seal, leave the sealed
 //! roots unchanged, and never participate in cell checkpoints, rollback, or version
 //! accounting. Errors leave the pending batch unchanged. Discard and stale-handle
 //! invalidation release the batch with the rest of the branch state.

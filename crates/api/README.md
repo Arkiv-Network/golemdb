@@ -606,15 +606,16 @@ The API re-exports the immutable-data types and cell codecs:
 | --- | --- |
 | `immutable_data_schema(segment)` | Return the declared column names and types. |
 | `immutable_data_append(branch, segment, key, row)` | Stage a complete typed row and return its provisional `u64` ordinal. |
-| `immutable_data_truncate(branch, segment, from_ordinal)` | Remove only the branch's staged suffix, releasing its keys and ordinals. |
+| `immutable_data_truncate(branch, segment, from_ordinal)` | Remove only the branch's staged suffix, releasing its ordinals. |
 | `immutable_data_get(segment, address, &options)` | Read a committed row by ordinal or optional 32-byte key. |
 | `immutable_data_rows_of(segment, commit, &options)` | Read that commit's rows in append order; an existing empty commit returns no rows. |
 
 Append and truncate work before and after seal, independently of live-state
 checkpoints and rollback. Files are appended and synced during commit; MDBX then
 publishes live state, key bindings, commit ranges and head atomically. Losing and
-discarded branches publish no rows. Keys are unique per segment; duplicate keys
-return `AlreadyExists`. Cell size limits do not constrain immutable payloads.
+discarded branches publish no rows. A key is bound to the newest row appended
+with it; older rows stay readable by ordinal. Cell size limits do not constrain
+immutable payloads.
 
 Reads use one published snapshot. `ImmutableDataReadOptions::all()` selects every
 column; `columns(["hash", "height"])` selects named columns in caller order.
