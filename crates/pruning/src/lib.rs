@@ -109,6 +109,16 @@ impl Pruner {
         history::read_floor(tx, head)
     }
 
+    /// The earliest commit reads may target in this snapshot: the later of the
+    /// window's start and the history floor.
+    pub fn earliest(
+        tx: &impl ReadTransaction,
+        head: u64,
+        config: Option<PruningConfig>,
+    ) -> Result<u64> {
+        history::earliest(tx, head, config)
+    }
+
     /// Validate a historical target using this snapshot's head and history metadata.
     /// The supported interval respects both the configured window and earlier
     /// cleanup. Disabling pruning cannot restore history already removed.

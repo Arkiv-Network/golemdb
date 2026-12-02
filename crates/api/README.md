@@ -621,7 +621,8 @@ Reads use one published snapshot. `ImmutableDataReadOptions::all()` selects ever
 column; `columns(["hash", "height"])` selects named columns in caller order.
 Explicitly empty, duplicate or unknown projections return `InvalidArgument`.
 Unknown segments and absent rows return `NotFound`; future commits return
-`CommitUnavailable`. Read rows own their values and layout metadata. Use
+`CommitUnavailable`; pruned rows return `Pruned` by ordinal or commit and
+`NotFound` by key. Read rows own their values and layout metadata. Use
 `row.get::<T>("column")` for checked native conversion, `value` for borrowed cell
 access, or `iter` for named values. Schema types remain exact when projecting.
 Row equality compares typed values in order, ignoring column names, schema and

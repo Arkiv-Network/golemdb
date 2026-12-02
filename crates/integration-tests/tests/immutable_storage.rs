@@ -64,6 +64,7 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
                             .get(
                                 &tx,
                                 commit + 100,
+                                0,
                                 "events",
                                 address,
                                 &ImmutableDataReadOptions::all()
@@ -81,6 +82,7 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
                     reader.get(
                         &tx,
                         commit + 100,
+                        0,
                         "events",
                         address,
                         &ImmutableDataReadOptions::all()
@@ -263,6 +265,7 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
         reader.get(
             &store.begin_read().unwrap(),
             3,
+            0,
             "events",
             golemdb_immutable_data::ImmutableDataAddress::Ordinal(1),
             &ImmutableDataReadOptions::all()

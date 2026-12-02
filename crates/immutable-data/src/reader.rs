@@ -9,7 +9,10 @@ use std::sync::Arc;
 /// Committed reads independent of the append writer. Supply one published KV
 /// snapshot and its commit number for each call; this crate never reads head.
 /// Values own their bytes and no file mappings escape a call. Clones keep the
-/// directory owned until the last writer/reader is dropped. Retention is deferred.
+/// directory owned until the last writer/reader is dropped. Rows of commits
+/// before the caller's `earliest` are pruned: reads of them return `Pruned`, and
+/// a key bound to one returns `NotFound`. `earliest` must be at least the floor
+/// given to recovery, whose deleted files would otherwise read as corrupt.
 #[derive(Clone)]
 pub struct ImmutableDataReader {
     pub(crate) catalogue: Arc<Catalogue>,
@@ -22,10 +25,12 @@ impl ImmutableDataReader {
 
     /// Read a row visible in `tx` at `published_commit`. These must describe the
     /// same published snapshot, not an uncommitted writer or separately read head.
+    /// Rows of commits before `earliest` are pruned.
     pub fn get(
         &self,
         tx: &impl ReadTransaction,
         published_commit: u64,
+        earliest: u64,
         segment: &str,
         address: ImmutableDataAddress,
         options: &ImmutableDataReadOptions,
@@ -50,6 +55,16 @@ impl ImmutableDataReader {
                 ordinal
             }
         };
+        let first_kept = match earliest.checked_sub(1) {
+            Some(before) => metadata::end_ordinal_at(tx, segment.id, before)?,
+            None => 0,
+        };
+        if ordinal < first_kept {
+            return Err(match address {
+                ImmutableDataAddress::Ordinal(_) => Error::Pruned,
+                ImmutableDataAddress::Key(_) => Error::NotFound,
+            });
+        }
         let shard_start_commit = metadata::shard_start_for_ordinal(
             tx,
             segment.id,
@@ -74,10 +89,12 @@ impl ImmutableDataReader {
 
     /// Read a commit's nonempty batch, or an empty vector when it appended no
     /// rows. `published_commit` must come from the same published snapshot `tx`.
+    /// Commits before `earliest` are pruned.
     pub fn rows_of(
         &self,
         tx: &impl ReadTransaction,
         published_commit: u64,
+        earliest: u64,
         segment: &str,
         commit: u64,
         options: &ImmutableDataReadOptions,
@@ -89,6 +106,9 @@ impl ImmutableDataReader {
                 requested: commit,
                 published: published_commit,
             });
+        }
+        if commit < earliest {
+            return Err(Error::Pruned);
         }
         let Some(range) = metadata::commit_range(tx, segment.id, commit)? else {
             return Ok(vec![]);

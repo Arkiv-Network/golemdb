@@ -121,7 +121,9 @@ pub fn commit_range(
 /// Exclusive end from the latest recorded range at or before `commit`, or zero
 /// if this segment has no such range. The caller supplies a published snapshot
 /// and verifies commit visibility. No files or database head are consulted.
-/// Retention must preserve this allocation boundary; pruning is not implemented.
+/// Pruning keeps each segment's last range before its floor, so this boundary
+/// survives for commits from just before the floor on; readers and recovery
+/// depend on it. Older ranges may be pruned.
 pub fn end_ordinal_at(tx: &impl ReadTransaction, segment: u32, commit: u64) -> StorageResult<u64> {
     Ok(last_range_at(tx, segment, commit)?.map_or(0, |(_, range)| range.end))
 }
@@ -169,8 +171,9 @@ pub(crate) fn shard_start_for_ordinal(
             Some(before) => last_range_at(tx, segment, before)?,
             None => None,
         };
-        // Ordinals are contiguous across shards. Retention must preserve this
-        // boundary (or its equivalent) before older metadata can be pruned.
+        // Ordinals are contiguous across shards. If pruning swept the previous
+        // shard's ranges this falls back to 0; only refused ordinals lie below
+        // the first kept one.
         let first_ordinal = previous_last_batch
             .as_ref()
             .map_or(0, |(_, range)| range.end);

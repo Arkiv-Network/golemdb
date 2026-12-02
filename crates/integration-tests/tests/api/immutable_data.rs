@@ -539,3 +539,39 @@ fn committed_reads_use_head_and_metadata_from_one_snapshot() {
         );
     }
 }
+
+#[test]
+fn reads_before_the_pruning_window_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        OpenConfig::new(genesis(HashAlgorithm::Keccak256)).with_pruning(PruningConfig::new(1));
+    let db = Database::open(dir.path(), &config).unwrap();
+    for n in 1..=3 {
+        let id = db.begin().unwrap();
+        db.immutable_data_append(id, "events", Some(key(n)), row(n))
+            .unwrap();
+        db.commit(id).unwrap();
+    }
+    // Head 3 with a window of 1 serves commits 2 and 3; commit 1 appended row 0.
+    assert!(matches!(
+        db.immutable_data_get("events", ordinal(0), &all()),
+        Err(ApiError::Pruned)
+    ));
+    assert!(matches!(
+        db.immutable_data_get("events", ImmutableDataAddress::Key(key(1)), &all()),
+        Err(ApiError::NotFound)
+    ));
+    assert!(matches!(
+        db.immutable_data_rows_of("events", CommitId::new(1), &all()),
+        Err(ApiError::Pruned)
+    ));
+    assert_row(
+        db.immutable_data_get("events", ordinal(1), &all()).unwrap(),
+        2,
+    );
+    assert_eq!(
+        db.immutable_data_rows_of("events", CommitId::new(2), &all())
+            .unwrap(),
+        [row(2)]
+    );
+}

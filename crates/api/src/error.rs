@@ -64,6 +64,8 @@ pub enum ApiError {
     },
     #[error("invalid history metadata: {reason}")]
     InvalidHistoryMetadata { reason: &'static str },
+    #[error("requested data is pruned")]
+    Pruned,
     #[error("internal database error")]
     Internal {
         #[source]
@@ -242,7 +244,7 @@ impl From<ImmutableDataStorageError> for ApiError {
     fn from(error: ImmutableDataStorageError) -> Self {
         match error {
             ImmutableDataStorageError::NotFound => Self::NotFound,
-            ImmutableDataStorageError::AlreadyExists => Self::AlreadyExists,
+            ImmutableDataStorageError::Pruned => Self::Pruned,
             ImmutableDataStorageError::CommitUnavailable {
                 requested,
                 published,
