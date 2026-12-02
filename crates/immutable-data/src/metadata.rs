@@ -1,8 +1,8 @@
 //! Uncommitted-to-the-root metadata. Callers own publication and must abort their
 //! transaction on mutation errors. These helpers never inspect the database head.
 use crate::{ImmutableDataKey, ImmutableDataStorageError as Error, StorageResult};
-use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction};
-use std::ops::Range;
+use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction, scan};
+use std::ops::{Bound, Range};
 
 pub const KEYS: Table = Table("ImmutableDataKeys");
 pub const COMMIT_RANGES: Table = Table("ImmutableDataCommitRanges");
@@ -56,11 +56,8 @@ pub fn key_for_ordinal(
     let Some(bytes) = tx.get(KEYS, &reverse(segment, ordinal))? else {
         return Ok(None);
     };
-    let key = ImmutableDataKey(
-        bytes
-            .try_into()
-            .map_err(|_| Error::Corrupt("invalid reverse binding"))?,
-    );
+    let key = ImmutableDataKey::try_from(bytes.as_slice())
+        .map_err(|_| Error::Corrupt("invalid reverse binding"))?;
     if ordinal_for_key(tx, segment, key)? != Some(ordinal) {
         return Err(Error::Corrupt("reverse binding has no matching key"));
     }
@@ -85,6 +82,55 @@ pub fn bind_key(
     tx.put(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
     tx.insert(KEYS, &reverse(segment, ordinal), &key.0)?;
     Ok(())
+}
+
+/// Delete a segment's key bindings below the first ordinal kept by `floor`
+/// and its ranges before the last range before `floor`, oldest first, at most
+/// `max_rows` rows. The last range stays, as recovery and reads start from it.
+/// Returns the number of rows deleted.
+pub fn prune(
+    tx: &mut impl WriteTransaction,
+    segment: u32,
+    floor: u64,
+    max_rows: usize,
+) -> StorageResult<usize> {
+    let Some(before) = floor.checked_sub(1) else {
+        return Ok(0);
+    };
+    let Some((last, kept)) = last_range_at(tx, segment, before)? else {
+        return Ok(0);
+    };
+    let bindings = scan(
+        tx,
+        KEYS,
+        Bound::Included(reverse(segment, 0)),
+        Bound::Excluded(reverse(segment, kept.end)),
+    )?
+    .take(max_rows / 2)
+    .map(|row| {
+        let (reverse_key, key) = row?;
+        let key = ImmutableDataKey::try_from(key.as_slice())
+            .map_err(|_| Error::Corrupt("invalid reverse binding"))?;
+        Ok((forward(segment, key), reverse_key))
+    })
+    .collect::<StorageResult<Vec<_>>>()?;
+    let ranges = scan(
+        tx,
+        COMMIT_RANGES,
+        Bound::Included(range_key(segment, 0)),
+        Bound::Excluded(range_key(segment, last)),
+    )?
+    .take(max_rows - 2 * bindings.len())
+    .map(|row| row.map(|(key, _)| key))
+    .collect::<golemdb_storage::Result<Vec<_>>>()?;
+    for (forward_key, reverse_key) in &bindings {
+        tx.delete(KEYS, forward_key)?;
+        tx.delete(KEYS, reverse_key)?;
+    }
+    for key in &ranges {
+        tx.delete(COMMIT_RANGES, key)?;
+    }
+    Ok(2 * bindings.len() + ranges.len())
 }
 
 /// Insert one nonempty range; empty batches should not call this helper. File

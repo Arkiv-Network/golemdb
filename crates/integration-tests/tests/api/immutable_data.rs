@@ -575,3 +575,57 @@ fn reads_before_the_pruning_window_are_refused() {
         [row(2)]
     );
 }
+
+#[test]
+fn publication_prunes_metadata_before_the_history_floor() {
+    use golemdb_immutable_data::metadata;
+    use golemdb_pruning::{MAX_WAIT_COMMITS, Pruner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new();
+    let config = OpenConfig::new(genesis(HashAlgorithm::Keccak256))
+        .with_immutable_data_directory(dir.path())
+        .with_pruning(PruningConfig::new(1));
+    let db = Database::from_store(store.clone(), &config).unwrap();
+    // Every commit adds history, so the history sweep moves the floor once the
+    // oldest due row has waited MAX_WAIT_COMMITS commits.
+    let head = MAX_WAIT_COMMITS + 3;
+    for n in 1..=head {
+        let id = db.begin().unwrap();
+        db.immutable_data_append(id, "events", Some(key(n as u8)), row(n as u8))
+            .unwrap();
+        db.commit(id).unwrap();
+    }
+    let tx = store.begin_read().unwrap();
+    let floor = Pruner::history_floor(&tx, head).unwrap();
+    assert!(floor > 2, "{floor}");
+    // Commit n appended row n - 1. The last range before the floor stays.
+    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);
+    assert_eq!(
+        metadata::commit_range(&tx, 0, floor - 1).unwrap(),
+        Some(floor - 2..floor - 1)
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, 0, key(floor as u8 - 1)).unwrap(),
+        None
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, 0, key(floor as u8)).unwrap(),
+        Some(floor - 1)
+    );
+    drop(tx);
+    drop(db);
+    // Reopening recovers from the pruned metadata and deletes commit 1's file.
+    let db = Database::from_store(store, &config).unwrap();
+    assert!(!dir.path().join("segment-events-0-2.jar").exists());
+    assert!(matches!(
+        db.immutable_data_get("events", ordinal(0), &all()),
+        Err(ApiError::Pruned)
+    ));
+    assert_row(
+        db.immutable_data_get("events", ordinal(head - 1), &all())
+            .unwrap(),
+        head as u8,
+    );
+}

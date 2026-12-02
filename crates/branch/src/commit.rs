@@ -6,7 +6,7 @@ use std::{
 
 use golemdb_immutable_data::{ImmutableDataStorageError as DataError, metadata};
 use golemdb_merkle::HashProvider;
-use golemdb_pruning::Pruner;
+use golemdb_pruning::{MAX_BATCH_ROWS, Pruner};
 use golemdb_storage::{Store, WriteTransaction};
 
 use crate::{
@@ -94,6 +94,21 @@ pub(crate) fn stage(
     Ok(())
 }
 
+/// Prune immutable metadata of commits before the history floor, after the
+/// history sweep has moved it. Each segment has its own MAX_BATCH_ROWS budget,
+/// like each history table.
+fn prune_immutable(
+    tx: &mut impl WriteTransaction,
+    head: u64,
+    segments: &ImmutableSegments,
+) -> Result<()> {
+    let floor = Pruner::history_floor(tx, head)?;
+    for segment in segments.ids() {
+        metadata::prune(tx, segment, floor, MAX_BATCH_ROWS)?;
+    }
+    Ok(())
+}
+
 /// Called with the immutable writer lock held through outcome resolution
 /// and rollback. Committed readers use their own handles and never take this lock.
 #[allow(clippy::too_many_arguments)]
@@ -120,6 +135,9 @@ pub(crate) fn publish(
     let mut attempted_commit = false;
     let outcome = (|| -> Result<()> {
         crate::commit::stage(&mut tx, origin, sealed, hasher, pruner)?;
+        if pruner.is_some() {
+            prune_immutable(&mut tx, sealed.commit_id.get(), segments)?;
+        }
         let started = Instant::now();
         for (id, batch) in staged.batches() {
             let name = segments.by_id(id).schema.name();

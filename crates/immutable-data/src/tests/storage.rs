@@ -954,15 +954,16 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
     // Each step appends rows at a commit; the shard span is 4 commits.
     let steps = [(1, 2), (2, 1), (5, 1), (9, 1)];
     let head = 9;
-    // (floor, kept shard starts, swept commits); a sweep keeps the last range
-    // before the floor.
-    let cases: [(u64, &[u64], &[u64]); 4] = [
-        (3, &[0, 4, 8], &[1]),
-        (9, &[8], &[]),
-        (9, &[8], &[1, 2]),
-        (13, &[8], &[1, 2, 5]),
+    // (floor, kept shard starts, whether metadata was pruned first). Pruning
+    // removes the ranges before the last one before the floor: commit 1 for
+    // floor 3, commits 1 and 2 for floor 9, commits 1, 2 and 5 for floor 13.
+    let cases: [(u64, &[u64], bool); 4] = [
+        (3, &[0, 4, 8], true),
+        (9, &[8], false),
+        (9, &[8], true),
+        (13, &[8], true),
     ];
-    for (floor, kept, swept) in cases {
+    for (floor, kept, pruned) in cases {
         let dir = tempfile::tempdir().unwrap();
         let db = MemoryStore::new();
         let mut storage =
@@ -983,9 +984,8 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
                 .unwrap();
         }
         storage.sync().unwrap();
-        for &commit in swept {
-            tx.delete(metadata::COMMIT_RANGES, &metadata::range_key(0, commit))
-                .unwrap();
+        if pruned {
+            metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
         }
         tx.commit().unwrap();
         drop(storage);
@@ -1000,18 +1000,18 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
             assert_eq!(
                 path(dir.path(), start).exists(),
                 kept.contains(&start),
-                "{floor} {swept:?}"
+                "{floor} {pruned}"
             );
         }
         assert_eq!(
             storage.end_ordinal("events_v1").unwrap(),
             end,
-            "{floor} {swept:?}"
+            "{floor} {pruned}"
         );
         // Every row of a kept file survives, including its swept prefix.
         for &(commit, ordinal) in &appended {
             if kept.contains(&(commit / 4 * 4)) {
-                assert_eq!(number(&storage, ordinal), ordinal, "{floor} {swept:?}");
+                assert_eq!(number(&storage, ordinal), ordinal, "{floor} {pruned}");
             }
         }
         assert_eq!(storage.append("events_v1", 13, &row(end)).unwrap(), end);
@@ -1074,11 +1074,11 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
         );
     };
     check(&storage);
-    // Sweep commit 1's range, keeping commit 5's as the last range before the
-    // floor, then let recovery delete the files of spans 0 and 4.
+    // Prune commit 1's range and the keys of rows 0 to 2, keeping commit 5's
+    // range as the last before the floor, then let recovery delete the files of
+    // spans 0 and 4.
     let mut tx = db.begin_write().unwrap();
-    tx.delete(metadata::COMMIT_RANGES, &metadata::range_key(0, 1))
-        .unwrap();
+    metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
     tx.commit().unwrap();
     drop(storage);
     let mut storage =
@@ -1089,4 +1089,45 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
         .unwrap();
     assert!(!path(dir.path(), 0).exists() && !path(dir.path(), 4).exists());
     check(&storage);
+}
+
+#[test]
+fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    let key = |n: u64| ImmutableDataKey([n as u8; 32]);
+    for (commit, range) in [(1, 0..2), (2, 2..3), (5, 3..4), (9, 4..5)] {
+        for ordinal in range.clone() {
+            metadata::bind_key(&mut tx, 0, key(ordinal), ordinal).unwrap();
+        }
+        metadata::record_commit_range(&mut tx, 0, commit, range).unwrap();
+    }
+    assert_eq!(metadata::prune(&mut tx, 0, 0, 100).unwrap(), 0);
+    assert_eq!(metadata::prune(&mut tx, 0, 1, 100).unwrap(), 0);
+    // Floor 9 prunes commits 1, 2 and 5; commit 5's range is the last before it.
+    // A cap of four rows deletes the two oldest keys, two rows each.
+    assert_eq!(metadata::prune(&mut tx, 0, 9, 4).unwrap(), 4);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(2));
+    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), Some(0..2));
+    // Then the keys of rows 2 and 3, and the ranges of commits 1 and 2.
+    assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 6);
+    assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 0);
+    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
+    assert_eq!(metadata::commit_range(&tx, 0, 5).unwrap(), Some(3..4));
+    assert_eq!(metadata::commit_range(&tx, 0, 9).unwrap(), Some(4..5));
+    for ordinal in 0..4 {
+        assert_eq!(
+            metadata::ordinal_for_key(&tx, 0, key(ordinal)).unwrap(),
+            None
+        );
+        assert_eq!(metadata::key_for_ordinal(&tx, 0, ordinal).unwrap(), None);
+    }
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(4)).unwrap(), Some(4));
+    // Recovery and reads still find where the kept ordinals start.
+    assert_eq!(metadata::end_ordinal_at(&tx, 0, 8).unwrap(), 4);
+    assert_eq!(
+        metadata::recovery_ranges(&tx, 0, 9, 4, 9).unwrap(),
+        [(8, 4..5)].into()
+    );
 }
