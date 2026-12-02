@@ -644,6 +644,7 @@ fn recovery_resets_a_failed_active_writer_after_transient_sync_failure() {
             .get(
                 &tx,
                 1,
+                0,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &ImmutableDataReadOptions::all()
@@ -768,6 +769,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
                     .get(
                         &tx,
                         9,
+                        0,
                         "events_v1",
                         address,
                         &ImmutableDataReadOptions::columns(["number"])
@@ -780,7 +782,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
         }
         assert_eq!(
             reader
-                .rows_of(&tx, 9, "events_v1", 1, &ImmutableDataReadOptions::all())
+                .rows_of(&tx, 9, 0, "events_v1", 1, &ImmutableDataReadOptions::all())
                 .unwrap(),
             vec![row(42)]
         );
@@ -788,6 +790,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
             reader.get(
                 &tx,
                 9,
+                0,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(1),
                 &ImmutableDataReadOptions::all()
@@ -805,6 +808,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
                 .get(
                     &tx,
                     9,
+                    0,
                     "events_v1",
                     ImmutableDataAddress::Ordinal(0),
                     &ImmutableDataReadOptions::all()
@@ -844,6 +848,7 @@ fn reader_keeps_directory_owned_after_writer_drops() {
         last.get(
             &db.begin_read().unwrap(),
             1,
+            0,
             "events_v1",
             ImmutableDataAddress::Ordinal(0),
             &ImmutableDataReadOptions::all()
@@ -884,6 +889,7 @@ fn committed_reader_decodes_high_expansion_columns_and_preserves_projection_orde
             .get(
                 &tx,
                 1,
+                0,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &ImmutableDataReadOptions::columns(["body", "number"]),
@@ -1011,4 +1017,76 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
         assert_eq!(storage.append("events_v1", 13, &row(end)).unwrap(), end);
         assert_eq!(number(&storage, end), end);
     }
+}
+
+#[test]
+fn reads_before_the_floor_are_refused_before_and_after_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryStore::new();
+    let mut storage =
+        ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+            .unwrap();
+    let key = |n: u64| ImmutableDataKey([n as u8; 32]);
+    let mut tx = db.begin_write().unwrap();
+    // Commit 1 appends rows 0 and 1, commit 5 row 2, commit 9 row 3.
+    for (commit, ordinals) in [(1, 0..2), (5, 2..3), (9, 3..4)] {
+        for ordinal in ordinals.clone() {
+            storage.append("events_v1", commit, &row(ordinal)).unwrap();
+            storage
+                .bind_key(&mut tx, "events_v1", key(ordinal), ordinal)
+                .unwrap();
+        }
+        storage.sync().unwrap();
+        storage
+            .record_commit_range(&mut tx, "events_v1", commit, ordinals)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let (head, floor) = (9, 9);
+    let check = |storage: &ImmutableDataStorage| {
+        let reader = storage.reader();
+        let tx = db.begin_read().unwrap();
+        let all = ImmutableDataReadOptions::all();
+        let get = |address| reader.get(&tx, head, floor, "events_v1", address, &all);
+        for ordinal in 0..3 {
+            assert!(matches!(
+                get(ImmutableDataAddress::Ordinal(ordinal)),
+                Err(ImmutableDataStorageError::Pruned)
+            ));
+            assert!(matches!(
+                get(ImmutableDataAddress::Key(key(ordinal))),
+                Err(ImmutableDataStorageError::NotFound)
+            ));
+        }
+        assert_eq!(get(ImmutableDataAddress::Ordinal(3)).unwrap(), row(3));
+        assert_eq!(get(ImmutableDataAddress::Key(key(3))).unwrap(), row(3));
+        for commit in [1, 5, 8] {
+            assert!(matches!(
+                reader.rows_of(&tx, head, floor, "events_v1", commit, &all),
+                Err(ImmutableDataStorageError::Pruned)
+            ));
+        }
+        assert_eq!(
+            reader
+                .rows_of(&tx, head, floor, "events_v1", 9, &all)
+                .unwrap(),
+            [row(3)]
+        );
+    };
+    check(&storage);
+    // Sweep commit 1's range, keeping commit 5's as the last range before the
+    // floor, then let recovery delete the files of spans 0 and 4.
+    let mut tx = db.begin_write().unwrap();
+    tx.delete(metadata::COMMIT_RANGES, &metadata::range_key(0, 1))
+        .unwrap();
+    tx.commit().unwrap();
+    drop(storage);
+    let mut storage =
+        ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+            .unwrap();
+    storage
+        .recover(&db.begin_read().unwrap(), head, floor)
+        .unwrap();
+    assert!(!path(dir.path(), 0).exists() && !path(dir.path(), 4).exists());
+    check(&storage);
 }

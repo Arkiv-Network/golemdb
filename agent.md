@@ -554,8 +554,8 @@ separate coordinator layer. Without immutable storage, commits rely on the store
 own writer serialization.
 The API owns an independent `ImmutableDataReader` and a shared store handle;
 branches own only the immutable writer. The reader's projected `get` and `rows_of`
-take one caller-owned published snapshot and the
-commit number from that snapshot, enforcing key/range/ordinal visibility without
+take one caller-owned published snapshot, the commit number from that snapshot
+and the earliest readable commit, enforcing key/range/ordinal visibility without
 locking or flushing the writer. Ordinal/key reads route through commit-range
 metadata, seeking before shard boundaries to skip older populated shards and
 empty spans. Only the selected shard's

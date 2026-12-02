@@ -40,10 +40,14 @@ a healthy active writer. The caller owns and commits every KV transaction.
 ## Committed reader
 
 `ImmutableDataReader` is cloneable and exposes `schema`,
-`get(tx, published_commit, segment, address, options)` and
-`rows_of(tx, published_commit, segment, commit, options)`. Supply one published KV
-snapshot and the commit number read from that same snapshot. It never reads head
-itself, accepts no branch handle, and never locks or flushes the append writer.
+`get(tx, published_commit, earliest, segment, address, options)` and
+`rows_of(tx, published_commit, earliest, segment, commit, options)`. Supply one
+published KV snapshot and the commit number read from that same snapshot. It never
+reads head itself, accepts no branch handle, and never locks or flushes the append
+writer.
+Rows of commits before `earliest` are pruned: reading them by ordinal or commit
+returns `Pruned`, by key `NotFound`. `earliest` must be at least the floor given to
+`recover`, whose deleted files would otherwise read as corrupt.
 
 Keys, ranges and ordinal bounds come from the snapshot. Future commits and
 unpublished ordinals are rejected. File discovery is bounded by the segment's
@@ -135,7 +139,9 @@ Commit ranges are nonempty and inserted once; no entry is needed for an empty
 batch. The publisher supplies exact batch boundaries; the file layer can verify
 that the range belongs to a span, not that it was appended by a particular commit.
 `rows_of` callers establish commit existence/visibility. A mapping to missing rows
-is corruption. Abort the transaction on any metadata mutation error.
+is corruption, except for pruned rows: these handle reads do not apply the floor,
+and only `ImmutableDataReader` refuses pruned rows. Abort the transaction on any
+metadata mutation error.
 
 `metadata` also exposes low-level ID-based helpers. These validate metadata
 encodings/uniqueness, while the storage-handle conveniences additionally validate
@@ -144,8 +150,9 @@ physical bounds. No method reads or writes `Superblock/head`.
 `metadata::end_ordinal_at(tx, segment_id, commit)` reads the latest range at or
 before the supplied commit with one reverse cursor lookup. It returns zero when
 no range exists for that segment. Branch staging uses this published boundary for
-provisional ordinals; physical file tails do not determine allocation. Retention
-must preserve this boundary when pruning is designed.
+provisional ordinals; physical file tails do not determine allocation. Pruning
+keeps each segment's last range before its floor, so this boundary survives;
+readers and recovery depend on it.
 
 ## Caller-owned publication and rollback
 
@@ -209,4 +216,4 @@ Publication coordination and startup recovery live in `golemdb-branch`. The
 `golemdb-api` facade opens storage once, retains its independent reader and a
 shared store handle, and transfers storage to the branch manager. Committed reads
 use the API's store snapshot directly. The facade exposes typed rows and projections.
-Retention/key expiry and digests remain deferred.
+Sweeping pruned ranges and keys, and digests, remain deferred.

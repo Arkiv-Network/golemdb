@@ -180,6 +180,7 @@ pub trait Api {
 
     /// Read a committed row by ordinal or key using one current published snapshot.
     /// Projections preserve caller order and reject empty, duplicate or unknown columns.
+    /// A pruned row returns Pruned by ordinal and NotFound by key.
     fn immutable_data_get(
         &self,
         segment: &str,
@@ -189,7 +190,8 @@ pub trait Api {
 
     /// Read this commit's rows in append order using one published snapshot.
     /// Existing commits with no rows (including genesis) return an empty vector;
-    /// future commits return CommitUnavailable. Projection follows the get rules.
+    /// future commits return CommitUnavailable and pruned commits Pruned.
+    /// Projection follows the get rules.
     fn immutable_data_rows_of(
         &self,
         segment: &str,
