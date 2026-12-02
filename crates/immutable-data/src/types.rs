@@ -6,6 +6,15 @@ pub type ImmutableDataOrdinal = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImmutableDataKey(pub [u8; 32]);
 
+/// A key from exactly 32 bytes.
+impl TryFrom<&[u8]> for ImmutableDataKey {
+    type Error = std::array::TryFromSliceError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Ok(Self(bytes.try_into()?))
+    }
+}
+
 /// Two ways to address the same committed row. Every row has an ordinal,
 /// including rows appended without a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

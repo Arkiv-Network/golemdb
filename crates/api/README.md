@@ -656,9 +656,12 @@ directory when segments are declared; it cannot infer the supplied store's
 persistence. The directory is local configuration and does not change genesis
 identity. `Genesis::immutable_data: None` disables immutable storage and creates no files.
 Close all database clones before reopening the same immutable directory.
-Startup recovers unpublished tails against durable commit metadata.
+Startup recovers unpublished tails against durable commit metadata and deletes
+files of rows before the history floor.
 
-Retention/pruning, key expiry and digests remain deferred.
+With pruning on, commits prune ranges and key bindings before the history floor.
+Deleting pruned files after each commit, guarding reads against
+pruned-file deletion, and digests remain deferred.
 
 ## Current scope
 
