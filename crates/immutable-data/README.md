@@ -154,6 +154,13 @@ provisional ordinals; physical file tails do not determine allocation. Pruning
 keeps each segment's last range before its floor, so this boundary survives;
 readers and recovery depend on it.
 
+`metadata::prune(tx, segment_id, floor, max_rows)` deletes a segment's key
+bindings below the first ordinal the floor keeps, and its ranges before the last
+range before `floor`, oldest first, at most `max_rows` rows. The last range stays;
+its keys go.
+With pruning on, publication runs it for every segment after the history sweep,
+with the history floor.
+
 ## Caller-owned publication and rollback
 
 The branch manager serializes publishers through the whole operation. Its internal
@@ -187,12 +194,14 @@ callers must exclude other publishers and supply an authoritative snapshot;
 recovery waits for file readers internally. Recovery does not inspect or write
 `Superblock/head` and never changes key/range metadata.
 
-Rows of commits before `floor` may be pruned. Files wholly before it are
-deleted, except each segment's newest, which records the published end. Pruning
-must remove ranges oldest first and keep each segment's last range before the
-floor, where the remaining ordinals start; otherwise recovery reports a gap or
-restarts ordinals at 0. The floor must never decrease: deleted files cannot be
-recovered.
+Rows of commits before `floor` may be pruned. Files wholly before it are deleted,
+except each segment's newest, which records the published end. Recovery after a
+failed publication can thus delete a file that a reader on a snapshot from before
+the floor moved still expects; until reads are guarded against it, that reader
+gets a corruption error. Pruning must remove ranges oldest first and keep each
+segment's last range before the floor, where the remaining ordinals start;
+otherwise recovery reports a gap or restarts ordinals at 0. The floor must never
+decrease: deleted files cannot be recovered.
 
 Recovery scans ranges once per segment, checks contiguous ordinals and rejects
 future entries, then groups them by file span. Required file identities, row counts
@@ -216,4 +225,5 @@ Publication coordination and startup recovery live in `golemdb-branch`. The
 `golemdb-api` facade opens storage once, retains its independent reader and a
 shared store handle, and transfers storage to the branch manager. Committed reads
 use the API's store snapshot directly. The facade exposes typed rows and projections.
-Sweeping pruned ranges and keys, and digests, remain deferred.
+Deleting pruned files after each commit, guarding reads against
+pruned-file deletion, and digests remain deferred.
