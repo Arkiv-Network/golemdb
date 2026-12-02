@@ -50,6 +50,7 @@ fn seed(store: &impl Store) {
         index: RootRef::Empty,
     };
     init_head(&mut tx, &empty, &Keccak256Hasher).unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     tx.commit().unwrap();
 }
 fn read(

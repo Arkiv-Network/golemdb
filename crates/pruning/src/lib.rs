@@ -102,6 +102,13 @@ impl Pruner {
         history::validate(tx, head, min_retention)
     }
 
+    /// The highest commit whose history was pruned, 0 if none, from this
+    /// snapshot. Reads at or after the floor are not refused by it. It never
+    /// decreases, whether or not pruning is enabled.
+    pub fn history_floor(tx: &impl ReadTransaction, head: u64) -> Result<u64> {
+        history::read_floor(tx, head)
+    }
+
     /// Validate a historical target using this snapshot's head and history metadata.
     /// The supported interval respects both the configured window and earlier
     /// cleanup. Disabling pruning cannot restore history already removed.

@@ -40,6 +40,7 @@ fn store(commit: u64) -> MemoryStore {
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
     head(&mut tx, commit);
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     tx.commit().unwrap();
     db
 }

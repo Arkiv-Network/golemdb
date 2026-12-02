@@ -42,7 +42,7 @@ fn recovery_rejects_gaps_even_when_all_physical_rows_exist() {
         metadata::record_commit_range(&mut tx, 0, 2, 2..3).unwrap();
         tx.commit().unwrap();
         assert!(matches!(
-            storage.recover(&db.begin_read().unwrap(), 2),
+            storage.recover(&db.begin_read().unwrap(), 2, 0),
             Err(ImmutableDataStorageError::Corrupt(
                 "noncontiguous published ranges"
             ))
@@ -70,7 +70,7 @@ fn memory_recovery_checks_span_associations_before_truncating() {
     metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
     // Contiguous range, valid length, but commit 1 names span 0 instead of 4.
     assert!(matches!(
-        storage.recover(&tx, 4),
+        storage.recover(&tx, 4, 0),
         Err(ImmutableDataStorageError::Corrupt(
             "published rows belong to another file span"
         ))
@@ -91,7 +91,7 @@ fn memory_recovery_checks_span_associations_before_truncating() {
     tx.abort();
     let mut tx = db.begin_write().unwrap();
     metadata::record_commit_range(&mut tx, 0, 4, 0..1).unwrap();
-    storage.recover(&tx, 4).unwrap();
+    storage.recover(&tx, 4, 0).unwrap();
     assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1);
 }
 
@@ -147,7 +147,7 @@ fn file_configuration_checks_segment_and_compression_independently() {
                 )
                 .map(|_| ()),
             storage.append("events_v1", 2, &row(43)).map(|_| ()),
-            storage.recover(&tx, 1),
+            storage.recover(&tx, 1, 0),
         ] {
             assert!(
                 matches!(result, Err(ImmutableDataStorageError::Corrupt(actual)) if actual == message),

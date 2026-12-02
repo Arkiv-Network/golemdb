@@ -112,17 +112,24 @@ impl ImmutableDataStorage {
     /// Restore physical tails to the supplied durable publication snapshot.
     /// The caller must exclude other publishers and supply the current published
     /// commit. Cleanup waits for active readers internally. Missing committed data
-    /// is an error, never repaired away.
-    /// Repeated recovery is safe, including after interrupted recovery. This
-    /// method does not inspect or modify database head or metadata.
-    pub fn recover(&mut self, tx: &impl ReadTransaction, commit: u64) -> StorageResult<()> {
+    /// is an error, never repaired away. Rows of commits before `floor` may be
+    /// pruned: files wholly before it are deleted, except each segment's newest.
+    /// Pruning must keep each segment's last range before the floor, and the
+    /// floor must never decrease. Repeated recovery is safe, including after
+    /// interrupted recovery. This method does not inspect or modify database
+    /// head or metadata.
+    pub fn recover(
+        &mut self,
+        tx: &impl ReadTransaction,
+        commit: u64,
+        floor: u64,
+    ) -> StorageResult<()> {
+        let span = self.catalogue.config.shard_span;
         let ranges = self
             .catalogue
             .segments
             .iter()
-            .map(|segment| {
-                metadata::recovery_ranges(tx, segment.id, commit, self.catalogue.config.shard_span)
-            })
+            .map(|segment| metadata::recovery_ranges(tx, segment.id, commit, span, floor))
             .collect::<StorageResult<Vec<_>>>()?;
         let backend = self
             .backend

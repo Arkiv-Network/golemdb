@@ -150,8 +150,7 @@ fn metadata_vectors_reverse_validation_and_invalid_ranges() {
         n.to_be_bytes()
     );
     metadata::record_commit_range(&mut tx, 7, 9, n..n + 2).unwrap();
-    let mut range_key = 7u32.to_be_bytes().to_vec();
-    range_key.extend(9u64.to_be_bytes());
+    let range_key = metadata::range_key(7, 9);
     let mut expected = n.to_be_bytes().to_vec();
     expected.extend((n + 2).to_be_bytes());
     assert_eq!(
@@ -585,8 +584,8 @@ fn recovery_trims_partial_and_synced_tails_and_is_idempotent() {
             let mut storage =
                 ImmutableDataStorage::open(config(compression), [7; 32], dir.path()).unwrap();
             let tx = db.begin_read().unwrap();
-            storage.recover(&tx, 3).unwrap();
-            storage.recover(&tx, 3).unwrap();
+            storage.recover(&tx, 3, 0).unwrap();
+            storage.recover(&tx, 3, 0).unwrap();
             assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1, "{damage}");
             assert_eq!(number(&storage, 0), 42);
             assert!(!path(dir.path(), 4).exists());
@@ -652,7 +651,7 @@ fn recovery_resets_a_failed_active_writer_after_transient_sync_failure() {
             .unwrap(),
         row(42)
     );
-    storage.recover(&tx, 1).unwrap();
+    storage.recover(&tx, 1, 0).unwrap();
     assert_eq!(number(&storage, 0), 42);
     assert_eq!(storage.append("events_v1", 2, &row(44)).unwrap(), 1);
     storage.sync().unwrap();
@@ -684,7 +683,7 @@ fn recovery_never_discards_missing_committed_data_or_future_metadata() {
                 .unwrap();
         }
         let conf = fs::read(path(dir.path(), 0).with_extension("conf")).unwrap();
-        let result = storage.recover(&db.begin_read().unwrap(), 1);
+        let result = storage.recover(&db.begin_read().unwrap(), 1, 0);
         match damage {
             "missing" => assert!(
                 matches!(result,
@@ -799,7 +798,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
             fs::read(path(dir.path(), 0).with_extension("conf")).unwrap(),
             conf
         );
-        storage.recover(&tx, 9).unwrap();
+        storage.recover(&tx, 9, 0).unwrap();
         assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1);
         assert_eq!(
             reader
@@ -917,4 +916,99 @@ fn rebinding_a_key_moves_it_to_the_newer_row() {
         metadata::bind_key(&mut tx, 7, ImmutableDataKey([5; 32]), 4),
         Err(ImmutableDataStorageError::AlreadyExists)
     ));
+}
+
+#[test]
+fn recovery_ranges_may_start_above_zero_only_before_the_floor() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    metadata::record_commit_range(&mut tx, 0, 5, 2..3).unwrap();
+    metadata::record_commit_range(&mut tx, 0, 9, 3..4).unwrap();
+    assert!(matches!(
+        metadata::recovery_ranges(&tx, 0, 9, 4, 5),
+        Err(ImmutableDataStorageError::Corrupt(
+            "noncontiguous published ranges"
+        ))
+    ));
+    assert_eq!(
+        metadata::recovery_ranges(&tx, 0, 9, 4, 6).unwrap(),
+        [(4, 2..3), (8, 3..4)].into()
+    );
+    // Spans wholly before the floor are left out, except the newest.
+    for floor in [8, 13] {
+        assert_eq!(
+            metadata::recovery_ranges(&tx, 0, 9, 4, floor).unwrap(),
+            [(8, 3..4)].into()
+        );
+    }
+}
+
+#[test]
+fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
+    // Each step appends rows at a commit; the shard span is 4 commits.
+    let steps = [(1, 2), (2, 1), (5, 1), (9, 1)];
+    let head = 9;
+    // (floor, kept shard starts, swept commits); a sweep keeps the last range
+    // before the floor.
+    let cases: [(u64, &[u64], &[u64]); 4] = [
+        (3, &[0, 4, 8], &[1]),
+        (9, &[8], &[]),
+        (9, &[8], &[1, 2]),
+        (13, &[8], &[1, 2, 5]),
+    ];
+    for (floor, kept, swept) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MemoryStore::new();
+        let mut storage =
+            ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+                .unwrap();
+        let mut tx = db.begin_write().unwrap();
+        let mut end = 0;
+        let mut appended = Vec::new();
+        for (commit, rows) in steps {
+            for _ in 0..rows {
+                storage.append("events_v1", commit, &row(end)).unwrap();
+                appended.push((commit, end));
+                end += 1;
+            }
+            let first = end - rows;
+            storage
+                .record_commit_range(&mut tx, "events_v1", commit, first..end)
+                .unwrap();
+        }
+        storage.sync().unwrap();
+        for &commit in swept {
+            tx.delete(metadata::COMMIT_RANGES, &metadata::range_key(0, commit))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(storage);
+
+        let mut storage =
+            ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+                .unwrap();
+        storage
+            .recover(&db.begin_read().unwrap(), head, floor)
+            .unwrap();
+        for start in [0, 4, 8] {
+            assert_eq!(
+                path(dir.path(), start).exists(),
+                kept.contains(&start),
+                "{floor} {swept:?}"
+            );
+        }
+        assert_eq!(
+            storage.end_ordinal("events_v1").unwrap(),
+            end,
+            "{floor} {swept:?}"
+        );
+        // Every row of a kept file survives, including its swept prefix.
+        for &(commit, ordinal) in &appended {
+            if kept.contains(&(commit / 4 * 4)) {
+                assert_eq!(number(&storage, ordinal), ordinal, "{floor} {swept:?}");
+            }
+        }
+        assert_eq!(storage.append("events_v1", 13, &row(end)).unwrap(), end);
+        assert_eq!(number(&storage, end), end);
+    }
 }
