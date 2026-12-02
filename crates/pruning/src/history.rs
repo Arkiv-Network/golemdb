@@ -57,10 +57,7 @@ pub(crate) fn validate_target(
     if requested > head {
         return Err(PruningError::CommitInFuture { requested, head });
     }
-    let floor = read_floor(tx, head)?;
-    let earliest = config.map_or(floor, |config| {
-        head.saturating_sub(config.window()).max(floor)
-    });
+    let earliest = earliest(tx, head, config)?;
     if requested < earliest {
         return Err(PruningError::CommitOutsideHistory {
             requested,
@@ -69,6 +66,17 @@ pub(crate) fn validate_target(
         });
     }
     Ok(())
+}
+
+pub(crate) fn earliest(
+    tx: &impl ReadTransaction,
+    head: u64,
+    config: Option<PruningConfig>,
+) -> Result<u64> {
+    let floor = read_floor(tx, head)?;
+    Ok(config.map_or(floor, |config| {
+        head.saturating_sub(config.window()).max(floor)
+    }))
 }
 
 pub(crate) fn read_floor(tx: &impl ReadTransaction, head: u64) -> Result<u64> {

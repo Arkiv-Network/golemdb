@@ -64,6 +64,8 @@ pub enum ApiError {
     },
     #[error("invalid history metadata: {reason}")]
     InvalidHistoryMetadata { reason: &'static str },
+    #[error("requested data is pruned")]
+    Pruned,
     #[error("internal database error")]
     Internal {
         #[source]
@@ -243,7 +245,7 @@ impl From<ImmutableDataStorageError> for ApiError {
     fn from(error: ImmutableDataStorageError) -> Self {
         match error {
             ImmutableDataStorageError::NotFound => Self::NotFound,
-            ImmutableDataStorageError::AlreadyExists => Self::AlreadyExists,
+            ImmutableDataStorageError::Pruned => Self::Pruned,
             ImmutableDataStorageError::CommitUnavailable {
                 requested,
                 published,
@@ -277,6 +279,7 @@ impl From<ImmutableDataStorageError> for ApiError {
             | ImmutableDataStorageError::NippyJar(_)
             | ImmutableDataStorageError::Corrupt(_)
             | ImmutableDataStorageError::Invalid(_)
+            | ImmutableDataStorageError::AlreadyExists
             | ImmutableDataStorageError::Overflow) => Self::internal(error),
         }
     }
@@ -366,6 +369,7 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 | ImmutableDataStorageError::Corrupt(_)
                 | ImmutableDataStorageError::Invalid(_)
                 | ImmutableDataStorageError::AlreadyExists
+                | ImmutableDataStorageError::Pruned
                 | ImmutableDataStorageError::NotFound
                 | ImmutableDataStorageError::CommitUnavailable { .. }
                 | ImmutableDataStorageError::Overflow => None,

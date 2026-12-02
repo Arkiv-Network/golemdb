@@ -6,7 +6,7 @@ use golemdb_branch::{Branches, read_head};
 use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot};
-use golemdb_pruning::PruningConfig;
+use golemdb_pruning::{Pruner, PruningConfig};
 use golemdb_query::{FetchAndSort, Queries};
 use golemdb_record::{Records, WritePricing};
 use golemdb_storage::Store;
@@ -441,9 +441,10 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
     ) -> Result<ImmutableDataRow> {
         let reader = self.immutable_reader()?;
         let tx = self.store.begin_read().map_err(ApiError::internal)?;
-        let head = read_head(&tx)?;
+        let head = read_head(&tx)?.get();
+        let earliest = Pruner::earliest(&tx, head, self.branches.pruning())?;
         reader
-            .get(&tx, head.get(), segment, address, options)
+            .get(&tx, head, earliest, segment, address, options)
             .map_err(Into::into)
     }
     fn immutable_data_rows_of(
@@ -454,9 +455,10 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
     ) -> Result<Vec<ImmutableDataRow>> {
         let reader = self.immutable_reader()?;
         let tx = self.store.begin_read().map_err(ApiError::internal)?;
-        let head = read_head(&tx)?;
+        let head = read_head(&tx)?.get();
+        let earliest = Pruner::earliest(&tx, head, self.branches.pruning())?;
         reader
-            .rows_of(&tx, head.get(), segment, commit.get(), options)
+            .rows_of(&tx, head, earliest, segment, commit.get(), options)
             .map_err(Into::into)
     }
 }
