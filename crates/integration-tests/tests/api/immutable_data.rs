@@ -264,7 +264,7 @@ fn typed_rows_projection_and_branch_lifecycle_in_memory_and_files() {
 }
 
 #[test]
-fn invalid_inputs_duplicates_and_disabled_segments_have_public_errors() {
+fn invalid_inputs_and_disabled_segments_have_public_errors() {
     let db = Database::open_memory(&genesis(HashAlgorithm::Keccak256)).unwrap();
     let id = db.begin().unwrap();
     for invalid in [
@@ -283,19 +283,11 @@ fn invalid_inputs_duplicates_and_disabled_segments_have_public_errors() {
     db.immutable_data_append(id, "events", Some(key(1)), row(1))
         .unwrap();
     assert!(matches!(
-        db.immutable_data_append(id, "events", Some(key(1)), row(2)),
-        Err(ApiError::AlreadyExists)
-    ));
-    assert!(matches!(
         db.immutable_data_truncate(id, "events", 2),
         Err(ApiError::InvalidArgument { .. })
     ));
     db.commit(id).unwrap();
     let id = db.begin().unwrap();
-    assert!(matches!(
-        db.immutable_data_append(id, "events", Some(key(1)), row(2)),
-        Err(ApiError::AlreadyExists)
-    ));
     assert!(matches!(
         db.immutable_data_truncate(id, "events", 0),
         Err(ApiError::InvalidArgument { .. })

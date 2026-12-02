@@ -1,7 +1,7 @@
 #[path = "immutable_storage/contract.rs"]
 mod contract;
 
-use golemdb_branch::{BranchError, Branches, CommitId, Roots, write_head};
+use golemdb_branch::{Branches, CommitId, Roots, write_head};
 use golemdb_cells::{CellType, CellValue, Width};
 use golemdb_immutable_data::{metadata, *};
 use golemdb_merkle::{Keccak256Hasher, RootRef};
@@ -245,12 +245,6 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
     let reader = files.reader();
     let branches = Branches::new(store.clone(), Keccak256Hasher, Some(files), None).unwrap();
     let id = branches.begin().unwrap();
-    assert!(matches!(
-        branches.immutable_data_append(id, "events", Some(ImmutableDataKey([1; 32])), row(11)),
-        Err(BranchError::ImmutableData(
-            ImmutableDataStorageError::AlreadyExists
-        ))
-    ));
     assert_eq!(
         branches
             .immutable_data_append(id, "events", Some(ImmutableDataKey([2; 32])), row(11))

@@ -1,7 +1,7 @@
 //! Pending immutable rows are independent of cell overlays, seals and journals.
 //! This module only reads metadata through the branch's validated snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use golemdb_immutable_data::{
     ImmutableDataConfig, ImmutableDataKey, ImmutableDataRow, ImmutableDataSchema,
@@ -44,7 +44,7 @@ impl ImmutableSegments {
 }
 
 /// All rows and reservations belong to one branch. Competing branches may stage
-/// the same key and ordinal; ordinary head checks invalidate losing branches.
+/// the same ordinal; ordinary head checks invalidate losing branches.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ImmutableStaging {
     segments: BTreeMap<u32, SegmentBatch>,
@@ -55,7 +55,6 @@ pub(crate) struct SegmentBatch {
     // Published segment end at branch origin; the first ordinal available for staging.
     pub(crate) first_ordinal: u64,
     pub(crate) rows: Vec<(Option<ImmutableDataKey>, ImmutableDataRow)>,
-    keys: BTreeSet<ImmutableDataKey>,
 }
 
 impl SegmentBatch {
@@ -86,40 +85,20 @@ impl ImmutableStaging {
         row: ImmutableDataRow,
     ) -> StorageResult<u64> {
         segment.schema.validate_row(&row)?;
-        let batch = self.segments.get(&segment.id);
-        let first_ordinal = match batch {
-            Some(batch) => batch.first_ordinal,
-            None => metadata::end_ordinal_at(origin, segment.id, commit)?,
-        };
-        if let Some(key) = key {
-            if batch.is_some_and(|batch| batch.keys.contains(&key)) {
-                return Err(Error::AlreadyExists);
-            }
-            if let Some(ordinal) = metadata::ordinal_for_key(origin, segment.id, key)? {
-                if ordinal >= first_ordinal {
-                    return Err(Error::Corrupt("key exceeds published segment end"));
-                }
-                return Err(Error::AlreadyExists);
-            }
-        }
-        let ordinal = match batch {
+        let ordinal = match self.segments.get(&segment.id) {
             Some(batch) => batch.end()?,
-            None => first_ordinal,
+            None => metadata::end_ordinal_at(origin, segment.id, commit)?,
         };
         ordinal.checked_add(1).ok_or(Error::Overflow)?;
         // All fallible validation and storage reads precede mutation.
-        let batch = self
-            .segments
+        self.segments
             .entry(segment.id)
             .or_insert_with(|| SegmentBatch {
-                first_ordinal,
+                first_ordinal: ordinal,
                 rows: Vec::new(),
-                keys: BTreeSet::new(),
-            });
-        batch.rows.push((key, row));
-        if let Some(key) = key {
-            batch.keys.insert(key);
-        }
+            })
+            .rows
+            .push((key, row));
         Ok(ordinal)
     }
 
@@ -145,11 +124,7 @@ impl ImmutableStaging {
             ));
         }
         let keep = usize::try_from(from - batch.first_ordinal).map_err(|_| Error::Overflow)?;
-        for (key, _) in batch.rows.drain(keep..) {
-            if let Some(key) = key {
-                batch.keys.remove(&key);
-            }
-        }
+        batch.rows.truncate(keep);
         Ok(())
     }
 }

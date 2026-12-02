@@ -785,7 +785,7 @@ or unknown segments. Nothing is validated, staged, allocated, read or written.
 ```rust
 pub type ImmutableDataOrdinal = u64;          // dense per segment; provisional until commit
 pub type ImmutableDataRow = Vec<Vec<u8>>;     // one opaque byte array per column
-pub struct ImmutableDataKey(pub [u8; 32]);    // optional, unique within a segment
+pub struct ImmutableDataKey(pub [u8; 32]);    // optional; the newest row with a key wins
 pub enum ImmutableDataAddress { Ordinal(ImmutableDataOrdinal), Key(ImmutableDataKey) }
 ```
 
@@ -901,11 +901,6 @@ fn immutable_data_range_of(&self, segment: &str, commit: CommitId, budget: Budge
 fn immutable_data_rows_of(&self, segment: &str, commit: CommitId, budget: Budget)
     -> Metered<Vec<ImmutableDataRow>>;
 ```
-
-Row keys stay, with newest-wins lookup and no uniqueness check (design §11,
-[Row keys](golemdb-design.md#row-keys)). The doc comment on `feature/golem-db-api`'s
-`immutable_data_append` says "unique segment-local key"; it should say that uniqueness is the
-host's job.
 
 **`OutOfBudget { required: Option<u64> }`.** The spent cost is in the receipt, as for every
 outcome; the error adds only what a retry would need (metering D8):
@@ -1251,6 +1246,6 @@ Four ideas run through the differences below:
 | Rollback | not idempotent, multi-frame | multi-frame, with `NoFrameToRollback` when exhausted | A rollback past the first frame is reported, not ignored, so a host's batch bookkeeping cannot silently drift from the branch. |
 | `branch_info` | `{origin, frame_depth}` | `{commit_id, branch_id, version, sealed}` | Reports what the branch layer tracks today; `commit_id` is the previous spec's `origin`. Not a deliberate design change; to be aligned. |
 | `expected_version?` | provisional OCC guard on patch and delete | not present | Idea 4. Record versioning is undecided ([Open items](#open-items)); the guard follows that decision. |
-| Immutable data | ordinal addressing | adds optional per-segment row keys, newest wins; not implemented | Lets a host such as Arkiv serve lookups by its own identifier, such as a transaction hash, without a separate index in cells. Uniqueness is left to the host, so appends never fail on keys and no outcome depends on retention. Now in design §11. |
+| Immutable data | ordinal addressing | adds optional per-segment row keys, newest wins | Lets a host such as Arkiv serve lookups by its own identifier, such as a transaction hash, without a separate index in cells. Uniqueness is left to the host, so appends never fail on keys and no outcome depends on retention. Now in design §11. |
 | Opening | not covered | `Genesis`, `Config`, `StoreConfig`, constructors, genesis contents and identity | Idea 3. Every node must open the same deployment reproducibly, and a misconfigured node must fail at startup, not diverge later. Store settings stay node-local and outside the identity, so nodes can size their stores independently. |
 | `StoreFull` | not in the error set | present | A full disk is a fact about one node, not about the state. Naming it lets a host stop committing instead of recording a failure other nodes would never see. |
