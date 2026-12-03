@@ -72,7 +72,7 @@ pub(super) fn signal_contention<T>(signal: mpsc::Sender<()>, operation: impl FnO
     operation()
 }
 
-pub(super) fn write(lock: &RwLock<()>) -> LockResult<RwLockWriteGuard<'_, ()>> {
+pub(super) fn write<T>(lock: &RwLock<T>) -> LockResult<RwLockWriteGuard<'_, T>> {
     match lock.try_write() {
         Ok(guard) => Ok(guard),
         Err(TryLockError::Poisoned(error)) => Err(error),

@@ -1089,6 +1089,18 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
         .unwrap();
     assert!(!path(dir.path(), 0).exists() && !path(dir.path(), 4).exists());
     check(&storage);
+    // Here a read below `earliest` reaches the deleted file, and gets `Pruned`.
+    assert!(matches!(
+        storage.reader().get(
+            &db.begin_read().unwrap(),
+            head,
+            0,
+            "events_v1",
+            ImmutableDataAddress::Ordinal(0),
+            &ImmutableDataReadOptions::all()
+        ),
+        Err(ImmutableDataStorageError::Pruned)
+    ));
 }
 
 #[test]
@@ -1130,4 +1142,72 @@ fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
         metadata::recovery_ranges(&tx, 0, 9, 4, 9).unwrap(),
         [(8, 4..5)].into()
     );
+}
+
+#[test]
+fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryStore::new();
+    let mut storage =
+        ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+            .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    // Commits 1, 5 and 9 append rows 0, 1 and 2, one span (of 4 commits) each.
+    for (ordinal, commit) in [1, 5, 9].into_iter().enumerate() {
+        let ordinal = ordinal as u64;
+        storage.append("events_v1", commit, &row(ordinal)).unwrap();
+        storage
+            .bind_key(
+                &mut tx,
+                "events_v1",
+                ImmutableDataKey([ordinal as u8; 32]),
+                ordinal,
+            )
+            .unwrap();
+        storage
+            .record_commit_range(&mut tx, "events_v1", commit, ordinal..ordinal + 1)
+            .unwrap();
+    }
+    storage.sync().unwrap();
+    tx.commit().unwrap();
+    // A reader whose snapshot predates the floor still reads every row.
+    let reader = storage.reader();
+    let tx = db.begin_read().unwrap();
+    let all = ImmutableDataReadOptions::all();
+    let get = |ordinal| {
+        reader.get(
+            &tx,
+            9,
+            0,
+            "events_v1",
+            ImmutableDataAddress::Ordinal(ordinal),
+            &all,
+        )
+    };
+    assert_eq!(get(0).unwrap(), row(0));
+    // Floor 13 puts every span before it; the newest file stays.
+    storage.delete_pruned(13).unwrap();
+    for (start, kept) in [(0, false), (4, false), (8, true)] {
+        assert_eq!(path(dir.path(), start).exists(), kept);
+    }
+    for ordinal in 0..2 {
+        assert!(matches!(
+            get(ordinal),
+            Err(ImmutableDataStorageError::Pruned)
+        ));
+    }
+    // A key that snapshot resolves to a deleted row is not found.
+    assert!(matches!(
+        reader.get(
+            &tx,
+            9,
+            0,
+            "events_v1",
+            ImmutableDataAddress::Key(ImmutableDataKey([0; 32])),
+            &all
+        ),
+        Err(ImmutableDataStorageError::NotFound)
+    ));
+    assert_eq!(get(2).unwrap(), row(2));
+    assert_eq!(storage.append("events_v1", 13, &row(3)).unwrap(), 3);
 }
