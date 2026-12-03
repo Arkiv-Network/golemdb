@@ -1,6 +1,8 @@
 use crate::{
-    ImmutableDataAddress, ImmutableDataReadOptions, ImmutableDataRow, ImmutableDataSchema,
-    ImmutableDataStorageError as Error, StorageResult, backend::Reader, metadata,
+    ImmutableDataAddress, ImmutableDataOrdinal as Ordinal, ImmutableDataReadOptions,
+    ImmutableDataRow, ImmutableDataSchema, ImmutableDataStorageError as Error, StorageResult,
+    backend::{Reader, raw},
+    metadata,
     storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
@@ -39,7 +41,9 @@ impl ImmutableDataReader {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
         let latest_batch = metadata::last_range_at(tx, segment.id, published_commit)?;
-        let end = latest_batch.as_ref().map_or(0, |(_, range)| range.end);
+        let end = latest_batch
+            .as_ref()
+            .map_or(Ordinal(0), |(_, range)| range.end);
         let ordinal = match address {
             ImmutableDataAddress::Ordinal(ordinal) => {
                 if ordinal >= end {
@@ -58,7 +62,7 @@ impl ImmutableDataReader {
         };
         let first_kept = match earliest.checked_sub(1) {
             Some(before) => metadata::end_ordinal_at(tx, segment.id, before)?,
-            None => 0,
+            None => Ordinal(0),
         };
         if ordinal < first_kept {
             return Err(match address {
@@ -78,7 +82,7 @@ impl ImmutableDataReader {
             .read_range(
                 segment,
                 shard_start_commit,
-                ordinal..ordinal + 1,
+                ordinal.0..ordinal.0 + 1,
                 projection.indices(),
             )
             .map_err(|error| match (error, address) {
@@ -119,7 +123,7 @@ impl ImmutableDataReader {
             return Ok(vec![]);
         };
         self.backend
-            .read_range(segment, commit, range, projection.indices())
+            .read_range(segment, commit, raw(range), projection.indices())
             .map_err(missing_row)?
             .into_iter()
             .map(|row| Ok(projection.decode(&row.iter().map(Vec::as_slice).collect::<Vec<_>>())?))

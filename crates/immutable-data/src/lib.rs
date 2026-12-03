@@ -81,4 +81,5 @@ pub use storage::ImmutableDataStorage;
 pub use storage_error::{ImmutableDataStorageError, StorageResult};
 pub use types::{
     ImmutableDataAddress, ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataReadOptions,
+    ImmutableDataSegmentId,
 };

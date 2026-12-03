@@ -3,7 +3,9 @@ mod contract;
 
 use golemdb_branch::{Branches, CommitId, Roots, write_head};
 use golemdb_cells::{CellType, CellValue, Width};
-use golemdb_immutable_data::{metadata, *};
+use golemdb_immutable_data::{
+    ImmutableDataOrdinal as Ordinal, ImmutableDataSegmentId as SegmentId, metadata, *,
+};
 use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_storage::{ReadTransaction, Store, Table, WriteTransaction};
 use golemdb_storage_mdbx::MdbxStore;
@@ -42,10 +44,21 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
             let mut tx = store.begin_write().unwrap();
             for ordinal in end..end + count {
                 storage.append("events", commit, &row(ordinal)).unwrap();
-                metadata::bind_key(&mut tx, 0, ImmutableDataKey([ordinal as u8; 32]), ordinal)
-                    .unwrap();
+                metadata::bind_key(
+                    &mut tx,
+                    SegmentId(0),
+                    ImmutableDataKey([ordinal as u8; 32]),
+                    Ordinal(ordinal),
+                )
+                .unwrap();
             }
-            metadata::record_commit_range(&mut tx, 0, commit, end..end + count).unwrap();
+            metadata::record_commit_range(
+                &mut tx,
+                SegmentId(0),
+                commit,
+                Ordinal(end)..Ordinal(end + count),
+            )
+            .unwrap();
             storage.sync().unwrap();
             tx.commit().unwrap();
             end += count;
@@ -56,7 +69,7 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
         for (tx, commit, end) in snapshots {
             for ordinal in 0..end {
                 for address in [
-                    ImmutableDataAddress::Ordinal(ordinal),
+                    ImmutableDataAddress::Ordinal(Ordinal(ordinal)),
                     ImmutableDataAddress::Key(ImmutableDataKey([ordinal as u8; 32])),
                 ] {
                     assert_eq!(
@@ -75,7 +88,7 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
                 }
             }
             for address in [
-                ImmutableDataAddress::Ordinal(end),
+                ImmutableDataAddress::Ordinal(Ordinal(end)),
                 ImmutableDataAddress::Key(ImmutableDataKey([end as u8; 32])),
             ] {
                 assert!(matches!(
@@ -112,10 +125,10 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
         storage.sync().unwrap();
         let mut tx = store.begin_write().unwrap();
         storage
-            .bind_key(&mut tx, "events", ImmutableDataKey([1; 32]), 0)
+            .bind_key(&mut tx, "events", ImmutableDataKey([1; 32]), Ordinal(0))
             .unwrap();
         storage
-            .record_commit_range(&mut tx, "events", 1, 0..2)
+            .record_commit_range(&mut tx, "events", 1, Ordinal(0)..Ordinal(2))
             .unwrap();
         tx.put(Table("CallerState"), b"published", &1u64.to_be_bytes())
             .unwrap();
@@ -128,22 +141,22 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
         storage.sync().unwrap();
         let mut tx = store.begin_write().unwrap();
         storage
-            .bind_key(&mut tx, "events", ImmutableDataKey([2; 32]), 2)
+            .bind_key(&mut tx, "events", ImmutableDataKey([2; 32]), Ordinal(2))
             .unwrap();
         storage
-            .record_commit_range(&mut tx, "events", 2, 2..3)
+            .record_commit_range(&mut tx, "events", 2, Ordinal(2)..Ordinal(3))
             .unwrap();
         storage
-            .record_commit_range(&mut tx, "events", 7, 3..4)
+            .record_commit_range(&mut tx, "events", 7, Ordinal(3)..Ordinal(4))
             .unwrap();
         tx.put(Table("CallerState"), b"published", &7u64.to_be_bytes())
             .unwrap();
         drop(tx); // simulate publication abort
         assert_eq!(
-            metadata::ordinal_for_key(&old, 0, ImmutableDataKey([2; 32])).unwrap(),
+            metadata::ordinal_for_key(&old, SegmentId(0), ImmutableDataKey([2; 32])).unwrap(),
             None
         );
-        assert_eq!(metadata::commit_range(&old, 0, 2).unwrap(), None);
+        assert_eq!(metadata::commit_range(&old, SegmentId(0), 2).unwrap(), None);
         assert_eq!(
             old.get(Table("CallerState"), b"published").unwrap(),
             Some(1u64.to_be_bytes().to_vec())
@@ -151,7 +164,7 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
         // Physical rows remain readable until the caller rolls them back.
         assert_eq!(
             storage
-                .get("events", 3, &options)
+                .get("events", Ordinal(3), &options)
                 .unwrap()
                 .get::<u64>("height")
                 .unwrap(),
@@ -160,7 +173,7 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
         storage.truncate("events", original_end).unwrap();
         storage.sync().unwrap();
         assert!(matches!(
-            storage.get("events", 2, &options),
+            storage.get("events", Ordinal(2), &options),
             Err(ImmutableDataStorageError::NotFound)
         ));
         assert_eq!(
@@ -173,7 +186,7 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
         let store = MdbxStore::open(&kv).unwrap();
         let mut storage = ImmutableDataStorage::open(config(), [9; 32], &files).unwrap();
         let tx = store.begin_read().unwrap();
-        assert_eq!(storage.end_ordinal("events").unwrap(), 2);
+        assert_eq!(storage.end_ordinal("events").unwrap(), Ordinal(2));
         assert_eq!(
             storage
                 .get_by_key(&tx, "events", ImmutableDataKey([1; 32]), &options)
@@ -193,14 +206,14 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
                 .is_empty()
         );
         drop(tx);
-        assert_eq!(storage.append("events", 2, &row(22)).unwrap(), 2);
+        assert_eq!(storage.append("events", 2, &row(22)).unwrap(), Ordinal(2));
         storage.sync().unwrap();
         let mut tx = store.begin_write().unwrap();
         storage
-            .bind_key(&mut tx, "events", ImmutableDataKey([2; 32]), 2)
+            .bind_key(&mut tx, "events", ImmutableDataKey([2; 32]), Ordinal(2))
             .unwrap();
         storage
-            .record_commit_range(&mut tx, "events", 2, 2..3)
+            .record_commit_range(&mut tx, "events", 2, Ordinal(2)..Ordinal(3))
             .unwrap();
         tx.commit().unwrap();
     }
@@ -215,7 +228,10 @@ fn caller_publishes_key_and_range_metadata_and_rolls_back_files_explicitly() {
             .unwrap(),
         22
     );
-    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), Some(2..3));
+    assert_eq!(
+        metadata::commit_range(&tx, SegmentId(0), 2).unwrap(),
+        Some(Ordinal(2)..Ordinal(3))
+    );
 }
 
 #[test]
@@ -228,10 +244,10 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
     files.sync().unwrap();
     let mut tx = store.begin_write().unwrap();
     files
-        .bind_key(&mut tx, "events", ImmutableDataKey([1; 32]), 0)
+        .bind_key(&mut tx, "events", ImmutableDataKey([1; 32]), Ordinal(0))
         .unwrap();
     files
-        .record_commit_range(&mut tx, "events", 1, 0..1)
+        .record_commit_range(&mut tx, "events", 1, Ordinal(0)..Ordinal(1))
         .unwrap();
     let empty = Roots {
         state: RootRef::Empty,
@@ -252,14 +268,14 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
         branches
             .immutable_data_append(id, "events", Some(ImmutableDataKey([2; 32])), row(11))
             .unwrap(),
-        1
+        Ordinal(1)
     );
     branches.seal(id).unwrap();
     assert_eq!(
         branches
             .immutable_data_append(id, "events", None, row(12))
             .unwrap(),
-        2
+        Ordinal(2)
     );
     assert!(matches!(
         reader.get(
@@ -267,17 +283,22 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
             3,
             0,
             "events",
-            golemdb_immutable_data::ImmutableDataAddress::Ordinal(1),
+            golemdb_immutable_data::ImmutableDataAddress::Ordinal(Ordinal(1)),
             &ImmutableDataReadOptions::all()
         ),
         Err(ImmutableDataStorageError::NotFound)
     ));
-    branches.immutable_data_truncate(id, "events", 1).unwrap();
+    branches
+        .immutable_data_truncate(id, "events", Ordinal(1))
+        .unwrap();
     branches.discard(id).unwrap();
     let tx = store.begin_read().unwrap();
-    assert_eq!(metadata::end_ordinal_at(&tx, 0, 3).unwrap(), 1);
     assert_eq!(
-        metadata::ordinal_for_key(&tx, 0, ImmutableDataKey([2; 32])).unwrap(),
+        metadata::end_ordinal_at(&tx, SegmentId(0), 3).unwrap(),
+        Ordinal(1)
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(0), ImmutableDataKey([2; 32])).unwrap(),
         None
     );
     assert_eq!(branches.head().unwrap().get(), 3);
@@ -285,7 +306,7 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
     drop(branches);
     drop(reader);
     let files = ImmutableDataStorage::open(config(), [9; 32], dir.path().join("files")).unwrap();
-    assert_eq!(files.end_ordinal("events").unwrap(), 1);
+    assert_eq!(files.end_ordinal("events").unwrap(), Ordinal(1));
 }
 
 #[test]
@@ -299,10 +320,10 @@ fn opening_recovers_from_the_history_floor() {
     files.sync().unwrap();
     let mut tx = store.begin_write().unwrap();
     files
-        .record_commit_range(&mut tx, "events", 1, 0..1)
+        .record_commit_range(&mut tx, "events", 1, Ordinal(0)..Ordinal(1))
         .unwrap();
     files
-        .record_commit_range(&mut tx, "events", 4, 1..2)
+        .record_commit_range(&mut tx, "events", 4, Ordinal(1)..Ordinal(2))
         .unwrap();
     let empty = Roots {
         state: RootRef::Empty,

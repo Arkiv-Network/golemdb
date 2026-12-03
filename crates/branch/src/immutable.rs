@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use golemdb_immutable_data::{
-    ImmutableDataConfig, ImmutableDataKey, ImmutableDataRow, ImmutableDataSchema,
-    ImmutableDataStorageError as Error, StorageResult, metadata,
+    ImmutableDataConfig, ImmutableDataKey, ImmutableDataOrdinal as Ordinal, ImmutableDataRow,
+    ImmutableDataSchema, ImmutableDataSegmentId as SegmentId, ImmutableDataStorageError as Error,
+    StorageResult, metadata,
 };
 use golemdb_storage::ReadTransaction;
 
@@ -13,16 +14,16 @@ use golemdb_storage::ReadTransaction;
 pub(crate) struct ImmutableSegments(BTreeMap<String, Segment>);
 
 pub(crate) struct Segment {
-    pub(crate) id: u32,
+    pub(crate) id: SegmentId,
     pub(crate) schema: ImmutableDataSchema,
 }
 
 impl ImmutableSegments {
-    pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = SegmentId> + '_ {
         self.0.values().map(|segment| segment.id)
     }
 
-    pub(crate) fn by_id(&self, id: u32) -> &Segment {
+    pub(crate) fn by_id(&self, id: SegmentId) -> &Segment {
         self.0
             .values()
             .find(|s| s.id == id)
@@ -51,18 +52,18 @@ impl ImmutableSegments {
 /// the same ordinal; ordinary head checks invalidate losing branches.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ImmutableStaging {
-    segments: BTreeMap<u32, SegmentBatch>,
+    segments: BTreeMap<SegmentId, SegmentBatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SegmentBatch {
     // Published segment end at branch origin; the first ordinal available for staging.
-    pub(crate) first_ordinal: u64,
+    pub(crate) first_ordinal: Ordinal,
     pub(crate) rows: Vec<(Option<ImmutableDataKey>, ImmutableDataRow)>,
 }
 
 impl SegmentBatch {
-    pub(crate) fn end(&self) -> StorageResult<u64> {
+    pub(crate) fn end(&self) -> StorageResult<Ordinal> {
         self.first_ordinal
             .checked_add(u64::try_from(self.rows.len()).map_err(|_| Error::Overflow)?)
             .ok_or(Error::Overflow)
@@ -70,7 +71,7 @@ impl SegmentBatch {
 }
 
 impl ImmutableStaging {
-    pub(crate) fn batches(&self) -> impl Iterator<Item = (u32, &SegmentBatch)> {
+    pub(crate) fn batches(&self) -> impl Iterator<Item = (SegmentId, &SegmentBatch)> {
         self.segments
             .iter()
             .filter(|(_, b)| !b.rows.is_empty())
@@ -87,7 +88,7 @@ impl ImmutableStaging {
         segment: &Segment,
         key: Option<ImmutableDataKey>,
         row: ImmutableDataRow,
-    ) -> StorageResult<u64> {
+    ) -> StorageResult<Ordinal> {
         segment.schema.validate_row(&row)?;
         let ordinal = match self.segments.get(&segment.id) {
             Some(batch) => batch.end()?,
@@ -111,7 +112,7 @@ impl ImmutableStaging {
         origin: &impl ReadTransaction,
         commit: u64,
         segment: &Segment,
-        from: u64,
+        from: Ordinal,
     ) -> StorageResult<()> {
         let Some(batch) = self.segments.get_mut(&segment.id) else {
             return if from == metadata::end_ordinal_at(origin, segment.id, commit)? {

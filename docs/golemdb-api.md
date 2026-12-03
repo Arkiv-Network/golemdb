@@ -783,7 +783,7 @@ The interface exists; the storage does not. **Every immutable-data call returns
 or unknown segments. Nothing is validated, staged, allocated, read or written.
 
 ```rust
-pub type ImmutableDataOrdinal = u64;          // dense per segment; provisional until commit
+pub struct ImmutableDataOrdinal(pub u64);     // dense per segment; provisional until commit
 pub type ImmutableDataRow = Vec<Vec<u8>>;     // one opaque byte array per column
 pub struct ImmutableDataKey(pub [u8; 32]);    // optional; the newest row with a key wins
 pub enum ImmutableDataAddress { Ordinal(ImmutableDataOrdinal), Key(ImmutableDataKey) }

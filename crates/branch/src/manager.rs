@@ -8,7 +8,9 @@ use std::{
     time::Instant,
 };
 
-use golemdb_immutable_data::{ImmutableDataKey, ImmutableDataRow, ImmutableDataStorage};
+use golemdb_immutable_data::{
+    ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataRow, ImmutableDataStorage,
+};
 use golemdb_merkle::HashProvider;
 use golemdb_pruning::{Pruner, PruningConfig};
 use golemdb_storage::{ReadTransaction, Store};
@@ -317,7 +319,7 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
         segment: &str,
         key: Option<ImmutableDataKey>,
         row: ImmutableDataRow,
-    ) -> Result<u64> {
+    ) -> Result<ImmutableDataOrdinal> {
         self.with_branch(branch_id, |state, origin| {
             let segment = self.inner.immutable_segments.get(segment)?;
             state
@@ -335,7 +337,7 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
         &self,
         branch_id: BranchId,
         segment: &str,
-        from_ordinal: u64,
+        from_ordinal: ImmutableDataOrdinal,
     ) -> Result<()> {
         self.with_branch(branch_id, |state, origin| {
             let segment = self.inner.immutable_segments.get(segment)?;

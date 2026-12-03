@@ -1,6 +1,9 @@
 use super::test_sync::{Point, TIMEOUT, signal_contention, with_hook};
 use super::*;
-use crate::{ImmutableDataColumn, ImmutableDataSchema};
+use crate::{
+    ImmutableDataColumn, ImmutableDataOrdinal as Ordinal, ImmutableDataSchema,
+    ImmutableDataSegmentId as SegmentId,
+};
 use std::sync::mpsc;
 
 #[test]
@@ -29,8 +32,20 @@ fn committed_get_does_not_list_directory() {
         let ordinal = ordinal as u64;
         let row = ImmutableDataRow::new(vec![CellValue::from_bytes(b"published")]);
         storage.append("events", commit, &row).unwrap();
-        metadata::record_commit_range(&mut tx, 0, commit, ordinal..ordinal + 1).unwrap();
-        metadata::bind_key(&mut tx, 0, ImmutableDataKey([ordinal as u8; 32]), ordinal).unwrap();
+        metadata::record_commit_range(
+            &mut tx,
+            SegmentId(0),
+            commit,
+            Ordinal(ordinal)..Ordinal(ordinal + 1),
+        )
+        .unwrap();
+        metadata::bind_key(
+            &mut tx,
+            SegmentId(0),
+            ImmutableDataKey([ordinal as u8; 32]),
+            Ordinal(ordinal),
+        )
+        .unwrap();
     }
     storage.sync().unwrap();
     tx.commit().unwrap();
@@ -38,7 +53,7 @@ fn committed_get_does_not_list_directory() {
     let reader = storage.reader();
     for ordinal in 0..3 {
         for address in [
-            ImmutableDataAddress::Ordinal(ordinal),
+            ImmutableDataAddress::Ordinal(Ordinal(ordinal)),
             ImmutableDataAddress::Key(ImmutableDataKey([ordinal as u8; 32])),
         ] {
             let row = with_hook(
@@ -70,7 +85,7 @@ fn reopened_file_tail_recovery_waits_for_live_mmaps() {
     for append in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let segment = Segment {
-            id: 0,
+            id: SegmentId(0),
             schema: ImmutableDataSchema::new("events", vec![ImmutableDataColumn::new("body")])
                 .unwrap(),
             compression: ImmutableDataCompression::None,
@@ -117,7 +132,7 @@ fn reopened_file_tail_recovery_waits_for_live_mmaps() {
 fn deleting_pruned_files_waits_for_live_mmaps() {
     let dir = tempfile::tempdir().unwrap();
     let segment = Segment {
-        id: 0,
+        id: SegmentId(0),
         schema: ImmutableDataSchema::new("events", vec![ImmutableDataColumn::new("body")]).unwrap(),
         compression: ImmutableDataCompression::None,
     };
@@ -159,7 +174,7 @@ fn append_runs_with_live_mmaps_but_tail_cleanup_waits_for_them() {
         for recovery in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let segment = Segment {
-                id: 0,
+                id: SegmentId(0),
                 schema: ImmutableDataSchema::new("events", vec![ImmutableDataColumn::new("body")])
                     .unwrap(),
                 compression,
@@ -209,7 +224,7 @@ fn append_runs_with_live_mmaps_but_tail_cleanup_waits_for_them() {
 fn partial_column_append_blocks_physical_operations_until_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let segment = Segment {
-        id: 0,
+        id: SegmentId(0),
         schema: ImmutableDataSchema::new(
             "events",
             vec![
@@ -293,7 +308,7 @@ fn last_published_column_remains_exact_while_writer_extends_the_same_file() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let segment = Segment {
-            id: 0,
+            id: SegmentId(0),
             schema: ImmutableDataSchema::new(
                 "events",
                 vec![

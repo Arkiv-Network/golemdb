@@ -1,7 +1,11 @@
 use crate::{
-    ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey, ImmutableDataReadOptions,
-    ImmutableDataRow, ImmutableDataSchema, ImmutableDataStorageError as Error, StorageResult,
-    backend::Backend, files::NippyJarStorage, memory::MemoryStorage, metadata,
+    ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey,
+    ImmutableDataOrdinal as Ordinal, ImmutableDataReadOptions, ImmutableDataRow,
+    ImmutableDataSchema, ImmutableDataSegmentId, ImmutableDataStorageError as Error, StorageResult,
+    backend::{Backend, raw},
+    files::NippyJarStorage,
+    memory::MemoryStorage,
+    metadata,
 };
 use golemdb_storage::{ReadTransaction, WriteTransaction};
 use std::{
@@ -13,7 +17,7 @@ use std::{
 
 /// Validated genesis declaration shared with the private physical backends.
 pub(crate) struct Segment {
-    pub id: u32,
+    pub id: ImmutableDataSegmentId,
     pub schema: ImmutableDataSchema,
     pub compression: ImmutableDataCompression,
 }
@@ -129,7 +133,14 @@ impl ImmutableDataStorage {
             .catalogue
             .segments
             .iter()
-            .map(|segment| metadata::recovery_ranges(tx, segment.id, commit, span, floor))
+            .map(|segment| {
+                Ok(
+                    metadata::recovery_ranges(tx, segment.id, commit, span, floor)?
+                        .into_iter()
+                        .map(|(start, range)| (start, raw(range)))
+                        .collect(),
+                )
+            })
             .collect::<StorageResult<Vec<_>>>()?;
         let backend = self
             .backend
@@ -163,7 +174,7 @@ impl ImmutableDataStorage {
         segment: &str,
         commit: u64,
         row: &ImmutableDataRow,
-    ) -> StorageResult<u64> {
+    ) -> StorageResult<Ordinal> {
         let segment = self.catalogue.segment(segment)?;
         segment.schema.validate_row(row)?;
         let payloads: Vec<_> = row.payloads().collect();
@@ -174,6 +185,7 @@ impl ImmutableDataStorage {
             .get_mut()
             .map_err(|_| Error::Invalid("physical storage lock poisoned"))?
             .append(segment, commit, &payloads)
+            .map(Ordinal)
     }
 
     /// Read a physical row, regardless of database publication. A read may flush
@@ -181,32 +193,33 @@ impl ImmutableDataStorage {
     pub fn get(
         &self,
         segment: &str,
-        ordinal: u64,
+        ordinal: Ordinal,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<ImmutableDataRow> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        let raw = self
+        let row = self
             .backend()?
-            .get(segment, ordinal, projection.indices())?;
-        Ok(projection.decode(&raw.iter().map(Vec::as_slice).collect::<Vec<_>>())?)
+            .get(segment, ordinal.0, projection.indices())?;
+        Ok(projection.decode(&row.iter().map(Vec::as_slice).collect::<Vec<_>>())?)
     }
 
     /// Exclusive physical end, including successful buffered appends; zero for
     /// an empty segment. Publication checks it against the metadata boundary.
-    pub fn end_ordinal(&self, segment: &str) -> StorageResult<u64> {
+    pub fn end_ordinal(&self, segment: &str) -> StorageResult<Ordinal> {
         self.backend()?
             .end_ordinal(self.catalogue.segment(segment)?)
+            .map(Ordinal)
     }
 
     /// Remove the physical tail [from_ordinal, end), including later files.
     /// Does not modify key/range metadata. The caller owns rollback and must not
     /// truncate data still referenced by published metadata.
-    pub fn truncate(&mut self, segment: &str, from_ordinal: u64) -> StorageResult<()> {
+    pub fn truncate(&mut self, segment: &str, from_ordinal: Ordinal) -> StorageResult<()> {
         self.backend
             .get_mut()
             .map_err(|_| Error::Invalid("physical storage lock poisoned"))?
-            .truncate(self.catalogue.segment(segment)?, from_ordinal)
+            .truncate(self.catalogue.segment(segment)?, from_ordinal.0)
     }
 
     /// Durably flush all pending file changes before the caller publishes KV.
@@ -225,10 +238,10 @@ impl ImmutableDataStorage {
         tx: &mut impl WriteTransaction,
         segment: &str,
         key: ImmutableDataKey,
-        ordinal: u64,
+        ordinal: Ordinal,
     ) -> StorageResult<()> {
         let segment = self.catalogue.segment(segment)?;
-        self.backend()?.get(segment, ordinal, &[])?;
+        self.backend()?.get(segment, ordinal.0, &[])?;
         metadata::bind_key(tx, segment.id, key, ordinal)
     }
 
@@ -252,14 +265,14 @@ impl ImmutableDataStorage {
         tx: &mut impl WriteTransaction,
         segment: &str,
         commit: u64,
-        range: Range<u64>,
+        range: Range<Ordinal>,
     ) -> StorageResult<()> {
         if range.start >= range.end {
             return Err(Error::Invalid("commit range must be nonempty"));
         }
         let segment = self.catalogue.segment(segment)?;
         self.backend()?
-            .read_range(segment, commit, range.clone(), &[])?;
+            .read_range(segment, commit, raw(range.clone()), &[])?;
         metadata::record_commit_range(tx, segment.id, commit, range)
     }
 
@@ -278,7 +291,7 @@ impl ImmutableDataStorage {
             return Ok(vec![]);
         };
         self.backend()?
-            .read_range(segment, commit, range, projection.indices())
+            .read_range(segment, commit, raw(range), projection.indices())
             .map_err(|err| match err {
                 Error::NotFound | Error::Invalid(_) => {
                     Error::Corrupt("commit range refers to missing physical rows")
