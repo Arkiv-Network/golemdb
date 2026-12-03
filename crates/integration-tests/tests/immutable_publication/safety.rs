@@ -171,7 +171,7 @@ fn file_failures(store: impl Store + Clone + 'static, path: &Path, during_sync: 
             &store,
             &reader,
             "events",
-            ImmutableDataAddress::Ordinal(0),
+            ImmutableDataAddress::Ordinal(Ordinal(0)),
             &ImmutableDataReadOptions::all()
         )
         .unwrap(),
@@ -191,17 +191,29 @@ fn file_failures(store: impl Store + Clone + 'static, path: &Path, during_sync: 
     ));
     assert_eq!(branches.commit(pending).unwrap(), CommitId::new(2));
     let tx = store.begin_read().unwrap();
-    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), Some(1..2));
-    assert_eq!(metadata::commit_range(&tx, 1, 2).unwrap(), Some(0..1));
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(1));
-    assert_eq!(metadata::ordinal_for_key(&tx, 1, key(2)).unwrap(), Some(0));
+    assert_eq!(
+        metadata::commit_range(&tx, SegmentId(0), 2).unwrap(),
+        Some(Ordinal(1)..Ordinal(2))
+    );
+    assert_eq!(
+        metadata::commit_range(&tx, SegmentId(1), 2).unwrap(),
+        Some(Ordinal(0)..Ordinal(1))
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(0), key(2)).unwrap(),
+        Some(Ordinal(1))
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(1), key(2)).unwrap(),
+        Some(Ordinal(0))
+    );
     drop(tx);
     assert_eq!(
         read(
             &store,
             &reader,
             "events",
-            ImmutableDataAddress::Ordinal(1),
+            ImmutableDataAddress::Ordinal(Ordinal(1)),
             &ImmutableDataReadOptions::all()
         )
         .unwrap(),
@@ -212,7 +224,7 @@ fn file_failures(store: impl Store + Clone + 'static, path: &Path, during_sync: 
             &store,
             &reader,
             "receipts",
-            ImmutableDataAddress::Ordinal(0),
+            ImmutableDataAddress::Ordinal(Ordinal(0)),
             &ImmutableDataReadOptions::all()
         )
         .unwrap(),

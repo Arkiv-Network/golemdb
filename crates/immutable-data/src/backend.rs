@@ -1,5 +1,5 @@
 use crate::{
-    ImmutableDataStorageError as Error, StorageResult,
+    ImmutableDataOrdinal, ImmutableDataStorageError as Error, StorageResult,
     files::{FileSet, NippyJarStorage},
     memory::MemoryStorage,
     storage::Segment,
@@ -106,6 +106,11 @@ impl Backend {
             Self::Memory(_) => Ok(()),
         }
     }
+}
+
+/// Backends count rows by raw position.
+pub(crate) fn raw(range: Range<ImmutableDataOrdinal>) -> Range<u64> {
+    range.start.0..range.end.0
 }
 
 /// Commit is only a routing coordinate. Check the exclusive end for overflow.

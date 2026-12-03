@@ -1,5 +1,6 @@
 use crate::{
-    ImmutableDataCompression, ImmutableDataStorageError as Error, StorageResult,
+    ImmutableDataCompression, ImmutableDataSegmentId, ImmutableDataStorageError as Error,
+    StorageResult,
     backend::{PayloadRow, span_start},
     storage::Segment,
 };
@@ -78,7 +79,7 @@ pub(crate) struct FileSet {
     span: u64,
     // Shared while readers' mmaps live; exclusive for tail cleanup and pruned-file
     // deletion. Holds each segment's file floor: spans before it may have no file.
-    cleanup: RwLock<BTreeMap<u32, u64>>,
+    cleanup: RwLock<BTreeMap<ImmutableDataSegmentId, u64>>,
     _lock: File,
 }
 impl FileSet {
@@ -135,7 +136,9 @@ impl FileSet {
         Ok(file_floors.get(&segment.id).copied().unwrap_or(0))
     }
 
-    fn lock_cleanup(&self) -> StorageResult<RwLockWriteGuard<'_, BTreeMap<u32, u64>>> {
+    fn lock_cleanup(
+        &self,
+    ) -> StorageResult<RwLockWriteGuard<'_, BTreeMap<ImmutableDataSegmentId, u64>>> {
         #[cfg(not(test))]
         let guard = self.cleanup.write();
         #[cfg(test)]
@@ -201,7 +204,7 @@ impl FileSet {
         let h = jar.user_header();
         if h.format != 1
             || h.genesis_id != self.genesis_id
-            || h.segment != segment.id
+            || h.segment != segment.id.0
             || h.first_commit != start
         {
             return Err(Error::Corrupt(
@@ -333,7 +336,7 @@ impl FileSet {
 /// The single mutable writer owns buffers; cloneable FileSet handles own only
 /// directory identity and cleanup coordination. Buffers drop before ownership.
 pub(crate) struct NippyJarStorage {
-    active: BTreeMap<u32, ActiveFile>,
+    active: BTreeMap<ImmutableDataSegmentId, ActiveFile>,
     files: Arc<FileSet>,
 }
 impl NippyJarStorage {
@@ -401,7 +404,7 @@ impl NippyJarStorage {
             let header = FileHeader {
                 format: 1,
                 genesis_id: self.files.genesis_id,
-                segment: segment.id,
+                segment: segment.id.0,
                 first_commit: start,
                 first_ordinal: ordinal,
             };
@@ -728,7 +731,11 @@ impl NippyJarStorage {
 }
 
 /// Raise a segment's file floor; it never decreases.
-fn raise(file_floors: &mut BTreeMap<u32, u64>, segment: u32, start: u64) {
+fn raise(
+    file_floors: &mut BTreeMap<ImmutableDataSegmentId, u64>,
+    segment: ImmutableDataSegmentId,
+    start: u64,
+) {
     let floor = file_floors.entry(segment).or_default();
     *floor = (*floor).max(start);
 }
