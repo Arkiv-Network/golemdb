@@ -76,9 +76,9 @@ pub(crate) struct FileSet {
     directory: PathBuf,
     genesis_id: [u8; 32],
     span: u64,
-    // Readers hold shared access for the lifetime of their local mmaps. Only
-    // destructive tail cleanup takes exclusive access; ordinary append/sync do not.
-    cleanup: RwLock<()>,
+    // Shared while readers' mmaps live; exclusive for tail cleanup and pruned-file
+    // deletion. Holds each segment's file floor: spans before it may have no file.
+    cleanup: RwLock<BTreeMap<u32, u64>>,
     _lock: File,
 }
 impl FileSet {
@@ -109,12 +109,33 @@ impl FileSet {
             directory,
             genesis_id,
             span,
-            cleanup: RwLock::new(()),
+            cleanup: RwLock::new(BTreeMap::new()),
             _lock: lock,
         })
     }
 
-    fn lock_cleanup(&self) -> StorageResult<RwLockWriteGuard<'_, ()>> {
+    fn remove(&self, segment: &Segment, start: u64, extensions: &[&str]) -> StorageResult<()> {
+        let path = self.path(segment, start)?;
+        for ext in extensions {
+            match fs::remove_file(path.with_extension(ext)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// A segment's file floor: spans before it may have no file.
+    fn file_floor(&self, segment: &Segment) -> StorageResult<u64> {
+        let file_floors = self
+            .cleanup
+            .read()
+            .map_err(|_| Error::Invalid("file cleanup lock poisoned"))?;
+        Ok(file_floors.get(&segment.id).copied().unwrap_or(0))
+    }
+
+    fn lock_cleanup(&self) -> StorageResult<RwLockWriteGuard<'_, BTreeMap<u32, u64>>> {
         #[cfg(not(test))]
         let guard = self.cleanup.write();
         #[cfg(test)]
@@ -293,13 +314,18 @@ impl FileSet {
         range: Range<u64>,
         columns: &[usize],
     ) -> StorageResult<Vec<PayloadRow>> {
-        let _read = self
+        let file_floors = self
             .cleanup
             .read()
             .map_err(|_| Error::Invalid("file cleanup lock poisoned"))?;
+        let start = span_start(commit, self.span)?;
+        // A reader on a snapshot from before the floor moved may still ask.
+        if start < file_floors.get(&segment.id).copied().unwrap_or(0) {
+            return Err(Error::Pruned);
+        }
         // The caller resolves the shard from its published metadata snapshot.
         // Directory iteration can omit an atomically replaced .conf.
-        let jar = self.configuration(segment, span_start(commit, self.span)?)?;
+        let jar = self.configuration(segment, start)?;
         self.read_rows(jar, range, columns, true)
     }
 }
@@ -425,7 +451,7 @@ impl NippyJarStorage {
         ranges: &BTreeMap<u64, Range<u64>>,
     ) -> StorageResult<()> {
         let files = self.files.clone();
-        let _cleanup = files.lock_cleanup()?;
+        let mut file_floors = files.lock_cleanup()?;
         self.active.remove(&segment.id);
         let starts = self.files.starts(segment)?;
         let mut keep = Vec::new();
@@ -504,19 +530,47 @@ impl NippyJarStorage {
                 }
             }
         }
+        if let Some(&oldest) = ranges.keys().next() {
+            raise(&mut file_floors, segment.id, oldest);
+        }
         for start in starts {
-            let path = self.files.path(segment, start)?;
             let extensions: &[&str] = if ranges.contains_key(&start) {
                 &["tmp"]
             } else {
                 &["jar", "off", "conf", "tmp"]
             };
-            for ext in extensions {
-                match fs::remove_file(path.with_extension(ext)) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e.into()),
-                }
+            self.files.remove(segment, start, extensions)?;
+        }
+        File::open(&self.files.directory)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Delete files wholly before `floor`, except the newest, which records where
+    /// ordinals continue. The caller excludes other writers.
+    pub(crate) fn delete_pruned(&self, segment: &Segment, floor: u64) -> StorageResult<()> {
+        // Spans before the floor's own span end before the floor.
+        let boundary = span_start(floor, self.files.span)?;
+        // Nothing to delete until the boundary passes the file floor; leftovers
+        // of a failed deletion wait for the next span or reopen.
+        if self.files.file_floor(segment)? >= boundary {
+            return Ok(());
+        }
+        let starts = self.files.starts(segment)?;
+        let Some((&newest, older)) = starts.split_first() else {
+            return Ok(());
+        };
+        // Newest first, so the files before the boundary are the tail.
+        let pruned = &older[older.partition_point(|&start| start >= boundary)..];
+        if pruned.is_empty() {
+            return Ok(());
+        }
+        {
+            // Hold the guard while deleting, not through the directory sync.
+            let mut file_floors = self.files.lock_cleanup()?;
+            raise(&mut file_floors, segment.id, boundary.min(newest));
+            for &start in pruned {
+                self.files
+                    .remove(segment, start, &["jar", "off", "conf", "tmp"])?;
             }
         }
         File::open(&self.files.directory)?.sync_all()?;
@@ -671,6 +725,12 @@ impl NippyJarStorage {
         File::open(&self.files.directory)?.sync_all()?;
         Ok(())
     }
+}
+
+/// Raise a segment's file floor; it never decreases.
+fn raise(file_floors: &mut BTreeMap<u32, u64>, segment: u32, start: u64) {
+    let floor = file_floors.entry(segment).or_default();
+    *floor = (*floor).max(start);
 }
 
 fn end(jar: &NippyJar<FileHeader>) -> StorageResult<u64> {

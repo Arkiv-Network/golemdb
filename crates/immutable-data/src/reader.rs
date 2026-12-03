@@ -11,8 +11,9 @@ use std::sync::Arc;
 /// Values own their bytes and no file mappings escape a call. Clones keep the
 /// directory owned until the last writer/reader is dropped. Rows of commits
 /// before the caller's `earliest` are pruned: reads of them return `Pruned`, and
-/// a key bound to one returns `NotFound`. `earliest` must be at least the floor
-/// given to recovery, whose deleted files would otherwise read as corrupt.
+/// a key bound to one returns `NotFound`. `earliest` must be at least the
+/// snapshot's history floor; older snapshots also get `Pruned` for rows whose
+/// files were deleted since.
 #[derive(Clone)]
 pub struct ImmutableDataReader {
     pub(crate) catalogue: Arc<Catalogue>,
@@ -80,7 +81,11 @@ impl ImmutableDataReader {
                 ordinal..ordinal + 1,
                 projection.indices(),
             )
-            .map_err(missing_row)?;
+            .map_err(|error| match (error, address) {
+                // A snapshot from before the floor moved resolved the key.
+                (Error::Pruned, ImmutableDataAddress::Key(_)) => Error::NotFound,
+                (error, _) => missing_row(error),
+            })?;
         let raw = rows
             .pop()
             .ok_or(Error::Corrupt("missing published immutable row"))?;

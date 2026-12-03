@@ -141,6 +141,20 @@ impl ImmutableDataStorage {
         backend.sync()
     }
 
+    /// Delete each segment's files wholly before `floor`, except its newest. Call
+    /// after `floor` is published, under the same exclusion as appends; the floor
+    /// must never decrease.
+    pub fn delete_pruned(&mut self, floor: u64) -> StorageResult<()> {
+        let backend = self
+            .backend
+            .get_mut()
+            .map_err(|_| Error::Invalid("physical storage lock poisoned"))?;
+        for segment in &self.catalogue.segments {
+            backend.delete_pruned(segment, floor)?;
+        }
+        Ok(())
+    }
+
     /// Append one complete typed row. `commit` selects the file's commit span;
     /// this does not publish a database commit or bind a key. Multiple appends
     /// reuse the active writer and are made durable together by `sync`.

@@ -26,6 +26,7 @@ Column names retain the cell user-name grammar in genesis configuration.
 | `truncate(segment, from)` | Remove the physical tail `[from, end)`, including later files. |
 | `sync()` | Synchronize pending data, offsets, configurations and directory entries. |
 | `recover(tx, commit, floor)` | Restore physical tails to the supplied durable commit-range snapshot, without changing metadata (see Recovery). |
+| `delete_pruned(floor)` | Delete each segment's files wholly before a published `floor`, except its newest (see Recovery). |
 | `bind_key(tx, segment, key, ordinal)` | Stage a bidirectional binding to an existing physical row; a key already bound moves to the new row. |
 | `get_by_key(tx, segment, key, &options)` | Resolve the binding from the supplied transaction and read that ordinal. |
 | `record_commit_range(tx, segment, commit, range)` | Stage one nonempty range contained in that commit's file span. |
@@ -46,8 +47,10 @@ published KV snapshot and the commit number read from that same snapshot. It nev
 reads head itself, accepts no branch handle, and never locks or flushes the append
 writer.
 Rows of commits before `earliest` are pruned: reading them by ordinal or commit
-returns `Pruned`, by key `NotFound`. `earliest` must be at least the floor given to
-`recover`, whose deleted files would otherwise read as corrupt.
+returns `Pruned`, by key `NotFound`. `earliest` must be at least the history floor
+in the same snapshot; reads below it may find pruned metadata and report corruption.
+A reader on a snapshot from before the floor moved gets `Pruned` too for rows whose
+files were deleted since.
 
 Keys, ranges and ordinal bounds come from the snapshot. Future commits and
 unpublished ordinals are rejected. File discovery is bounded by the segment's
@@ -195,13 +198,15 @@ recovery waits for file readers internally. Recovery does not inspect or write
 `Superblock/head` and never changes key/range metadata.
 
 Rows of commits before `floor` may be pruned. Files wholly before it are deleted,
-except each segment's newest, which records the published end. Recovery after a
-failed publication can thus delete a file that a reader on a snapshot from before
-the floor moved still expects; until reads are guarded against it, that reader
-gets a corruption error. Pruning must remove ranges oldest first and keep each
-segment's last range before the floor, where the remaining ordinals start;
-otherwise recovery reports a gap or restarts ordinals at 0. The floor must never
-decrease: deleted files cannot be recovered.
+except each segment's newest, which records the published end. Recovery deletes
+them, and so does `delete_pruned`, which branch publication calls after a commit
+that moved the floor. A reader on a snapshot from before the floor moved may still
+ask for such a row: before deleting, both raise a per-segment bound under the
+exclusive cleanup guard, and committed reads below it return `Pruned` under the
+shared guard. Pruning must remove ranges oldest first and keep each segment's last
+range before the floor, where the remaining ordinals start; otherwise recovery
+reports a gap or restarts ordinals at 0. The floor must never decrease: deleted
+files cannot be recovered.
 
 Recovery scans ranges once per segment, checks contiguous ordinals and rejects
 future entries, then groups them by file span. Required file identities, row counts
@@ -225,5 +230,4 @@ Publication coordination and startup recovery live in `golemdb-branch`. The
 `golemdb-api` facade opens storage once, retains its independent reader and a
 shared store handle, and transfers storage to the branch manager. Committed reads
 use the API's store snapshot directly. The facade exposes typed rows and projections.
-Deleting pruned files after each commit, guarding reads against
-pruned-file deletion, and digests remain deferred.
+Digests remain deferred.
