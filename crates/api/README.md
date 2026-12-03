@@ -659,9 +659,8 @@ Close all database clones before reopening the same immutable directory.
 Startup recovers unpublished tails against durable commit metadata and deletes
 files of rows before the history floor.
 
-With pruning on, commits prune ranges and key bindings before the history floor.
-Deleting pruned files after each commit, guarding reads against
-pruned-file deletion, and digests remain deferred.
+With pruning on, commits prune ranges and key bindings before the history floor,
+then delete the files of rows before it. Digests remain deferred.
 
 ## Current scope
 

@@ -513,11 +513,10 @@ range bounds within its span, not exact per-commit provenance.
 
 Physical truncate removes files/rows from a supplied global ordinal onward and
 reuses those ordinals; it never changes metadata. Physical reads do not enforce
-committed visibility. `recover(tx, commit, floor)` restores
-physical tails to the supplied durable commit ranges without accessing head or
-changing metadata. It rejects missing committed data, trims unpublished tails and
-removes unpublished files. Rows of commits before `floor` may be pruned; see the
-immutable-data README.
+committed visibility. `recover(tx, commit, floor)` restores physical tails to the
+supplied durable commit ranges without accessing head or changing metadata. It
+rejects missing committed data, trims unpublished tails and removes unpublished
+files. Rows of commits before `floor` may be pruned; see the immutable-data README.
 Recovery trims/syncs offsets before data, then adjusts the native configuration;
 it is repeatable after interruption. NippyJar atomically replaces configuration
 after syncing data/offsets, so recovery needs no additional journal.
@@ -579,8 +578,8 @@ through `OpenConfig::with_immutable_data_directory`. `open_memory` uses memory.
 `from_store` requires an explicit directory when segments are declared. Paths are
 local settings outside genesis identity. `None` disables immutable storage. Close all database clones before reopening the immutable directory.
 With pruning on, publication prunes ranges and key bindings before the history
-floor; recovery deletes pruned files. Deleting them after each commit, guarding
-reads against their deletion, and digests remain deferred.
+floor, then deletes pruned files. Recovery also deletes pruned files. Reads of
+deleted files return `Pruned`. Digests remain deferred.
 
 ### History, proofs, and storage evolution
 

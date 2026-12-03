@@ -94,15 +94,12 @@ pub(crate) fn stage(
     Ok(())
 }
 
-/// Prune immutable metadata of commits before the history floor, after the
-/// history sweep has moved it. Each segment has its own MAX_BATCH_ROWS budget,
-/// like each history table.
+/// Prune immutable metadata before `floor`. Each segment gets MAX_BATCH_ROWS.
 fn prune_immutable(
     tx: &mut impl WriteTransaction,
-    head: u64,
+    floor: u64,
     segments: &ImmutableSegments,
 ) -> Result<()> {
-    let floor = Pruner::history_floor(tx, head)?;
     for segment in segments.ids() {
         metadata::prune(tx, segment, floor, MAX_BATCH_ROWS)?;
     }
@@ -133,10 +130,14 @@ pub(crate) fn publish(
     }
     writer.recovery_required = true;
     let mut attempted_commit = false;
+    let mut published_floor = None;
     let outcome = (|| -> Result<()> {
         crate::commit::stage(&mut tx, origin, sealed, hasher, pruner)?;
-        if pruner.is_some() {
-            prune_immutable(&mut tx, sealed.commit_id.get(), segments)?;
+        let floor = pruner
+            .map(|_| Pruner::history_floor(&tx, sealed.commit_id.get()))
+            .transpose()?;
+        if let Some(floor) = floor {
+            prune_immutable(&mut tx, floor, segments)?;
         }
         let started = Instant::now();
         for (id, batch) in staged.batches() {
@@ -177,11 +178,23 @@ pub(crate) fn publish(
         }
         attempted_commit = true;
         tx.commit()?;
+        published_floor = floor;
         Ok(())
     })();
     match outcome {
         Ok(()) => {
             writer.recovery_required = false;
+            // Already published: files a failed deletion leaves below the floor
+            // wait at most for the next span or reopen.
+            if let Some(floor) = published_floor
+                && let Err(error) = storage.delete_pruned(floor)
+            {
+                tracing::warn!(
+                    commit_id = sealed.commit_id.get(),
+                    %error,
+                    "deleting pruned immutable files failed"
+                );
+            }
             Ok(sealed.commit_id)
         }
         Err(failure) => {

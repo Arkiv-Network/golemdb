@@ -577,7 +577,7 @@ fn reads_before_the_pruning_window_are_refused() {
 }
 
 #[test]
-fn publication_prunes_metadata_before_the_history_floor() {
+fn publication_prunes_rows_before_the_history_floor() {
     use golemdb_immutable_data::metadata;
     use golemdb_pruning::{MAX_WAIT_COMMITS, Pruner};
 
@@ -615,10 +615,17 @@ fn publication_prunes_metadata_before_the_history_floor() {
         Some(floor - 1)
     );
     drop(tx);
-    drop(db);
-    // Reopening recovers from the pruned metadata and deletes commit 1's file.
-    let db = Database::from_store(store, &config).unwrap();
+    // Commit 1's file went once the floor passed its span; the newest stays.
     assert!(!dir.path().join("segment-events-0-2.jar").exists());
+    let newest = head / 2 * 2;
+    assert!(
+        dir.path()
+            .join(format!("segment-events-{newest}-{}.jar", newest + 2))
+            .exists()
+    );
+    drop(db);
+    // Reopening recovers from the pruned metadata and files.
+    let db = Database::from_store(store, &config).unwrap();
     assert!(matches!(
         db.immutable_data_get("events", ordinal(0), &all()),
         Err(ApiError::Pruned)
