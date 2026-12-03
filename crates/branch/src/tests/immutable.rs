@@ -2,8 +2,8 @@ use super::*;
 use golemdb_cells::{CellKey, CellNameRef, CellType, CellValue, Width};
 use golemdb_immutable_data::{
     ImmutableDataAddress, ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig,
-    ImmutableDataReadOptions, ImmutableDataSegment, ImmutableDataStorageError as DataError,
-    metadata,
+    ImmutableDataOrdinal as Ordinal, ImmutableDataReadOptions, ImmutableDataSegment,
+    ImmutableDataSegmentId as SegmentId, ImmutableDataStorageError as DataError, metadata,
 };
 use golemdb_merkle::Keccak256Hasher;
 use golemdb_storage::{MemoryStore, Table, WriteTransaction, scan_prefix};
@@ -59,7 +59,7 @@ fn entry<S: Store>(branches: &Branches<S, Keccak256Hasher>, id: BranchId) -> Ent
         .unwrap()
         .clone()
 }
-fn append<S: Store>(branches: &Branches<S, Keccak256Hasher>, id: BranchId, n: u8) -> u64 {
+fn append<S: Store>(branches: &Branches<S, Keccak256Hasher>, id: BranchId, n: u8) -> Ordinal {
     branches
         .immutable_data_append(id, "events", Some(key(n)), row(n.into()))
         .unwrap()
@@ -96,7 +96,7 @@ fn publication_checks_staged_end_against_metadata_and_physical_rows() {
         append(&branches, first, 1);
         branches.commit(first).unwrap();
         let pending = branches.begin().unwrap();
-        assert_eq!(append(&branches, pending, 2), 1);
+        assert_eq!(append(&branches, pending, 2), Ordinal(1));
         if physical_mismatch {
             // Published metadata and staged start agree; only the physical tail
             // is ahead. The later append-ordinal check must not mask this guard.
@@ -127,8 +127,11 @@ fn publication_checks_staged_end_against_metadata_and_physical_rows() {
         assert_eq!(branches.head().unwrap(), CommitId::new(1));
         assert!(branches.branch_info(pending).unwrap().sealed);
         let tx = db.begin_read().unwrap();
-        assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
-        assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), None);
+        assert_eq!(metadata::commit_range(&tx, SegmentId(0), 2).unwrap(), None);
+        assert_eq!(
+            metadata::ordinal_for_key(&tx, SegmentId(0), key(2)).unwrap(),
+            None
+        );
         drop(tx);
         if physical_mismatch {
             // Recovery removes the extra physical row, retaining the pending
@@ -153,7 +156,7 @@ fn staging_is_independent_of_cell_frames_and_remains_editable_after_seal() {
         })
         .unwrap();
     branches.checkpoint(id).unwrap();
-    assert_eq!(append(&branches, id, 1), 0);
+    assert_eq!(append(&branches, id, 1), Ordinal(0));
     let pending = staging(&branches, id);
     branches
         .write(id, |cells| {
@@ -169,10 +172,12 @@ fn staging_is_independent_of_cell_frames_and_remains_editable_after_seal() {
     );
     let version = branches.branch_info(id).unwrap().version;
     let sealed = branches.seal(id).unwrap();
-    assert_eq!(append(&branches, id, 2), 1);
-    branches.immutable_data_truncate(id, "events", 1).unwrap();
+    assert_eq!(append(&branches, id, 2), Ordinal(1));
+    branches
+        .immutable_data_truncate(id, "events", Ordinal(1))
+        .unwrap();
     assert_eq!(staging(&branches, id), pending);
-    assert_eq!(append(&branches, id, 2), 1);
+    assert_eq!(append(&branches, id, 2), Ordinal(1));
     assert_eq!(branches.branch_info(id).unwrap().version, version);
     assert!(Arc::ptr_eq(&sealed, &branches.seal(id).unwrap()));
     assert!(matches!(branches.rollback(id), Err(BranchError::Sealed)));
@@ -218,29 +223,31 @@ fn branch_local_reservations_and_lifecycle_release() {
     .unwrap();
     let a = branches.begin().unwrap();
     let b = branches.begin().unwrap();
-    assert_eq!(append(&branches, a, 1), 0);
-    assert_eq!(append(&branches.clone(), b, 1), 0);
+    assert_eq!(append(&branches, a, 1), Ordinal(0));
+    assert_eq!(append(&branches.clone(), b, 1), Ordinal(0));
     assert_eq!(
         branches
             .immutable_data_append(a, "receipts", Some(key(1)), row(9))
             .unwrap(),
-        0
+        Ordinal(0)
     );
-    branches.immutable_data_truncate(a, "events", 0).unwrap();
-    assert_eq!(append(&branches, a, 1), 0);
+    branches
+        .immutable_data_truncate(a, "events", Ordinal(0))
+        .unwrap();
+    assert_eq!(append(&branches, a, 1), Ordinal(0));
     let held = entry(&branches, a);
     branches.discard(a).unwrap();
     assert!(held.lock().unwrap().is_none());
     assert!(matches!(
-        branches.immutable_data_truncate(a, "events", 0),
+        branches.immutable_data_truncate(a, "events", Ordinal(0)),
         Err(BranchError::HandleInvalid)
     ));
     let c = branches.begin().unwrap();
-    assert_eq!(append(&branches, c, 1), 0);
+    assert_eq!(append(&branches, c, 1), Ordinal(0));
     let d = branches.begin().unwrap();
-    assert_eq!(append(&branches, d, 1), 0);
+    assert_eq!(append(&branches, d, 1), Ordinal(0));
     let e = branches.begin().unwrap();
-    assert_eq!(append(&branches, e, 1), 0);
+    assert_eq!(append(&branches, e, 1), Ordinal(0));
     let entries = [b, c, d, e].map(|id| entry(&branches, id));
     let winner = branches.begin().unwrap();
     branches.commit(winner).unwrap();
@@ -250,7 +257,7 @@ fn branch_local_reservations_and_lifecycle_release() {
         Err(BranchError::HandleInvalid)
     ));
     assert!(matches!(
-        branches.immutable_data_truncate(d, "events", 0),
+        branches.immutable_data_truncate(d, "events", Ordinal(0)),
         Err(BranchError::HandleInvalid)
     ));
     assert!(matches!(
@@ -268,27 +275,28 @@ fn published_ranges_and_invalid_operations_preserve_pending_rows() {
     let db = store(9);
     let first_ordinal = u32::MAX as u64 + 10;
     let mut tx = db.begin_write().unwrap();
-    metadata::record_commit_range(&mut tx, 0, 3, 0..first_ordinal).unwrap();
-    metadata::record_commit_range(&mut tx, 1, 8, 0..4).unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(0), 3, Ordinal(0)..Ordinal(first_ordinal))
+        .unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(1), 8, Ordinal(0)..Ordinal(4)).unwrap();
     tx.commit().unwrap();
     let before = snapshot(&db);
     let branches = synthetic_metadata_branches(db.clone());
     let id = branches.begin().unwrap();
     branches
-        .immutable_data_truncate(id, "events", first_ordinal)
+        .immutable_data_truncate(id, "events", Ordinal(first_ordinal))
         .unwrap();
     assert_eq!(
         branches
             .immutable_data_append(id, "receipts", Some(key(1)), row(8))
             .unwrap(),
-        4
+        Ordinal(4)
     );
-    assert_eq!(append(&branches, id, 2), first_ordinal);
+    assert_eq!(append(&branches, id, 2), Ordinal(first_ordinal));
     assert_eq!(
         branches
             .immutable_data_append(id, "events", None, row(3))
             .unwrap(),
-        first_ordinal + 1
+        Ordinal(first_ordinal + 1)
     );
     let pending = staging(&branches, id);
     for bad in [
@@ -305,25 +313,25 @@ fn published_ranges_and_invalid_operations_preserve_pending_rows() {
         Err(BranchError::ImmutableData(DataError::NotFound))
     ));
     assert!(matches!(
-        branches.immutable_data_truncate(id, "missing", 0),
+        branches.immutable_data_truncate(id, "missing", Ordinal(0)),
         Err(BranchError::ImmutableData(DataError::NotFound))
     ));
     for from in [0, first_ordinal - 1, first_ordinal + 3, u64::MAX] {
         assert!(matches!(
-            branches.immutable_data_truncate(id, "events", from),
+            branches.immutable_data_truncate(id, "events", Ordinal(from)),
             Err(BranchError::ImmutableData(DataError::Invalid(_)))
         ));
     }
     assert_eq!(staging(&branches, id), pending);
     branches
-        .immutable_data_truncate(id, "events", first_ordinal + 2)
+        .immutable_data_truncate(id, "events", Ordinal(first_ordinal + 2))
         .unwrap();
     assert_eq!(staging(&branches, id), pending);
-    assert_eq!(append(&branches, id, 4), first_ordinal + 2);
+    assert_eq!(append(&branches, id, 4), Ordinal(first_ordinal + 2));
     branches
-        .immutable_data_truncate(id, "events", first_ordinal)
+        .immutable_data_truncate(id, "events", Ordinal(first_ordinal))
         .unwrap();
-    assert_eq!(append(&branches, id, 2), first_ordinal);
+    assert_eq!(append(&branches, id, 2), Ordinal(first_ordinal));
     assert_eq!(snapshot(&db), before);
     assert_eq!(branches.branch_info(id).unwrap().version, 0);
 }
@@ -358,7 +366,9 @@ fn staging_and_seal_do_not_open_a_writer() {
     assert!(!branches.branch_info(id).unwrap().sealed);
     branches.seal(id).unwrap();
     append(&branches, id, 2);
-    branches.immutable_data_truncate(id, "events", 1).unwrap();
+    branches
+        .immutable_data_truncate(id, "events", Ordinal(1))
+        .unwrap();
     branches.discard(id).unwrap();
 }
 
@@ -366,7 +376,7 @@ fn staging_and_seal_do_not_open_a_writer() {
 fn ordinal_overflow_does_not_reserve_rows() {
     let db = store(1);
     let mut tx = db.begin_write().unwrap();
-    metadata::record_commit_range(&mut tx, 0, 1, 0..u64::MAX).unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(u64::MAX)).unwrap();
     tx.commit().unwrap();
     let branches = synthetic_metadata_branches(db);
     let id = branches.begin().unwrap();
@@ -376,13 +386,13 @@ fn ordinal_overflow_does_not_reserve_rows() {
     ));
     assert_eq!(staging(&branches, id), ImmutableStaging::default());
     branches
-        .immutable_data_truncate(id, "events", u64::MAX)
+        .immutable_data_truncate(id, "events", Ordinal(u64::MAX))
         .unwrap();
     assert_eq!(
         branches
             .immutable_data_append(id, "receipts", Some(key(2)), row(2))
             .unwrap(),
-        0
+        Ordinal(0)
     );
 }
 
@@ -397,7 +407,8 @@ impl Store for AdvanceOnRead {
         let snapshot = self.db.begin_read()?;
         if self.advance.swap(false, Ordering::SeqCst) {
             let mut tx = self.db.begin_write()?;
-            metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+            metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(1))
+                .unwrap();
             head(&mut tx, 1);
             tx.commit()?;
         }
@@ -424,7 +435,7 @@ fn head_and_first_ordinal_use_the_same_snapshot() {
     let id = branches.begin().unwrap();
     let held = entry(&branches, id);
     advance.store(true, Ordering::SeqCst);
-    assert_eq!(append(&branches, id, 1), 0); // admitted snapshot predates publication
+    assert_eq!(append(&branches, id, 1), Ordinal(0)); // admitted snapshot predates publication
     assert_eq!(branches.head().unwrap().get(), 1);
     assert!(matches!(
         branches.immutable_data_append(id, "events", None, row(2)),
@@ -469,7 +480,7 @@ fn concurrent_appends_allocate_distinct_ordinals() {
         .collect();
     ordinals.sort_unstable();
     let total = workers as u64 * rows_per_worker;
-    assert_eq!(ordinals, (0..total).collect::<Vec<_>>());
+    assert_eq!(ordinals, (0..total).map(Ordinal).collect::<Vec<_>>());
 }
 
 struct FailMetadata {
@@ -534,7 +545,7 @@ fn metadata_read_errors_leave_rows_and_ordinals_retryable() {
     )
     .unwrap();
     let id = branches.begin().unwrap();
-    assert_eq!(append(&branches, id, 1), 0);
+    assert_eq!(append(&branches, id, 1), Ordinal(0));
     let before = staging(&branches, id);
     fail.store(true, Ordering::SeqCst);
     assert!(matches!(
@@ -542,17 +553,17 @@ fn metadata_read_errors_leave_rows_and_ordinals_retryable() {
         Err(BranchError::ImmutableData(DataError::Store(_)))
     ));
     assert!(matches!(
-        branches.immutable_data_truncate(id, "receipts", 0),
+        branches.immutable_data_truncate(id, "receipts", Ordinal(0)),
         Err(BranchError::ImmutableData(DataError::Store(_)))
     ));
     assert_eq!(staging(&branches, id), before);
     fail.store(false, Ordering::SeqCst);
-    assert_eq!(append(&branches, id, 2), 1);
+    assert_eq!(append(&branches, id, 2), Ordinal(1));
     assert_eq!(
         branches
             .immutable_data_append(id, "receipts", Some(key(2)), row(2))
             .unwrap(),
-        0
+        Ordinal(0)
     );
 }
 
@@ -563,15 +574,15 @@ fn newest_row_wins_a_reused_key() {
     let reader = storage.reader();
     let branches = Branches::new(db.clone(), Keccak256Hasher, Some(storage), None).unwrap();
     let id = branches.begin().unwrap();
-    assert_eq!(append(&branches, id, 1), 0);
+    assert_eq!(append(&branches, id, 1), Ordinal(0));
     branches.commit(id).unwrap();
     let id = branches.begin().unwrap();
-    assert_eq!(append(&branches, id, 1), 1);
+    assert_eq!(append(&branches, id, 1), Ordinal(1));
     assert_eq!(
         branches
             .immutable_data_append(id, "events", Some(key(1)), row(2))
             .unwrap(),
-        2
+        Ordinal(2)
     );
     let head = branches.commit(id).unwrap().get();
     let tx = db.begin_read().unwrap();
@@ -588,10 +599,10 @@ fn newest_row_wins_a_reused_key() {
             .unwrap()
     };
     assert_eq!(get(ImmutableDataAddress::Key(key(1))), row(2));
-    assert_eq!(get(ImmutableDataAddress::Ordinal(0)), row(1));
+    assert_eq!(get(ImmutableDataAddress::Ordinal(Ordinal(0))), row(1));
     assert_eq!(
         (0..3)
-            .map(|ordinal| metadata::key_for_ordinal(&tx, 0, ordinal).unwrap())
+            .map(|ordinal| metadata::key_for_ordinal(&tx, SegmentId(0), Ordinal(ordinal)).unwrap())
             .collect::<Vec<_>>(),
         [None, None, Some(key(1))]
     );

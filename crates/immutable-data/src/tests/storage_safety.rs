@@ -6,7 +6,7 @@ fn forward_key_requires_its_matching_reverse_entry() {
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
     let key = ImmutableDataKey([3; 32]);
-    metadata::bind_key(&mut tx, 0, key, 7).unwrap();
+    metadata::bind_key(&mut tx, SegmentId(0), key, Ordinal(7)).unwrap();
     let reverse = [
         vec![1],
         0u32.to_be_bytes().to_vec(),
@@ -15,7 +15,7 @@ fn forward_key_requires_its_matching_reverse_entry() {
     .concat();
     tx.delete(metadata::KEYS, &reverse).unwrap();
     assert!(matches!(
-        metadata::ordinal_for_key(&tx, 0, key),
+        metadata::ordinal_for_key(&tx, SegmentId(0), key),
         Err(ImmutableDataStorageError::Corrupt(
             "key binding has no matching reverse entry"
         ))
@@ -38,8 +38,8 @@ fn recovery_rejects_gaps_even_when_all_physical_rows_exist() {
         storage.sync().unwrap();
         let db = MemoryStore::new();
         let mut tx = db.begin_write().unwrap();
-        metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
-        metadata::record_commit_range(&mut tx, 0, 2, 2..3).unwrap();
+        metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(1)).unwrap();
+        metadata::record_commit_range(&mut tx, SegmentId(0), 2, Ordinal(2)..Ordinal(3)).unwrap();
         tx.commit().unwrap();
         assert!(matches!(
             storage.recover(&db.begin_read().unwrap(), 2, 0),
@@ -47,11 +47,11 @@ fn recovery_rejects_gaps_even_when_all_physical_rows_exist() {
                 "noncontiguous published ranges"
             ))
         ));
-        assert_eq!(storage.end_ordinal("events_v1").unwrap(), 3);
+        assert_eq!(storage.end_ordinal("events_v1").unwrap(), Ordinal(3));
         for n in 0..3 {
             assert_eq!(
                 storage
-                    .get("events_v1", n, &ImmutableDataReadOptions::all())
+                    .get("events_v1", Ordinal(n), &ImmutableDataReadOptions::all())
                     .unwrap(),
                 row(n)
             );
@@ -67,7 +67,7 @@ fn memory_recovery_checks_span_associations_before_truncating() {
     storage.append("events_v1", 4, &row(43)).unwrap();
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
-    metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(1)).unwrap();
     // Contiguous range, valid length, but commit 1 names span 0 instead of 4.
     assert!(matches!(
         storage.recover(&tx, 4, 0),
@@ -75,24 +75,24 @@ fn memory_recovery_checks_span_associations_before_truncating() {
             "published rows belong to another file span"
         ))
     ));
-    assert_eq!(storage.end_ordinal("events_v1").unwrap(), 2);
+    assert_eq!(storage.end_ordinal("events_v1").unwrap(), Ordinal(2));
     assert_eq!(
         storage
-            .get("events_v1", 0, &ImmutableDataReadOptions::all())
+            .get("events_v1", Ordinal(0), &ImmutableDataReadOptions::all())
             .unwrap(),
         row(42)
     );
     assert_eq!(
         storage
-            .get("events_v1", 1, &ImmutableDataReadOptions::all())
+            .get("events_v1", Ordinal(1), &ImmutableDataReadOptions::all())
             .unwrap(),
         row(43)
     );
     tx.abort();
     let mut tx = db.begin_write().unwrap();
-    metadata::record_commit_range(&mut tx, 0, 4, 0..1).unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(0), 4, Ordinal(0)..Ordinal(1)).unwrap();
     storage.recover(&tx, 4, 0).unwrap();
-    assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1);
+    assert_eq!(storage.end_ordinal("events_v1").unwrap(), Ordinal(1));
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn file_configuration_checks_segment_and_compression_independently() {
             ImmutableDataStorage::open(config(compression), [7; 32], dir.path()).unwrap();
         let db = MemoryStore::new();
         let mut tx = db.begin_write().unwrap();
-        metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+        metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(1)).unwrap();
         let message = if wrong_segment {
             "file identity disagrees with genesis or filename"
         } else {
@@ -143,7 +143,7 @@ fn file_configuration_checks_segment_and_compression_independently() {
                     1,
                     0,
                     "events_v1",
-                    ImmutableDataAddress::Ordinal(0),
+                    ImmutableDataAddress::Ordinal(Ordinal(0)),
                     &ImmutableDataReadOptions::all(),
                 )
                 .map(|_| ()),
@@ -173,7 +173,7 @@ fn committed_reader_validates_the_prefix_even_for_an_intact_selected_column() {
     storage.sync().unwrap();
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
-    metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(1)).unwrap();
     let offsets = path(dir.path(), 0).with_extension("off");
     let original = fs::read(&offsets).unwrap();
     let mut damaged = original.clone();
@@ -189,7 +189,7 @@ fn committed_reader_validates_the_prefix_even_for_an_intact_selected_column() {
             1,
             0,
             "events_v1",
-            ImmutableDataAddress::Ordinal(0),
+            ImmutableDataAddress::Ordinal(Ordinal(0)),
             &options
         ),
         Err(ImmutableDataStorageError::Corrupt(
@@ -211,7 +211,7 @@ fn committed_reader_validates_the_prefix_even_for_an_intact_selected_column() {
                 1,
                 0,
                 "events_v1",
-                ImmutableDataAddress::Ordinal(0),
+                ImmutableDataAddress::Ordinal(Ordinal(0)),
                 &options
             )
             .unwrap()
@@ -231,7 +231,7 @@ fn committed_reader_does_not_inspect_newer_span_configurations() {
     storage.sync().unwrap();
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
-    metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+    metadata::record_commit_range(&mut tx, SegmentId(0), 1, Ordinal(0)..Ordinal(1)).unwrap();
     tx.commit().unwrap();
     let tx = db.begin_read().unwrap();
     storage.append("events_v1", 4, &row(99)).unwrap();
@@ -251,7 +251,7 @@ fn committed_reader_does_not_inspect_newer_span_configurations() {
                     9,
                     0,
                     "events_v1",
-                    ImmutableDataAddress::Ordinal(0),
+                    ImmutableDataAddress::Ordinal(Ordinal(0)),
                     &ImmutableDataReadOptions::all()
                 )
                 .unwrap(),
@@ -269,7 +269,7 @@ fn committed_reader_does_not_inspect_newer_span_configurations() {
                 9,
                 0,
                 "events_v1",
-                ImmutableDataAddress::Ordinal(1),
+                ImmutableDataAddress::Ordinal(Ordinal(1)),
                 &ImmutableDataReadOptions::all()
             ),
             Err(ImmutableDataStorageError::NotFound)

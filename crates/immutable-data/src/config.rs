@@ -6,7 +6,8 @@ use golemdb_cells::{CellNameError, CellNameRef, CellType, FloatWidth, Width};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ImmutableDataColumn, ImmutableDataError, ImmutableDataSchema, schema::validate_segment_name,
+    ImmutableDataColumn, ImmutableDataError, ImmutableDataSchema, ImmutableDataSegmentId,
+    schema::validate_segment_name,
 };
 
 /// Fixed engine limit for the 64-bit NippyJar projection mask. Backends must
@@ -136,13 +137,14 @@ impl ImmutableDataConfig {
     /// IDs do not depend on YAML order; column order remains significant.
     pub fn segments_by_id(
         &self,
-    ) -> Result<Vec<(u32, &ImmutableDataSegment)>, ImmutableDataConfigError> {
+    ) -> Result<Vec<(ImmutableDataSegmentId, &ImmutableDataSegment)>, ImmutableDataConfigError>
+    {
         self.validate()?;
         Ok(self
             .sorted_segments()
             .into_iter()
             .enumerate()
-            .map(|(id, segment)| (id as u32, segment))
+            .map(|(id, segment)| (ImmutableDataSegmentId(id as u32), segment))
             .collect())
     }
 
