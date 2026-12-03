@@ -1,4 +1,4 @@
-use golemdb_api::*;
+use golemdb_api::{ImmutableDataOrdinal as Ordinal, *};
 use golemdb_storage::{MemoryStore, ReadTransaction, Store};
 
 fn genesis(hash: HashAlgorithm) -> Genesis {
@@ -48,7 +48,7 @@ fn key(n: u8) -> ImmutableDataKey {
     ImmutableDataKey([n; 32])
 }
 fn ordinal(n: u64) -> ImmutableDataAddress {
-    ImmutableDataAddress::Ordinal(n)
+    ImmutableDataAddress::Ordinal(Ordinal(n))
 }
 fn all() -> ImmutableDataReadOptions {
     ImmutableDataReadOptions::all()
@@ -62,10 +62,10 @@ fn assert_row(actual: ImmutableDataRow, n: u8) {
 
 fn assert_range(api: &dyn Api, segment: &str, commit: CommitId, expected: std::ops::Range<u64>) {
     let range = api.immutable_data_range_of(segment, commit).unwrap();
-    assert_eq!(range, expected);
+    assert_eq!(range, Ordinal(expected.start)..Ordinal(expected.end));
     let rows = api.immutable_data_rows_of(segment, commit, &all()).unwrap();
     assert_eq!(range.end - range.start, rows.len() as u64);
-    for (n, row) in range.zip(rows) {
+    for (n, row) in expected.zip(rows) {
         assert_eq!(
             api.immutable_data_get(segment, ordinal(n), &all()).unwrap(),
             row
@@ -127,12 +127,12 @@ fn contract(db: &Database) {
     assert_eq!(
         api.immutable_data_append(branch, "events", Some(key(1)), row(1))
             .unwrap(),
-        0
+        Ordinal(0)
     );
     assert_eq!(
         api.immutable_data_append(loser, "events", Some(key(1)), row(9))
             .unwrap(),
-        0
+        Ordinal(0)
     );
     for address in [ordinal(0), ImmutableDataAddress::Key(key(1))] {
         assert!(matches!(
@@ -148,26 +148,27 @@ fn contract(db: &Database) {
     assert_eq!(
         api.immutable_data_append(branch, "events", Some(key(2)), row(2))
             .unwrap(),
-        1
+        Ordinal(1)
     );
     api.rollback(branch).unwrap(); // immutable rows are independent of cell frames
     let seal = api.seal(branch).unwrap();
     assert_eq!(
         api.immutable_data_append(branch, "events", None, row(3))
             .unwrap(),
-        2
+        Ordinal(2)
     );
-    api.immutable_data_truncate(branch, "events", 1).unwrap();
+    api.immutable_data_truncate(branch, "events", Ordinal(1))
+        .unwrap();
     assert_eq!(
         api.immutable_data_append(branch, "events", Some(key(2)), row(4))
             .unwrap(),
-        1
+        Ordinal(1)
     );
     assert_eq!(api.seal(branch).unwrap(), seal);
     let first = api.commit(branch).unwrap();
     assert!(matches!(api.commit(loser), Err(ApiError::Conflict)));
     assert!(matches!(
-        api.immutable_data_truncate(branch, "events", 0),
+        api.immutable_data_truncate(branch, "events", Ordinal(0)),
         Err(ApiError::HandleInvalid)
     ));
     assert_row(
@@ -184,8 +185,14 @@ fn contract(db: &Database) {
     assert_eq!(rows.len(), 2);
     assert_row(rows[0].clone(), 1);
     assert_row(rows[1].clone(), 4);
-    assert_eq!(api.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
-    assert_eq!(api.immutable_data_ordinal_of("events", key(2)).unwrap(), 1);
+    assert_eq!(
+        api.immutable_data_ordinal_of("events", key(1)).unwrap(),
+        Ordinal(0)
+    );
+    assert_eq!(
+        api.immutable_data_ordinal_of("events", key(2)).unwrap(),
+        Ordinal(1)
+    );
     assert_range(api, "receipts", first, 0..0);
 
     let projection = ImmutableDataReadOptions::columns(["hash", "height"]);
@@ -222,7 +229,7 @@ fn contract(db: &Database) {
     assert_eq!(
         api.immutable_data_append(branch, "events", None, row(5))
             .unwrap(),
-        2
+        Ordinal(2)
     );
     api.immutable_data_append(branch, "events", Some(key(3)), row(6))
         .unwrap();
@@ -261,7 +268,10 @@ fn typed_rows_projection_and_branch_lifecycle_in_memory_and_files() {
             db.immutable_data_get("events", ordinal(2), &all()).unwrap(),
             5,
         );
-        assert_eq!(db.immutable_data_ordinal_of("events", key(3)).unwrap(), 3);
+        assert_eq!(
+            db.immutable_data_ordinal_of("events", key(3)).unwrap(),
+            Ordinal(3)
+        );
         assert_range(&db, "events", CommitId::new(3), 2..4);
         assert!(
             dir.path()
@@ -285,22 +295,38 @@ fn ordinal_tracks_only_the_newest_committed_binding_in_its_segment() {
     let branch = db.begin().unwrap();
     db.immutable_data_append(branch, "events", Some(key(1)), row(2))
         .unwrap();
-    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(1)).unwrap(),
+        Ordinal(0)
+    );
     db.discard(branch).unwrap();
-    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(1)).unwrap(),
+        Ordinal(0)
+    );
 
     let branch = db.begin().unwrap();
     for n in 2..=4 {
         db.immutable_data_append(branch, "events", Some(key(1)), row(n))
             .unwrap();
     }
-    db.immutable_data_truncate(branch, "events", 3).unwrap();
-    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    db.immutable_data_truncate(branch, "events", Ordinal(3))
+        .unwrap();
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(1)).unwrap(),
+        Ordinal(0)
+    );
     db.commit(branch).unwrap();
     let found = db.immutable_data_ordinal_of("events", key(1)).unwrap();
-    assert_eq!(found, 2);
-    assert_eq!(db.immutable_data_ordinal_of("receipts", key(1)).unwrap(), 0);
-    for address in [ordinal(found), ImmutableDataAddress::Key(key(1))] {
+    assert_eq!(found, Ordinal(2));
+    assert_eq!(
+        db.immutable_data_ordinal_of("receipts", key(1)).unwrap(),
+        Ordinal(0)
+    );
+    for address in [
+        ImmutableDataAddress::Ordinal(found),
+        ImmutableDataAddress::Key(key(1)),
+    ] {
         assert_row(db.immutable_data_get("events", address, &all()).unwrap(), 3);
     }
 }
@@ -325,13 +351,13 @@ fn invalid_inputs_and_disabled_segments_have_public_errors() {
     db.immutable_data_append(id, "events", Some(key(1)), row(1))
         .unwrap();
     assert!(matches!(
-        db.immutable_data_truncate(id, "events", 2),
+        db.immutable_data_truncate(id, "events", Ordinal(2)),
         Err(ApiError::InvalidArgument { .. })
     ));
     db.commit(id).unwrap();
     let id = db.begin().unwrap();
     assert!(matches!(
-        db.immutable_data_truncate(id, "events", 0),
+        db.immutable_data_truncate(id, "events", Ordinal(0)),
         Err(ApiError::InvalidArgument { .. })
     ));
     for options in [
@@ -359,7 +385,7 @@ fn invalid_inputs_and_disabled_segments_have_public_errors() {
     assert_eq!(
         db.immutable_data_append(id, "events", Some(key(2)), row(2))
             .unwrap(),
-        1
+        Ordinal(1)
     );
     db.commit(id).unwrap();
 
@@ -395,7 +421,7 @@ fn invalid_inputs_and_disabled_segments_have_public_errors() {
             Err(ApiError::NotFound)
         ));
         assert!(matches!(
-            db.immutable_data_truncate(branch, "unknown", 0),
+            db.immutable_data_truncate(branch, "unknown", Ordinal(0)),
             Err(ApiError::NotFound)
         ));
         db.discard(branch).unwrap();
@@ -451,7 +477,7 @@ fn supplied_stores_require_a_directory_and_recover_unpublished_file_tails() {
     assert_eq!(
         db.immutable_data_append(id, "events", None, row(2))
             .unwrap(),
-        1
+        Ordinal(1)
     );
     db.commit(id).unwrap();
     assert!(!dir.path().join("immutable-data").exists());
@@ -576,7 +602,10 @@ fn committed_reads_use_head_and_metadata_from_one_snapshot() {
         assert_eq!(db.commit(branch).unwrap(), SECOND);
         resume.send(()).unwrap();
         reading.join().unwrap();
-        assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 1);
+        assert_eq!(
+            db.immutable_data_ordinal_of("events", key(1)).unwrap(),
+            Ordinal(1)
+        );
         assert_range(&db, "events", SECOND, 1..2);
     };
     during_commit(|reader| {
@@ -597,7 +626,7 @@ fn committed_reads_use_head_and_metadata_from_one_snapshot() {
     during_commit(|reader| {
         assert_eq!(
             reader.immutable_data_ordinal_of("events", key(1)).unwrap(),
-            0
+            Ordinal(0)
         );
     });
     during_commit(|reader| {
@@ -623,7 +652,7 @@ fn empty_ranges_keep_their_position_across_pruning_and_reopen() {
             assert_eq!(
                 db.immutable_data_append(branch, "events", Some(key(value)), row(value))
                     .unwrap(),
-                n
+                Ordinal(n)
             );
         }
         let commit = db.commit(branch).unwrap();
@@ -655,7 +684,10 @@ fn empty_ranges_keep_their_position_across_pruning_and_reopen() {
 
     let db = Database::open(dir.path(), &config).unwrap();
     publish(&db, 5..7);
-    assert_eq!(db.immutable_data_ordinal_of("events", key(5)).unwrap(), 5);
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(5)).unwrap(),
+        Ordinal(5)
+    );
     assert_range(&db, "events", CommitId::new(6), 5..5);
     publish(&db, 7..7);
 }
@@ -694,7 +726,10 @@ fn reads_before_the_pruning_window_are_refused() {
             .unwrap(),
         [row(2)]
     );
-    assert_eq!(db.immutable_data_ordinal_of("events", key(2)).unwrap(), 1);
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(2)).unwrap(),
+        Ordinal(1)
+    );
     assert_range(&db, "events", CommitId::new(2), 1..2);
     drop(db);
 
@@ -708,13 +743,16 @@ fn reads_before_the_pruning_window_are_refused() {
         db.immutable_data_ordinal_of("events", key(2)),
         Err(ApiError::NotFound)
     ));
-    assert_eq!(db.immutable_data_ordinal_of("events", key(3)).unwrap(), 2);
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(3)).unwrap(),
+        Ordinal(2)
+    );
     assert_range(&db, "events", CommitId::new(3), 2..3);
 }
 
 #[test]
 fn publication_prunes_rows_before_the_segment_floor() {
-    use golemdb_immutable_data::metadata;
+    use golemdb_immutable_data::{ImmutableDataSegmentId as SegmentId, metadata};
 
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new();
@@ -731,22 +769,25 @@ fn publication_prunes_rows_before_the_segment_floor() {
     }
     let tx = store.begin_read().unwrap();
     // A window of 1 keeps the head and the commit before it.
-    let floor = metadata::floor(&tx, 0, head).unwrap();
+    let floor = metadata::floor(&tx, SegmentId(0), head).unwrap();
     assert_eq!(floor, head - 1);
     // Commit n appended row n - 1. The last range before the floor stays.
-    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);
+    assert_eq!(metadata::commit_range(&tx, SegmentId(0), 1).unwrap(), None);
     assert_eq!(
-        metadata::commit_range(&tx, 0, floor - 1).unwrap(),
-        Some(floor - 2..floor - 1)
-    );
-    assert_eq!(
-        metadata::ordinal_for_key(&tx, 0, key(floor as u8 - 1)).unwrap(),
+        metadata::ordinal_for_key(&tx, SegmentId(0), key(1)).unwrap(),
         None
     );
     assert_eq!(
-        metadata::ordinal_for_key(&tx, 0, key(floor as u8)).unwrap(),
-        Some(floor - 1)
+        metadata::commit_range(&tx, SegmentId(0), floor - 1).unwrap(),
+        Some(Ordinal(floor - 2)..Ordinal(floor - 1))
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(0), key(floor as u8 - 1)).unwrap(),
+        None
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(0), key(floor as u8)).unwrap(),
+        Some(Ordinal(floor - 1))
     );
     drop(tx);
     // Commit 1's file went once the floor passed its span; the newest stays.
@@ -773,7 +814,7 @@ fn publication_prunes_rows_before_the_segment_floor() {
 
 #[test]
 fn segments_are_pruned_by_their_own_retention() {
-    use golemdb_immutable_data::metadata;
+    use golemdb_immutable_data::{ImmutableDataSegmentId as SegmentId, metadata};
 
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new();
@@ -793,9 +834,9 @@ fn segments_are_pruned_by_their_own_retention() {
         db.commit(id).unwrap();
     }
     let tx = store.begin_read().unwrap();
-    assert_eq!(metadata::floor(&tx, 0, 9).unwrap(), 0);
+    assert_eq!(metadata::floor(&tx, SegmentId(0), 9).unwrap(), 0);
     // Receipts follow the default window of 1.
-    assert_eq!(metadata::floor(&tx, 1, 9).unwrap(), 8);
+    assert_eq!(metadata::floor(&tx, SegmentId(1), 9).unwrap(), 8);
     drop(tx);
     assert!(!dir.path().join("segment-receipts-0-2.jar").exists());
     assert!(matches!(
@@ -807,7 +848,10 @@ fn segments_are_pruned_by_their_own_retention() {
         Err(ApiError::NotFound)
     ));
     assert_range(&db, "events", CommitId::new(1), 0..1);
-    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    assert_eq!(
+        db.immutable_data_ordinal_of("events", key(1)).unwrap(),
+        Ordinal(0)
+    );
     assert!(matches!(
         db.immutable_data_get("receipts", ordinal(0), &all()),
         Err(ApiError::Pruned)

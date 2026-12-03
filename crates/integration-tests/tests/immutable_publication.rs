@@ -1,6 +1,8 @@
 use golemdb_branch::{BranchError, Branches, CommitId, Roots, init_head, read_head, write_head};
 use golemdb_cells::{CellKey, CellNameRef, CellType, CellValue, Width, tables};
-use golemdb_immutable_data::{metadata, *};
+use golemdb_immutable_data::{
+    ImmutableDataOrdinal as Ordinal, ImmutableDataSegmentId as SegmentId, metadata, *,
+};
 use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_storage::{MemoryStore, ReadTransaction, StorageError, Store, Table, WriteTransaction};
 use golemdb_storage_mdbx::MdbxStore;
@@ -84,7 +86,7 @@ fn number(store: &impl Store, reader: &ImmutableDataReader, n: u64) -> u64 {
         store,
         reader,
         "events",
-        ImmutableDataAddress::Ordinal(n),
+        ImmutableDataAddress::Ordinal(Ordinal(n)),
         &ImmutableDataReadOptions::columns(["number"]),
     )
     .unwrap()
@@ -118,18 +120,18 @@ fn successful_publication(store: impl Store + Clone, path: Option<&Path>) {
     assert_eq!(
         b.immutable_data_append(winner, "events", Some(key(1)), row(10))
             .unwrap(),
-        0
+        Ordinal(0)
     );
     assert_eq!(
         b.immutable_data_append(loser, "events", Some(key(1)), row(99))
             .unwrap(),
-        0
+        Ordinal(0)
     );
     let seal = b.seal(winner).unwrap();
     assert_eq!(
         b.immutable_data_append(winner, "events", None, row(11))
             .unwrap(),
-        1
+        Ordinal(1)
     );
     b.immutable_data_append(winner, "receipts", Some(key(1)), row(12))
         .unwrap();
@@ -138,7 +140,7 @@ fn successful_publication(store: impl Store + Clone, path: Option<&Path>) {
             &store,
             &reader,
             "events",
-            ImmutableDataAddress::Ordinal(0),
+            ImmutableDataAddress::Ordinal(Ordinal(0)),
             &ImmutableDataReadOptions::all()
         ),
         Err(BranchError::ImmutableData(
@@ -197,9 +199,18 @@ fn successful_publication(store: impl Store + Clone, path: Option<&Path>) {
         tx.get(tables::CELL, &cell.encode()).unwrap(),
         Some(CellValue::from_u64(7).encoded_bytes().to_vec())
     );
-    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), Some(0..2));
-    assert_eq!(metadata::commit_range(&tx, 1, 1).unwrap(), Some(0..1));
-    assert_eq!(metadata::ordinal_for_key(&old, 0, key(1)).unwrap(), None);
+    assert_eq!(
+        metadata::commit_range(&tx, SegmentId(0), 1).unwrap(),
+        Some(Ordinal(0)..Ordinal(2))
+    );
+    assert_eq!(
+        metadata::commit_range(&tx, SegmentId(1), 1).unwrap(),
+        Some(Ordinal(0)..Ordinal(1))
+    );
+    assert_eq!(
+        metadata::ordinal_for_key(&old, SegmentId(0), key(1)).unwrap(),
+        None
+    );
     assert_eq!(read_head(&old).unwrap(), CommitId::GENESIS);
     let empty = b.begin().unwrap();
     b.commit(empty).unwrap();
@@ -435,8 +446,11 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     assert_eq!(b.head().unwrap().get(), 1);
     assert!(!path.join("segment-events-2-4.jar").exists());
     let tx = store.begin_read().unwrap();
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), None);
-    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(0), key(2)).unwrap(),
+        None
+    );
+    assert_eq!(metadata::commit_range(&tx, SegmentId(0), 2).unwrap(), None);
     assert_eq!(tx.get(tables::CELL, &cell.encode()).unwrap(), None);
     assert_eq!(tx.get(tables::CELL_HISTORY, &cell.encode()).unwrap(), None);
     let index_key = golemdb_index::IndexKey {
@@ -522,7 +536,10 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     );
     assert_eq!(number(&store, &reader, 1), 2);
     let tx = store.begin_read().unwrap();
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(2));
+    assert_eq!(
+        metadata::ordinal_for_key(&tx, SegmentId(0), key(2)).unwrap(),
+        Some(Ordinal(2))
+    );
     drop(tx);
     assert!(matches!(b.branch_info(id), Err(BranchError::HandleInvalid)));
 }
@@ -567,7 +584,7 @@ fn failed_publication_in_active_file_preserves_prefix_and_can_retry() {
             &store,
             &reader,
             "events",
-            ImmutableDataAddress::Ordinal(2),
+            ImmutableDataAddress::Ordinal(Ordinal(2)),
             &ImmutableDataReadOptions::all()
         ),
         Err(BranchError::ImmutableData(
@@ -709,7 +726,7 @@ fn concurrent_visibility(
                     &store,
                     &reader,
                     "events",
-                    ImmutableDataAddress::Ordinal(u64::from(baseline)),
+                    ImmutableDataAddress::Ordinal(Ordinal(u64::from(baseline))),
                     &ImmutableDataReadOptions::all()
                 ),
                 Err(BranchError::ImmutableData(
@@ -749,7 +766,7 @@ fn concurrent_visibility(
             &old,
             0..=old_commit,
             "events",
-            ImmutableDataAddress::Ordinal(u64::from(baseline)),
+            ImmutableDataAddress::Ordinal(Ordinal(u64::from(baseline))),
             &ImmutableDataReadOptions::all()
         ),
         Err(ImmutableDataStorageError::NotFound)
@@ -865,5 +882,5 @@ fn constructor_rejects_missing_head_before_recovery() {
     // Failure releases ownership without interpreting missing head as genesis
     // and discarding the existing physical rows during recovery.
     let storage = ImmutableDataStorage::open(config(), [7; 32], dir.path()).unwrap();
-    assert_eq!(storage.end_ordinal("events").unwrap(), 1);
+    assert_eq!(storage.end_ordinal("events").unwrap(), Ordinal(1));
 }
