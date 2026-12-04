@@ -1,5 +1,7 @@
 use golemdb_api::*;
 use golemdb_cells::tables;
+use golemdb_index::tables::{INDEX, INDEX_TRIE};
+use golemdb_pruning::STALE;
 use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix};
 
 const KEY: RecordKey = RecordKey([0x42; 32]);
@@ -53,7 +55,7 @@ fn open_config_pruning_deletes_superseded_rows() {
         assert_eq!(price, Some(COMMITS - 1));
         (db, api.head().unwrap())
     };
-    let (plain, plain_head) = run(config());
+    let (plain, plain_head) = run(config().without_pruning());
     let (pruned, pruned_head) = run(config().with_pruning(PruningConfig::new(2)));
     assert_eq!(pruned_head, plain_head);
     assert_eq!(count(&pruned, Table("Roots")), 3);
@@ -127,6 +129,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
 
     let mut cfg = config();
     cfg.genesis.min_retention = 2;
+    cfg.pruning = Pruning::Off;
     // Accumulate pre-images on an archival node, then enable finite retention.
     let db = Database::from_store(store.clone(), &cfg).unwrap();
     let key = CellKey::new(64, CellNameRef::raw(b"price"));
@@ -160,7 +163,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     let at_cutoff = get(&db, cutoff).unwrap();
     assert_eq!(get(&db, 1).unwrap(), at_cutoff);
     drop(db);
-    cfg.pruning = Some(PruningConfig::new(2));
+    cfg.pruning = Pruning::Custom(PruningConfig::new(2));
     let db = Database::from_store(store.clone(), &cfg).unwrap();
 
     // Cell cleanup is staged first. An unpaired index changeset must roll it back,
@@ -229,8 +232,10 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     drop(fresh);
     drop(old);
     drop(db);
-    for local in [None, Some(256), Some(2)] {
-        cfg.pruning = local.map(PruningConfig::new);
+    for window in [None, Some(256), Some(2)] {
+        cfg.pruning = window.map_or(Pruning::Off, |window| {
+            Pruning::Custom(PruningConfig::new(window))
+        });
         let db = Database::from_store(store.clone(), &cfg).unwrap();
         assert_eq!(get(&db, cutoff).unwrap(), at_cutoff);
         assert!(
@@ -248,7 +253,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     )
     .unwrap();
     tx.commit().unwrap();
-    cfg.pruning = None;
+    cfg.pruning = Pruning::Off;
     assert!(matches!(
         Database::from_store(store, &cfg),
         Err(OpenError::Pruning(
@@ -262,4 +267,123 @@ fn publication_prunes_atomically_and_reopen_respects_the_physical_floor() {
     publication_sweep(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     publication_sweep(golemdb_storage_mdbx::MdbxStore::open(dir.path()).unwrap());
+}
+
+/// Creates the record at price 0 and patches it after, one commit each.
+fn commit(api: &Database, price: i32) {
+    let branch = api.begin().unwrap();
+    let value = CellValue::from_i32(price);
+    if price == 0 {
+        let create = RecordOp::create(KEY, BUDGET).attribute("price", value);
+        api.create(branch, create).into_result().unwrap();
+    } else {
+        let patch = RecordOp::patch(KEY, BUDGET).attribute("price", value);
+        api.patch(branch, patch).into_result().unwrap();
+    }
+    api.commit(branch).unwrap();
+}
+
+fn rows(db: &MemoryStore, table: Table) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let tx = db.begin_read().unwrap();
+    (scan_prefix(&tx, table, vec![]).unwrap())
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+/// `(earliest, head)` from `retention()`.
+fn retention(api: &Database) -> (u64, u64) {
+    let retention = api.retention().unwrap();
+    (retention.earliest.get(), retention.head.get())
+}
+
+fn with_min_retention(commits: u64) -> OpenConfig {
+    let mut genesis = config().genesis;
+    genesis.min_retention = commits;
+    OpenConfig::new(genesis)
+}
+
+/// Without pruning settings a node keeps `#minRetention` commits before the
+/// head.
+#[test]
+fn default_pruning_keeps_min_retention() {
+    let db = MemoryStore::new();
+    let api = Database::from_store(db.clone(), &with_min_retention(3)).unwrap();
+    for price in 0..COMMITS {
+        commit(&api, price);
+    }
+    assert_eq!(count(&db, Table("Roots")), 4);
+    let head = COMMITS as u64;
+    assert_eq!(retention(&api), (head - 3, head));
+}
+
+/// Without pruning a node retains, and reports, every commit.
+#[test]
+fn without_pruning_retains_every_commit() {
+    let open = with_min_retention(3).without_pruning();
+    let api = Database::from_store(MemoryStore::new(), &open).unwrap();
+    for price in 0..COMMITS {
+        commit(&api, price);
+    }
+    assert_eq!(retention(&api), (0, COMMITS as u64));
+}
+
+/// A larger window after a reopen cannot restore pruned history: reads reach
+/// back to the reported `earliest` and no further.
+#[test]
+fn grown_window_does_not_restore_pruned_commits() {
+    let db = MemoryStore::new();
+    let small = config().with_pruning(PruningConfig::new(2));
+    let api = Database::from_store(db.clone(), &small).unwrap();
+    for price in 0..COMMITS {
+        commit(&api, price);
+    }
+    drop(api);
+    let large = config().with_pruning(PruningConfig::new(10));
+    let api = Database::from_store(db.clone(), &large).unwrap();
+    assert_eq!(count(&db, Table("Roots")), 3);
+    let head = COMMITS as u64;
+    let (earliest, reported) = retention(&api);
+    assert_eq!(reported, head);
+    assert!(earliest < head - 2);
+    let get = |commit| {
+        let target = ReadTarget::Commit(CommitId::new(commit));
+        api.get(target, RecordOp::get(KEY, BUDGET)).into_result()
+    };
+    assert!(get(earliest).is_ok());
+    assert!(matches!(
+        get(earliest - 1),
+        Err(ApiError::CommitOutsideHistory { .. })
+    ));
+    commit(&api, COMMITS);
+    assert_eq!(count(&db, Table("Roots")), 4);
+    assert_eq!(retention(&api), (earliest, head + 1));
+}
+
+/// A reopen with the same settings prunes as an uninterrupted run does.
+#[test]
+fn reopen_with_same_settings_prunes_identically() {
+    let open = config().with_pruning(PruningConfig::new(2));
+    let run = |reopen_at: i32| {
+        let db = MemoryStore::new();
+        let mut api = Database::from_store(db.clone(), &open).unwrap();
+        for price in 0..COMMITS {
+            if price == reopen_at {
+                drop(api);
+                api = Database::from_store(db.clone(), &open).unwrap();
+            }
+            commit(&api, price);
+        }
+        db
+    };
+    let (once, reopened) = (run(-1), run(COMMITS / 2));
+    let tables = [
+        Table("Roots"),
+        STALE,
+        tables::CELL_TRIE.table(),
+        INDEX,
+        INDEX_TRIE.table(),
+    ];
+    for table in tables {
+        assert_eq!(rows(&once, table), rows(&reopened, table));
+    }
 }

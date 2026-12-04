@@ -120,6 +120,7 @@ pub trait Api {
     fn seal(&self, branch: BranchId) -> Result<SealInfo>;
     fn commit(&self, branch: BranchId) -> Result<CommitId>;
     fn discard(&self, branch: BranchId) -> Result<()>;
+    fn retention(&self) -> Result<Retention>;
 
     // Immutable data: interface only, every call returns NotImplemented.
     fn immutable_data_append(&self, branch: BranchId, segment: &str,
@@ -288,7 +289,8 @@ Initialization writes, in one store transaction:
    - for each reserved record (see [Reserved records](#reserved-records)): its `#key` cell
      (`bytes32`, the record's key) and its binding in `#recordKeys` (cell name = the raw
      32-byte record key, value `u64` = the record ID);
-   - `#params`: `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen` (`u32` each), `#keyMode`
+   - `#params`: `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen` (`u32` each), `#minRetention`
+     (`u64`), `#keyMode`
      (`u32`: 0 caller-assigned, 1 generated), and `#keySeed` (`bytes32`, generated mode only);
    - `#alloc`: `#nextRecordID` = 64 (`u64`).
 3. **The cell trie** over those cells. `head = (0, StateRoot, IndexRoot)` with
@@ -454,7 +456,7 @@ ASCII, zero-padded to 32 bytes. The implemented catalogue:
 
 | ID | Record | Holds today |
 | --- | --- | --- |
-| 0 | `#params` | `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen`, `#keyMode`, `#keySeed` |
+| 0 | `#params` | `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen`, `#minRetention`, `#keyMode`, `#keySeed` |
 | 1 | `#alloc` | `#nextRecordID` |
 | 2 | `#roots` | one cell per earlier commit: name = `commitNr` (`u64` BE), value = `StateRoot ‖ IndexRoot` (64-byte `bytes` field), written lag-one by each commit |
 | 3 | `#recordKeys` | bindings: name = raw record key, value = record ID (`u64`) |
@@ -724,6 +726,7 @@ pub struct BranchId(u64);  // process-local, monotonic, never reused, never pers
 // Both: Copy, Eq, Ord, Hash, Display; new(u64), get() -> u64, From<u64>, Into<u64>.
 pub struct BranchInfo { pub commit_id: CommitId, pub branch_id: BranchId, pub version: u64, pub sealed: bool }
 pub struct SealInfo { pub commit_id: CommitId, pub state_root: [u8; 32], pub index_root: [u8; 32] }
+pub struct Retention { pub earliest: CommitId, pub head: CommitId }
 ```
 
 `CommitId` and `BranchId` are distinct types over a `u64`, so one cannot be passed where the
@@ -743,6 +746,7 @@ from.
 | `seal(b)` | computes both roots and freezes the branch; publishes nothing |
 | `commit(b)` | seals if needed, then persists atomically and advances the head; consumes the branch |
 | `discard(b)` | drops the branch without replay; consumes it |
+| `retention()` | `earliest` = the oldest commit reads can target, and `head`, from one snapshot |
 
 **Rollback.** A rollback restores the current frame's starting state and keeps its marker.
 Another rollback without an intervening write or checkpoint steps back to the preceding frame.
@@ -932,7 +936,7 @@ carry over the previous spec's contracts for them; their Rust signatures are not
 - Immutable-data storage, including the row-key index.
 - Per-record caps (`#maxRecordCells`, `#maxRecordIndexedCells`) and the global counters
   `#liveCells` / `#indexTerms` in `#alloc` (design §4, metering D3 and D5).
-- The remaining `#params` cells of design §4: `#minActivationDelay`, `#minRetention`,
+- The remaining `#params` cells of design §4: `#minActivationDelay`,
   `#shardSpan`, `#immutableDataSegments`.
 - Transport serialization: adapters own it.
 

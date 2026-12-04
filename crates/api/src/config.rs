@@ -145,8 +145,21 @@ pub struct OpenConfig {
     /// `Database::open` defaults to `<database>/immutable-data`. `from_store`
     /// requires an explicit directory when genesis declares immutable segments.
     pub immutable_data_directory: Option<PathBuf>,
-    /// Prune inside every commit with these settings; `None` turns pruning off.
-    pub pruning: Option<PruningConfig>,
+    /// Local pruning behaviour.
+    pub pruning: Pruning,
+}
+
+/// Pruning behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Pruning {
+    /// Keep `#minRetention` commits.
+    #[default]
+    MinRetention,
+    /// Keep this window, at least `#minRetention`.
+    Custom(PruningConfig),
+    /// Keep every commit.
+    Off,
 }
 
 impl OpenConfig {
@@ -156,21 +169,24 @@ impl OpenConfig {
             mode: OpenMode::CreateIfMissing,
             host_schemas: Vec::new(),
             immutable_data_directory: None,
-            pruning: None,
+            pruning: Pruning::MinRetention,
         }
     }
 
-    pub(crate) fn validate_pruning(&self) -> OpenResult<()> {
-        if let Some(pruning) = self.pruning
-            && pruning.window() < self.genesis.min_retention
-        {
-            return Err(OpenError::InvalidConfig(format!(
-                "pruning window {} is below genesis min_retention {}",
-                pruning.window(),
-                self.genesis.min_retention
-            )));
+    /// Refuses a window below `#minRetention`.
+    pub(crate) fn pruning_config(&self) -> OpenResult<Option<PruningConfig>> {
+        let min = self.genesis.min_retention;
+        match self.pruning {
+            Pruning::MinRetention => Ok(Some(PruningConfig::new(min))),
+            Pruning::Custom(pruning) if pruning.window() < min => {
+                Err(OpenError::InvalidConfig(format!(
+                    "pruning window {} is below genesis min_retention {min}",
+                    pruning.window()
+                )))
+            }
+            Pruning::Custom(pruning) => Ok(Some(pruning)),
+            Pruning::Off => Ok(None),
         }
-        Ok(())
     }
 
     pub const fn with_mode(mut self, mode: OpenMode) -> Self {
@@ -188,9 +204,15 @@ impl OpenConfig {
         self
     }
 
-    /// Prune inside every commit with `pruning`.
+    /// Keep `pruning`'s window, at least `#minRetention`.
     pub const fn with_pruning(mut self, pruning: PruningConfig) -> Self {
-        self.pruning = Some(pruning);
+        self.pruning = Pruning::Custom(pruning);
+        self
+    }
+
+    /// Keep every commit.
+    pub const fn without_pruning(mut self) -> Self {
+        self.pruning = Pruning::Off;
         self
     }
 }

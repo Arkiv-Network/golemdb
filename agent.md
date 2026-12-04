@@ -59,7 +59,7 @@ with zeroes. Every listed record has its own `#key` and a binding in `#recordKey
 
 | ID | Record | Contents and role |
 | --- | --- | --- |
-| 0 | `#params` | `u32` fields `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen`; `u64` `#shardSpan` and bytes `#immutableDataSegments` only when immutable data is enabled. |
+| 0 | `#params` | `u32` fields `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen`; `u64` `#minRetention`; `u64` `#shardSpan` and bytes `#immutableDataSegments` only when immutable data is enabled. |
 | 1 | `#alloc` | `u64` field `#nextRecordID`, initially 64. |
 | 2 | `#roots` | Previous-commit roots, addressed by raw big-endian commit IDs. |
 | 3 | `#recordKeys` | Public-key-to-record-ID bindings. |
@@ -365,7 +365,7 @@ cells are omitted. An empty selection still verifies record existence and identi
 `Commit(id)` requires that ID to match the snapshot's head and rejects other commits.
 
 Branch methods are `head`, `begin`, `branch_info`, `checkpoint`, `rollback`, `seal`,
-`commit`, and `discard`. `SealInfo` exposes the candidate commit ID and both roots.
+`commit`, `discard`, and `retention`. `SealInfo` exposes the candidate commit ID and both roots.
 `ApiError` separates domain failures, capacity exhaustion, invalid input, and internal
 errors. Builder messages identify the method and cell; typed diagnostic causes remain
 available through `Error::source()`.
@@ -579,7 +579,8 @@ through `OpenConfig::with_immutable_data_directory`. `open_memory` uses memory.
 local settings outside genesis identity. `None` disables immutable storage. Close all database clones before reopening the immutable directory.
 With pruning on, publication prunes ranges and key bindings before the history
 floor, then deletes pruned files. Recovery also deletes pruned files. Reads of
-deleted files return `Pruned`. Digests remain deferred.
+deleted files return `Pruned`. `retention()` reports the commits reads can target,
+`earliest` to `head`. Digests remain deferred.
 
 ### History, proofs, and storage evolution
 

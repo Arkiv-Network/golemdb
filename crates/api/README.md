@@ -4,7 +4,7 @@
 
 - Records: create, get, patch, delete.
 - Queries: query, count, over committed state (from `golemdb-query`).
-- Branches: head, begin, branch_info, checkpoint, rollback, seal, commit, discard.
+- Branches: head, begin, branch_info, checkpoint, rollback, seal, commit, discard, retention.
 
 Consumers accept `&dyn Api` or `Arc<dyn Api + Send + Sync>`. The trait does not
 impose threading bounds; consumers add them when needed. Adding required methods
@@ -488,10 +488,11 @@ to disable immutable data, or passes
 configuration types own their declarations and implement `Clone`, not `Copy`.
 
 Genesis stores the host's minimum retention window in `#params.#minRetention`.
-A node can disable pruning or set `OpenConfig::with_pruning(PruningConfig::new(window))`
-to retain at least that many previous commits plus the head. The local window can
-change on reopen. Each publication can prune a batch of old cell pre-images and a
-batch of index-container pre-images. Widening the window or disabling pruning
+Databases keep that many commits by default, more with `OpenConfig::with_pruning`,
+or all with `OpenConfig::without_pruning()`. The local window can change on reopen.
+`retention()` reports the commits reads can target, `earliest` to `head`.
+Each publication can prune a batch of old cell pre-images and a batch of
+index-container pre-images. Widening the window or disabling pruning
 afterward allows reads back to the earliest commit still covered by both histories.
 
 New databases use storage format 2. Older formats are rejected without migration

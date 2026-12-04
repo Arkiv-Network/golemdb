@@ -37,7 +37,7 @@ fn config() -> OpenConfig {
             max_cells: 100,
             max_indexed_cells: 100,
         },
-        0,
+        100,
         None,
         prices,
     ))
@@ -288,7 +288,10 @@ fn target_validation_precedes_resolution_and_preserves_the_snapshot_head() {
     for window in [None, Some(0), Some(2), Some(20)] {
         let store = MemoryStore::new();
         let mut cfg = config();
-        cfg.pruning = window.map(PruningConfig::new);
+        cfg.genesis.min_retention = 0;
+        cfg.pruning = window.map_or(Pruning::Off, |window| {
+            Pruning::Custom(PruningConfig::new(window))
+        });
         let db = Database::from_store(store.clone(), &cfg).unwrap();
         for _ in 0..5 {
             db.commit(db.begin().unwrap()).unwrap();

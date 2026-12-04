@@ -82,6 +82,7 @@ fn yaml_is_explicit_strict_and_has_canonical_identity() {
         YAML.replace("max_cells: 100", "max_cells: -1"),
         YAML.replace("max_cells: 100", "max_cells: 100, unknown: 1"),
         YAML.replace("max_cells: 100", "max_cells: 100, max_cells: 99"),
+        YAML.replace("min_retention: 0\n", ""),
     ] {
         assert!(Genesis::from_yaml(&bad).is_err());
     }
@@ -351,6 +352,7 @@ fn missing_or_malformed_metadata_and_reserved_cells_fail_without_repair() {
         CellKey::new(system::PARAMS.id, reserved::MAX_STR_LEN),
         CellKey::new(system::PARAMS.id, reserved::MAX_RECORD_CELLS),
         CellKey::new(system::PARAMS.id, reserved::MAX_RECORD_INDEXED_CELLS),
+        CellKey::new(system::PARAMS.id, reserved::MIN_RETENTION),
         CellKey::new(system::ALLOC.id, reserved::NEXT_RECORD_ID),
         CellKey::new(system::PARAMS.id, reserved::KEY),
         CellKey::new(

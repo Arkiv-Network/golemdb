@@ -13,7 +13,7 @@ fn genesis(hash: HashAlgorithm) -> Genesis {
             max_cells: 100,
             max_indexed_cells: 100,
         },
-        0,
+        100,
         Some(ImmutableDataConfig::new(
             2,
             vec![
@@ -543,8 +543,9 @@ fn committed_reads_use_head_and_metadata_from_one_snapshot() {
 #[test]
 fn reads_before_the_pruning_window_are_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let config =
-        OpenConfig::new(genesis(HashAlgorithm::Keccak256)).with_pruning(PruningConfig::new(1));
+    let mut genesis = genesis(HashAlgorithm::Keccak256);
+    genesis.min_retention = 0;
+    let config = OpenConfig::new(genesis).with_pruning(PruningConfig::new(1));
     let db = Database::open(dir.path(), &config).unwrap();
     for n in 1..=3 {
         let id = db.begin().unwrap();
@@ -583,7 +584,9 @@ fn publication_prunes_rows_before_the_history_floor() {
 
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new();
-    let config = OpenConfig::new(genesis(HashAlgorithm::Keccak256))
+    let mut genesis = genesis(HashAlgorithm::Keccak256);
+    genesis.min_retention = 0;
+    let config = OpenConfig::new(genesis)
         .with_immutable_data_directory(dir.path())
         .with_pruning(PruningConfig::new(1));
     let db = Database::from_store(store.clone(), &config).unwrap();
