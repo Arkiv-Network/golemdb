@@ -44,6 +44,8 @@ thiserror = "2"
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 criterion = "0.5"
+# Pinned exactly: golemdb-storage-mdbx pairs it with a matching `mdbx-sys`.
+libmdbx = "=0.6.6"
 proptest = "1"
 # Pinned exactly, not `0.11`. Roaring's internal representation rules — the 4096
 # array/bitset threshold, `optimize()`'s size comparisons, the serialized header

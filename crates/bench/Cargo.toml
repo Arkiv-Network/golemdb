@@ -16,8 +16,8 @@ golemdb-api.workspace = true
 golemdb-storage.workspace = true
 golemdb-storage-mdbx.workspace = true
 anyhow.workspace = true
-# Same version as golemdb-storage-mdbx; only reads per-table stats (see tables.rs).
-libmdbx = "=0.6.6"
+# Only reads per-table stats (see tables.rs).
+libmdbx.workspace = true
 rand = "0.9"
 rand_chacha = "0.9"
 rand_distr = "0.5"
