@@ -17,7 +17,7 @@ just load_bench arkiv /data/out /data/db  # where the results and the database g
 ```
 
 `<scenario>` is a name under `crates/bench/load/scenarios` or a path to a `.toml` file; relative paths are taken
-from the repository root. The database directory is deleted and recreated first. Needs `just` and clang (MDBX's bindings are generated at build time).
+from the repository root. An earlier run's database in the database directory is deleted first; a directory holding anything else is refused. Needs `just` and clang (MDBX's bindings are generated at build time).
 
 ## Results
 

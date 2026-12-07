@@ -55,13 +55,7 @@ fn main() -> Result<()> {
 
 fn run(scenario: &Scenario) -> Result<()> {
     let dir = scenario.db_dir.as_path();
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("deleting {}", dir.display()));
-        }
-        _ => {}
-    }
-    std::fs::create_dir_all(dir)?;
+    clear_db_dir(dir)?;
     let mut config = OpenConfig::new(Genesis::new(
         scenario.database.hash,
         scenario.database.limits,
@@ -92,6 +86,35 @@ fn run(scenario: &Scenario) -> Result<()> {
     drop(db);
     drop(store);
     summary::write(scenario, &outcome, started)
+}
+
+const DB_FILES: [&str; 2] = ["mdbx.dat", "mdbx.lck"];
+
+fn clear_db_dir(dir: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>(),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()));
+        }
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("reading {}", dir.display()))?;
+    for entry in &entries {
+        let name = entry.file_name();
+        if !DB_FILES.iter().any(|f| name == *f) || !entry.file_type()?.is_file() {
+            bail!(
+                "--db-dir {} holds {name:?}, which is not a benchmark database file; \
+                 refusing to delete it. Pass an empty or new directory.",
+                dir.display()
+            );
+        }
+    }
+    for entry in &entries {
+        let path = entry.path();
+        std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn dir_size(dir: &Path) -> u64 {
