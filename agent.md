@@ -22,7 +22,7 @@ and adapters.
 | `merkle` | Generic compressed hexary Patricia tries, branch codecs, traversal, immutable branch mutation, and hash providers. |
 | `storage` | Transactional ordered KV traits, cursors, shared scans, and `MemoryStore`. |
 | `storage-mdbx` | `MdbxStore`, native transactions and cursors, durability, and physical capacity settings. |
-| `integration-tests` | Contracts spanning crates, backend persistence, fault injection, and integration benchmarks. |
+| `integration-tests` | Contracts spanning crates, backend persistence, and fault injection. |
 
 `Database` delegates to an internal implementation parameterized by `S: Store`
 and `H: HashProvider`. Record and branch operations share the same branch manager.
@@ -631,7 +631,7 @@ Rust edition is 2024; `rust-toolchain.toml` selects Rust 1.97 with rustfmt and C
 MDBX's pinned bindings are `libmdbx = 0.6.6` and `mdbx-sys = 13.11.0`; native builds
 require a C compiler and libclang. Unit tests live in the file they test, in an inline
 `#[cfg(test)] mod tests`; some crates keep older ones under `src/tests`. Cross-component tests
-and benchmarks live in `crates/integration-tests`.
+live in `crates/integration-tests`, whole-database benchmarks in `crates/bench`.
 
 ```sh
 cargo build --workspace --all-targets --all-features

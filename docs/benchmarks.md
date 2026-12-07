@@ -1,6 +1,6 @@
 # Performance benchmarks
 
-The `cells` and `merkle` crates, and the `integration-tests` `index`, `write`
+The `cells` and `merkle` crates, and the `bench` crate's `index`, `write`
 and `query` suites, use Criterion. Benchmarks measure execution time;
 correctness tests remain separate. Fixtures include sanity checks outside timed
 sections. Inputs are deterministic and important inputs/outputs pass through
@@ -11,9 +11,9 @@ sections. Inputs are deterministic and important inputs/outputs pass through
 ```sh
 cargo bench -p golemdb-cells --bench cells
 cargo bench -p golemdb-merkle --bench merkle
-cargo bench -p golemdb-integration-tests --bench index
-cargo bench -p golemdb-integration-tests --bench write
-cargo bench -p golemdb-integration-tests --bench query
+cargo bench -p golemdb-bench --bench index
+cargo bench -p golemdb-bench --bench write
+cargo bench -p golemdb-bench --bench query
 ```
 
 Full runs include many cases and can take several minutes. Select a group or
@@ -21,11 +21,11 @@ case using the filter after `--`:
 
 ```sh
 cargo bench -p golemdb-merkle --bench merkle -- 'merkle/trie/keccak-256/path_bytes=6/replace'
-cargo bench -p golemdb-integration-tests --bench index -- 'index/keccak-256/memory/chunks=64/apply_only/one_posting'
-cargo bench -p golemdb-integration-tests --bench index -- 'transaction_begin_apply_durable_commit'
-cargo bench -p golemdb-integration-tests --bench write -- 'seal/create'
-cargo bench -p golemdb-integration-tests --bench write -- 'commit/'
-cargo bench -p golemdb-integration-tests --bench query -- 'query/100k/eq'
+cargo bench -p golemdb-bench --bench index -- 'index/keccak-256/memory/chunks=64/apply_only/one_posting'
+cargo bench -p golemdb-bench --bench index -- 'transaction_begin_apply_durable_commit'
+cargo bench -p golemdb-bench --bench write -- 'seal/create'
+cargo bench -p golemdb-bench --bench write -- 'commit/'
+cargo bench -p golemdb-bench --bench query -- 'query/100k/eq'
 ```
 
 `just bench` runs the integration suites: the write and query suites by default,
@@ -43,7 +43,7 @@ statistics:
 ```sh
 cargo bench --workspace --all-features --no-run
 cargo bench -p golemdb-merkle --bench merkle -- --test
-cargo bench -p golemdb-integration-tests --bench index -- --test
+cargo bench -p golemdb-bench --bench index -- --test
 ```
 
 Criterion writes results under `target/criterion` (ignored by Git). For a deliberate
@@ -51,15 +51,15 @@ comparison, use the same command, features and filter with `--save-baseline befo
 then after the change use `--baseline before`. Keep machine, build settings and
 background load comparable.
 
-### CI
+### On the benchmark server
 
-The `Benchmarks` workflow runs the write and query suites with `just bench`.
-Pushes to `main` save the results as the baseline, and pull requests compare
-against the latest one, in the job summary. A pull request gets a comment when
-a case is over 25% slower, or when a commit's bytes written or syncs change at
-all, either way, since those are the same on every machine. Nothing fails the
-check. The write suite writes those storage numbers as JSON to the file
-`BENCH_STORAGE_JSON` names.
+A pull request opened by someone on the benchmark server's allow list gets one
+run of the write and query suites there, and a comment with what changed
+against the nearest run of `main`; `/benchmark` in a comment asks for another.
+Every new commit on `main` is measured too. The runner
+takes the suites from `crates/bench/suites.toml` and starts each with
+`just criterion_bench <suite> <out>`, which leaves the median times and the
+write suite's storage numbers in `<out>/summary.json`.
 
 ### Checking a change for regressions
 
@@ -70,8 +70,8 @@ smaller changes as noise. Without these flags, each run is compared with the
 previous one.
 
 ```sh
-cargo bench -p golemdb-integration-tests --bench write -- --save-baseline before
-cargo bench -p golemdb-integration-tests --bench write -- --baseline before
+cargo bench -p golemdb-bench --bench write -- --save-baseline before
+cargo bench -p golemdb-bench --bench write -- --baseline before
 ```
 
 After each commit case, the suite prints its storage work:
@@ -111,8 +111,8 @@ of 70 creates, 60 patches and 70 deletes, so they measure a database with a
 history rather than a freshly loaded one. Each case's batch is 200 creates, 200
 patches or 200 deletes, or 70 creates, 60 patches and 70 deletes, so a regression
 shows which operation it affects. The record shape is described in
-`benches/write/workload.rs`. To add a case, add a line to `BATCHES` in
-`benches/write/main.rs`.
+`criterion/write/workload.rs`. To add a case, add a line to `BATCHES` in
+`criterion/write/main.rs`.
 
 Trie paths are either clustered (zero leading bytes and a unique four-byte suffix)
 or spread (hash-derived leading bytes and the same unique suffix). Both widths
@@ -129,7 +129,7 @@ suite; the first index performance suite focuses on additions.
 
 Query fixtures are 100,000 records on MDBX with Keccak-256, created 1,000 per
 commit with deterministic `quarter`, `skewed`, `number`, `cluster` and `unique`
-attributes, described in `benches/query.rs`. They are a fresh bulk load: record
+attributes, described in `criterion/query.rs`. They are a fresh bulk load: record
 IDs are dense and nothing has been patched or deleted. Seeding is excluded from
 timing. Query cases time one call through the public `Database` API on a warm
 page cache. A query returns at most 100 records, so after each case the suite
@@ -198,7 +198,7 @@ For short comparisons across both providers:
 
 ```sh
 cargo bench -p golemdb-merkle --bench merkle -- 'merkle/hash/' --warm-up-time 0.5 --measurement-time 1 --sample-size 20
-cargo bench -p golemdb-integration-tests --bench index -- 'index/(keccak-256|blake3)/memory/chunks=64/apply_only/one_posting' --warm-up-time 0.5 --measurement-time 1 --sample-size 20
+cargo bench -p golemdb-bench --bench index -- 'index/(keccak-256|blake3)/memory/chunks=64/apply_only/one_posting' --warm-up-time 0.5 --measurement-time 1 --sample-size 20
 ```
 
 Algorithm-labelled groups replace older unlabelled benchmark names, so establish
