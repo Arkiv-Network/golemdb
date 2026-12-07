@@ -1,5 +1,5 @@
 //! Times `seal` and `commit` of record batches on an MDBX database with
-//! 100,000 records.
+//! 100,000 records, and `commit` with pruning on.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, SamplingMode, criterion_group};
-use golemdb_api::{Api, BranchId, Database, OpenMode};
+use golemdb_api::{Api, BranchId, Database, OpenMode, PruningConfig};
 use golemdb_storage::{Store, StoreStats};
 use golemdb_storage_mdbx::{MdbxOptions, MdbxStore};
 use tempfile::TempDir;
@@ -40,19 +40,32 @@ const BATCHES: [(&str, Batch); 4] = [
     ("mixed", MIXED),
 ];
 
+/// Commits kept readable; shorter than `HISTORY`, so the snapshot prunes.
+const PRUNING: PruningConfig = PruningConfig::new(64);
+const _: () = assert!(PRUNING.window() < HISTORY);
+
+/// Commits a pruning sample averages over, so it spans several sweeps.
+const RUN: u32 = 100;
+
 /// Seal cases run on the preloaded database, since sealing writes nothing;
 /// commit cases run on a copy reset to it.
 struct Snapshot {
     fixture: Fixture,
+    pruning: Option<PruningConfig>,
     // After `fixture`, which must close before its directory is deleted.
     dir: TempDir,
     copy_dir: TempDir,
 }
 
 impl Snapshot {
-    fn build() -> Self {
+    fn build(pruning: Option<PruningConfig>) -> Self {
         let dir = bench_dir();
-        let mut fixture = Fixture::open(dir.path(), OpenMode::CreateNew, Workload::default());
+        let mut fixture = Fixture::open(
+            dir.path(),
+            OpenMode::CreateNew,
+            Workload::default(),
+            pruning,
+        );
         for _ in 0..RECORDS / PRELOAD_BATCH {
             fixture.commit(Batch {
                 creates: PRELOAD_BATCH,
@@ -71,6 +84,7 @@ impl Snapshot {
         File::open(&copy).unwrap().sync_all().unwrap();
         Self {
             fixture,
+            pruning,
             dir,
             copy_dir,
         }
@@ -83,6 +97,7 @@ impl Snapshot {
             self.copy_dir.path(),
             OpenMode::ExistingOnly,
             self.fixture.workload,
+            self.pruning,
         )
     }
 }
@@ -94,9 +109,16 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn open(dir: &Path, mode: OpenMode, workload: Workload) -> Self {
+    fn open(
+        dir: &Path,
+        mode: OpenMode,
+        workload: Workload,
+        pruning: Option<PruningConfig>,
+    ) -> Self {
         let store = MdbxStore::open(dir).unwrap();
-        let db = Database::from_store(store.clone(), &config().with_mode(mode)).unwrap();
+        let mut config = config().with_mode(mode);
+        config.pruning = pruning;
+        let db = Database::from_store(store.clone(), &config).unwrap();
         Self {
             db,
             store,
@@ -117,21 +139,30 @@ impl Fixture {
         elapsed
     }
 
-    fn time_commit(self, batch: Batch) -> Duration {
-        let branch = self.apply(batch);
-        self.db.seal(branch).unwrap();
-        let start = Instant::now();
-        self.db.commit(branch).unwrap();
-        start.elapsed()
+    fn time_commits(mut self, batch: Batch, runs: u32) -> Duration {
+        (0..runs)
+            .map(|_| {
+                let branch = self.apply(batch);
+                self.db.seal(branch).unwrap();
+                let start = Instant::now();
+                self.db.commit(branch).unwrap();
+                let elapsed = start.elapsed();
+                self.workload = self.workload.after(batch);
+                elapsed
+            })
+            .sum()
     }
 
-    fn commit_storage(mut self, batch: Batch) -> Storage {
+    /// Storage work per commit, over `runs` commits.
+    fn commit_storage(mut self, batch: Batch, runs: u32) -> Storage {
         let before = self.stats();
-        self.commit(batch);
+        for _ in 0..runs {
+            self.commit(batch);
+        }
         let after = self.stats();
         Storage {
-            written: after.session_bytes_written - before.session_bytes_written,
-            syncs: after.session_syncs - before.session_syncs,
+            written: (after.session_bytes_written - before.session_bytes_written) / u64::from(runs),
+            syncs: (after.session_syncs - before.session_syncs) / u64::from(runs),
             db_size: after.db_size,
         }
     }
@@ -155,10 +186,11 @@ fn write(c: &mut Criterion) {
     group.sampling_mode(SamplingMode::Flat);
     // Criterion calls each closure many times, and a filtered run may call none.
     let mut snapshot: Option<Snapshot> = None;
+    let unpruned = || Snapshot::build(None);
 
     for (name, batch) in BATCHES {
         group.bench_function(format!("seal/{name}"), |b| {
-            let snapshot = snapshot.get_or_insert_with(Snapshot::build);
+            let snapshot = snapshot.get_or_insert_with(unpruned);
             b.iter_custom(|iters| (0..iters).map(|_| snapshot.fixture.time_seal(batch)).sum())
         });
     }
@@ -166,11 +198,11 @@ fn write(c: &mut Criterion) {
     for (name, batch) in BATCHES {
         let mut storage = None;
         group.bench_function(format!("commit/{name}"), |b| {
-            let snapshot = snapshot.get_or_insert_with(Snapshot::build);
-            storage.get_or_insert_with(|| snapshot.fresh_copy().commit_storage(batch));
+            let snapshot = snapshot.get_or_insert_with(unpruned);
+            storage.get_or_insert_with(|| snapshot.fresh_copy().commit_storage(batch, 1));
             b.iter_custom(|iters| {
                 (0..iters)
-                    .map(|_| snapshot.fresh_copy().time_commit(batch))
+                    .map(|_| snapshot.fresh_copy().time_commits(batch, 1))
                     .sum()
             })
         });
@@ -181,10 +213,28 @@ fn write(c: &mut Criterion) {
             common::record(&format!("{name} syncs"), storage.syncs as f64, "syncs");
         }
     }
+
+    // Own snapshot, so the cases above stay unpruned.
+    snapshot = None;
+    let mut storage = None;
+    group.bench_function("commit_pruning/mixed", |b| {
+        let snapshot = snapshot.get_or_insert_with(|| Snapshot::build(Some(PRUNING)));
+        storage.get_or_insert_with(|| snapshot.fresh_copy().commit_storage(MIXED, RUN));
+        b.iter_custom(|iters| {
+            (0..iters)
+                .map(|_| snapshot.fresh_copy().time_commits(MIXED, RUN) / RUN)
+                .sum()
+        })
+    });
+    if let Some(storage) = storage {
+        println!("commit_pruning/mixed: {storage}\n");
+        let name = format!("{prefix}/commit_pruning/mixed");
+        common::record(&format!("{name} written"), storage.written as f64, "bytes");
+    }
     group.finish();
 }
 
-/// Storage work of one commit, and the database size after it.
+/// Storage work per commit, and the database size after the last.
 struct Storage {
     written: u64,
     syncs: u64,

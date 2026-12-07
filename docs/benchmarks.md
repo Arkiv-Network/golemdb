@@ -25,6 +25,7 @@ cargo bench -p golemdb-bench --bench index -- 'index/keccak-256/memory/chunks=64
 cargo bench -p golemdb-bench --bench index -- 'transaction_begin_apply_durable_commit'
 cargo bench -p golemdb-bench --bench write -- 'seal/create'
 cargo bench -p golemdb-bench --bench write -- 'commit/'
+cargo bench -p golemdb-bench --bench write -- 'commit_pruning/'
 cargo bench -p golemdb-bench --bench query -- 'query/100k/eq'
 ```
 
@@ -98,6 +99,7 @@ amplification even when it hardly moves the times.
 | `index/<algorithm>/memory` and `index/<algorithm>/mdbx` | Materialization, four-term prefix scans, and posting batches at 64/256 containers per term |
 | `index/<algorithm>/mdbx/transaction_begin_apply_durable_commit` | One posting change including writer acquisition and durable commit |
 | `write/100k/{seal,commit}/{create,patch,delete,mixed}` | Sealing or committing a 200-operation batch through the public `Api`, on MDBX with 100,000 records |
+| `write/100k/commit_pruning/mixed` | The mean `mixed` commit over a run of 100 with pruning on, on its own snapshot pruned to steady state with a 64-commit window, so the deletes of the sweeps in the run are included; one sweep more or fewer in the run shows as a step of 1/100 of a sweep, and in the bytes written |
 | `query/100k/range` | `number > X` over the top 1%, 10% and 99% of its values, about five scattered records each; `unique > X` over the top 10% and 99%, values in record ID order |
 | `query/100k/eq` | `unique = X`, one match; `quarter = 'q0'`, one term holding 25% of records, with the default page, a page 80% of the way in, and `count`; `skewed = 'big' AND quarter = 'q0'`, two large terms |
 | `query/100k/and` | An empty `quarter = 'q9'` before the 99% `unique` range, which evaluation then skips |

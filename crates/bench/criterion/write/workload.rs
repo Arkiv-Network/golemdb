@@ -38,7 +38,7 @@ pub struct Workload {
 
 impl Workload {
     /// The workload after `batch` commits.
-    fn after(&self, batch: Batch) -> Workload {
+    pub fn after(&self, batch: Batch) -> Workload {
         let live = self.next - self.first;
         assert!(
             batch.deletes + batch.patches <= live,
