@@ -15,29 +15,28 @@
 
 mod mark;
 mod params;
-mod verify;
 mod write;
 
 use std::{ops::Bound, path::PathBuf};
 
-use golemdb_api::FORMAT;
-use golemdb_branch::{BranchError, ROOTS};
-use golemdb_cells::{CellError, tables::CELL_TRIE};
+use golemdb_branch::{BranchError, ROOTS, head_roots, read_head_state};
+use golemdb_cells::{CELL_BRANCH_DOMAIN, CellError, tables::CELL_TRIE};
 use golemdb_immutable_data::{
     ImmutableDataConfig, ImmutableDataConfigError, ImmutableDataStorage, ImmutableDataStorageError,
     metadata,
 };
-use golemdb_index::tables::INDEX_TRIE;
-use golemdb_merkle::{Blake3Hasher, HashAlgorithm, HashProvider, Keccak256Hasher, MerkleError};
+use golemdb_index::{INDEX_BRANCH_DOMAIN, tables::INDEX_TRIE};
+use golemdb_merkle::{
+    Blake3Hasher, HashAlgorithm, HashProvider, Keccak256Hasher, MerkleError, Trie,
+};
 use golemdb_pruning::{Pruner, PruningConfig, PruningError, STALE};
 use golemdb_storage::{ReadTransaction, StorageError, Store, Table, scan};
 
 use mark::mark;
 use params::StoreParams;
-use verify::verify_head;
 use write::{Writer, delete, drain};
 
-const SUPERBLOCK: Table = Table("Superblock");
+use crate::superblock::SuperblockError;
 
 const TRIES: [Table; 2] = [CELL_TRIE.table(), INDEX_TRIE.table()];
 
@@ -68,12 +67,9 @@ pub enum PruneError {
     /// The marks store is not empty.
     #[error("the marks store is not empty")]
     MarksNotEmpty,
-    /// The store's `format` is missing or not the one this build reads.
-    #[error("the store's format is not {FORMAT}: {0:?}")]
-    Format(Option<Vec<u8>>),
-    /// The store's `hash_fn` is missing or unknown.
-    #[error("the store has no valid hash function: {0:?}")]
-    HashFunction(Option<Vec<u8>>),
+    /// The store is not one this build reads.
+    #[error(transparent)]
+    Superblock(#[from] SuperblockError),
     /// A genesis value is missing or malformed.
     #[error("the store's {0} is missing or malformed")]
     Params(&'static str),
@@ -246,8 +242,8 @@ fn prune_with<H: HashProvider>(
         Some(config) => prune_segments(store, &pruner, head, config, batch)?,
         None => Vec::new(),
     };
-    // Safety net: catches a kept row deleted by mistake.
-    verify_head(store, hasher)?;
+    // Safety net: catches a head row deleted by mistake.
+    walk_head(store, hasher)?;
     let files = match files {
         Some(mut files) => files.delete_pruned_files(&store.begin_read()?, head)?,
         None => 0,
@@ -322,6 +318,19 @@ fn prune_segments(
             })
         })
         .collect()
+}
+
+/// Walk the head's tries.
+fn walk_head<H: HashProvider>(store: &impl Store, hasher: &H) -> Result<()> {
+    let read = store.begin_read()?;
+    let roots = head_roots(&read, &read_head_state(&read)?, hasher)?;
+    for leaf in Trie::new(CELL_TRIE, CELL_BRANCH_DOMAIN, hasher).walk(&read, roots.state) {
+        leaf?;
+    }
+    for leaf in Trie::new(INDEX_TRIE, INDEX_BRANCH_DOMAIN, hasher).walk(&read, roots.index) {
+        leaf?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
