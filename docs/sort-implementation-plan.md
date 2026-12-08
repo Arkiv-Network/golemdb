@@ -5,6 +5,7 @@
 `QueryOp.sort` exists, but [queries.rs:88](../crates/query/src/queries.rs#L88) rejects any sort with `NotImplemented { "query: sort" }`.
 
 Sorting can be done in two ways, and which is cheaper depends on the data:
+
 - **Fetch-and-sort:** read every matched record's sort cell, then order the values in memory. This is what the spec describes: design §12 and rule 8 of the query proposal.
 - **Index walk:** visit the index entries for the sort key in value order.
 
@@ -92,6 +93,7 @@ New module: `crates/query/src/sorting/`. It is named `sorting`, after the trait,
       ) -> Result<Vec<u64>>;
   }
   ```
+
   - `index` is passed although `FetchAndSort` doesn't use it, so the index walk can be added without changing the trait.
   - `PostingSource` in [posting_source.rs](../crates/query/src/posting_source.rs) changes from `pub(crate)` to `pub`, and so does the new `CellSource`. Its implementation `IndexSource` stays crate-private. Their docs describe what an implementation must return, since outside code can now implement them too, for example as fakes in its own tests.
 - **Conformance tests,** generic over `impl SortingStrategy`, so the index walk can later be run through the same tests by adding one line:
@@ -145,6 +147,7 @@ File: [crates/query/src/queries.rs](../crates/query/src/queries.rs).
 ## 5. Integration tests
 
 New file: `crates/query/tests/sort.rs`, using `support::{TestDb, record, key, eq, native_cmp, small_value, ...}`. These go through `Database`, so they test `FetchAndSort` end to end. Cases:
+
 - a `u32` key, ASC and DESC, with:
   - records that lack the cell (first under ASC, last under DESC);
   - records with another type under the name, which count as absent;
@@ -156,6 +159,7 @@ New file: `crates/query/tests/sort.rs`, using `support::{TestDb, record, key, eq
 - a proptest: random records of small values, with the sorted query's key order equal to a model sorted with `native_cmp`, absent first under ASC, ID tie-break.
 
 Changes to existing tests:
+
 - `sort_is_not_implemented` in [tests/query.rs](../crates/query/tests/query.rs) becomes a two-key case expecting `"query: multi-key sort"`.
 - `the_limit_is_checked_after_unbuilt_parts_and_before_the_filter` uses two keys.
 - In `receipts.rs`, the unsupported-part case uses two keys.
@@ -182,6 +186,7 @@ Changes to existing tests:
    - The `#maxSortKeys` cap is `max_sort_keys` on `Queries`; `Database` sets it to 4.
    - The conformance tests have multi-key cases.
 2. **Index walk, last: a second strategy, `IndexWalk`.** Planned in detail under [Phase 2: `IndexWalk`](#phase-2-indexwalk) below.
+
 - **Metering hooks,** with the metering work. Each strategy charges what it reads:
   - `FetchAndSort`: the fetches as cell reads, plus the modeled comparisons `S × N × ceil_log2(N)`;
   - `IndexWalk`: the index entries stepped through, the containers loaded, the set operations, and the fetches.
@@ -201,12 +206,12 @@ It returns exactly the pages `FetchAndSort` returns: the `SortingStrategy` contr
 
 Notation: N is the number of matches, K is offset + page size, V is the number of terms in the key's run.
 
-| Query | `FetchAndSort` | `IndexWalk` |
-|---|---|---|
-| Sort by `status` (5 values), N = 1M, limit 20 | 1M cell reads | at most 5 terms; no cell read when every match has the attribute |
-| Broad filter, N = 1M, sort by `price` with 50k values | 1M cell reads | at most 50k terms |
-| `Range ts [last day]` (N = 10k), sort by `ts` DESC, limit 20 | 10k cell reads | about 20 terms |
-| `owner = X` (N = 1k), sort by a unique `ts` over 10M records | 1k cell reads | at most about 2k reads, thanks to the switch rule |
+| Query                                                        | `FetchAndSort` | `IndexWalk`                                                      |
+| ------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
+| Sort by `status` (5 values), N = 1M, limit 20                | 1M cell reads  | at most 5 terms; no cell read when every match has the attribute |
+| Broad filter, N = 1M, sort by `price` with 50k values        | 1M cell reads  | at most 50k terms                                                |
+| `Range ts [last day]` (N = 10k), sort by `ts` DESC, limit 20 | 10k cell reads | about 20 terms                                                   |
+| `owner = X` (N = 1k), sort by a unique `ts` over 10M records | 1k cell reads  | at most about 2k reads, thanks to the switch rule                |
 
 What it does not change: the filter's own cost (a wide `Range` or `Exists` on the key is still evaluated in full), and the cost of a deep `offset`, which only the cursor (D11) will fix.
 
@@ -224,13 +229,15 @@ What it does not change: the filter's own cost (a wide `Range` or `Exists` on th
    - an `Exists` on the key's name, typed with the key's type (an untyped `Exists` does not count).
 
    `Or`, `Not` and deeper nesting are not looked into.
-4. **The spec change and its timing.** §12 rejects index-ordered emission, rule 8 and D6.2 describe fetch-and-sort only. **Recommended:** write the spec text last, after the benchmark, with its numbers.
+
+4. **The spec change and its timing.** §12 rejects index-ordered emission, rule 8 and D6.3 describe fetch-and-sort only. **Recommended:** write the spec text last, after the benchmark, with its numbers.
 
 ### How it orders
 
 The first level comes from the index; deeper levels are ordered exactly as `FetchAndSort` orders them: by fetching, only for tied groups the page reaches.
 
 **General case** (the filter does not guarantee the key):
+
 1. `unplaced` starts as the match set. Walk the key's run in ascending key order. For each term: `hits = postings ∩ unplaced`; the hits take the term's value; `unplaced -= hits`.
 2. Stop when `unplaced` is empty, the run ends, or the terms stepped through reach `|unplaced|` (the switch rule).
 3. Fetch the cells of the records still unplaced, in ascending record ID order. Each is a field of the key's type (its value), or absent. Fields can hold any value, so this step cannot be skipped unless `unplaced` is empty.
@@ -239,6 +246,7 @@ The first level comes from the index; deeper levels are ordered exactly as `Fetc
 Direction plays no part in the walk here: the walk cannot stop at K, since an unplaced field may belong anywhere.
 
 **Guaranteed case** (every match holds the key as an attribute):
+
 1. Walk the run in the sort direction: ascending for ASC, descending for DESC. Each term's hits are one whole tie group, in order.
 2. Skip whole groups before the offset by counting them; stop after the group that reaches K.
 3. The switch rule still applies. If it fires first, fetch the cells of the unplaced matches, keep their least K in order, and append them: their values all lie beyond the terms walked.
@@ -266,6 +274,6 @@ At the first level this reads no cell at all, unless the switch rule fires.
 7. **Conformance.** `conformance!(index_walk, IndexWalk)` runs every shared case. A new property test checks `IndexWalk` returns the same page as `FetchAndSort` over random cells, matches, keys and windows, with the guarantee set exactly when every match holds the key as an attribute.
 8. **End to end.** The `tests/sort.rs` property test also runs through `Queries` built with `IndexWalk`, including filters that guarantee the key.
 9. **Benchmark.** `crates/bench/criterion/sort.rs`, with criterion, both strategies on the scenarios of the table above, scaled to what the memory store holds comfortably (about 100k records).
-10. **Spec text,** after the benchmark: §12's "The Alternative" becomes a second strategy with the switch rule and the guarantee; rule 8 describes both; D6.2 lists what `IndexWalk` is charged (terms stepped, terms read, containers, set combinations, fetches). Plus decision 1's outcome.
+10. **Spec text,** after the benchmark: §12's "The Alternative" becomes a second strategy with the switch rule and the guarantee; rule 8 describes both; D6.3 lists what `IndexWalk` is charged (terms stepped, terms read, containers, set combinations, fetches). Plus decision 1's outcome.
 
 Not in this phase: metering hooks for either strategy; using the index for deeper levels too (ranking each tied record by its term's position); narrowing the walk to the filter's own range on the key.
