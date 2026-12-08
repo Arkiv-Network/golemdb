@@ -31,6 +31,25 @@ pub enum HashAlgorithm {
     Blake3,
 }
 
+impl HashAlgorithm {
+    /// The id stored for this algorithm.
+    pub const fn id(self) -> u16 {
+        match self {
+            Self::Keccak256 => 1,
+            Self::Blake3 => 2,
+        }
+    }
+
+    /// The algorithm stored as `id`. Keep in sync with [`Self::id`].
+    pub const fn from_id(id: u16) -> Option<Self> {
+        match id {
+            1 => Some(Self::Keccak256),
+            2 => Some(Self::Blake3),
+            _ => None,
+        }
+    }
+}
+
 /// Keccak-256 with its original padding (not SHA3-256).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Keccak256Hasher;

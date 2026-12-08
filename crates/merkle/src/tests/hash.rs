@@ -107,3 +107,13 @@ fn blake3_configuration_selects_concrete_provider() {
         HashAlgorithm::Keccak256
     );
 }
+
+#[test]
+fn stored_ids_are_fixed() {
+    for (algorithm, id) in [(HashAlgorithm::Keccak256, 1), (HashAlgorithm::Blake3, 2)] {
+        assert_eq!(algorithm.id(), id);
+        assert_eq!(HashAlgorithm::from_id(id), Some(algorithm));
+    }
+    assert_eq!(HashAlgorithm::from_id(0), None);
+    assert_eq!(HashAlgorithm::from_id(3), None);
+}
