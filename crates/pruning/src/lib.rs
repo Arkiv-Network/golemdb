@@ -198,8 +198,9 @@ impl Pruner {
     }
 
     /// Prune due cell and index-container pre-images. Each table has its own
-    /// batch under the trie GC thresholds. Abort the writer on error.
-    pub fn sweep_history(&self, tx: &mut impl WriteTransaction, head: u64) -> Result<()> {
+    /// batch under the trie GC thresholds. Returns whether any were pruned.
+    /// Abort the writer on error.
+    pub fn sweep_history(&self, tx: &mut impl WriteTransaction, head: u64) -> Result<bool> {
         history::sweep(tx, head, self.cutoff(head), Batch::DEFAULT)
     }
 

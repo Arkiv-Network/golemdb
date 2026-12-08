@@ -10,6 +10,7 @@ members = [
     "crates/metering",
     "crates/index",
     "crates/pruning",
+    "crates/tools",
     "crates/branch",
     "crates/record",
     "crates/api",
