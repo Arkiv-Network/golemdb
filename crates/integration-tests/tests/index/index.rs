@@ -107,6 +107,7 @@ fn assert_state(
     // Same content; the physical commit depends on each store's write history.
     assert_eq!(root.hash(&HASH), rebuilt_root.hash(&HASH));
     index.validate_root(tx, root).unwrap();
+    index.verify(tx, root).unwrap();
     let actual_terms = index
         .terms(tx, TermRange::all())
         .unwrap()
@@ -653,6 +654,48 @@ fn writes_check_the_containers_they_touch_and_no_others() {
         } else {
             assert!(result.is_ok(), "{hi}: {result:?}");
         }
+    }
+}
+
+/// Verify checks every container, including one no write touches.
+#[test]
+fn verify_checks_every_container() {
+    let (_dir, db) = fixture::db();
+    let index = Index::new(&HASH);
+    let t = term(0);
+    let mut tx = db.begin_write().unwrap();
+    let root = index
+        .apply(
+            &mut tx,
+            1,
+            RootRef::Empty,
+            [add(&t, 1), add(&t, record_id(1, 0))],
+        )
+        .unwrap()
+        .root;
+    tx.commit().unwrap();
+    index.verify(&db.begin_read().unwrap(), root).unwrap();
+    let other = BitmapContainer::from_values(ContainerId::new(0).unwrap(), [7])
+        .encode()
+        .unwrap();
+    // (container, its new value, `None` to delete)
+    for (hi, value) in [
+        (0, Some(&other)),
+        (1, Some(&other)),
+        (1, None),
+        (2, Some(&other)),
+    ] {
+        let mut tx = db.begin_write().unwrap();
+        let key = index_key(&t, hi);
+        match value {
+            Some(value) => tx.put(tables::INDEX, &key, value).unwrap(),
+            None => assert!(tx.delete(tables::INDEX, &key).unwrap()),
+        }
+        let result = index.verify(&tx, root);
+        assert!(
+            matches!(result, Err(IndexError::RootMismatch)),
+            "{hi}: {result:?}"
+        );
     }
 }
 

@@ -447,6 +447,49 @@ fn root_mismatches_and_corrupt_rows_are_errors(db: &impl Store) {
     tx.abort();
 }
 
+fn verify_checks_every_row(db: &impl Store) {
+    let cells = Cells::new(&HASH);
+    let mut tx = db.begin_write().unwrap();
+    let root = cells
+        .apply(
+            &mut tx,
+            0,
+            RootRef::Empty,
+            [
+                put(42, b"a", b"one"),
+                put(42, b"b", b"two"),
+                put(7, b"a", b"one"),
+            ],
+        )
+        .unwrap()
+        .root;
+    tx.commit().unwrap();
+    cells.verify(&db.begin_read().unwrap(), root).unwrap();
+    // A different value, a row without a leaf, and a leaf without a row.
+    let tampered: [(&[u8], Option<&[u8]>); 3] =
+        [(b"a", Some(b"other")), (b"c", Some(b"stray")), (b"b", None)];
+    for (name, row) in tampered {
+        let mut tx = db.begin_write().unwrap();
+        let encoded = key(42, name).encode();
+        match row {
+            Some(bytes) => tx
+                .put(tables::CELL, &encoded, value(bytes).encoded_bytes())
+                .unwrap(),
+            None => assert!(tx.delete(tables::CELL, &encoded).unwrap()),
+        }
+        assert!(matches!(
+            cells.verify(&tx, root),
+            Err(CellError::RootMismatch)
+        ));
+        tx.abort();
+    }
+    let mut tx = db.begin_write().unwrap();
+    tx.put(tables::CELL_TRIE.table(), &root_key(&root), b"broken")
+        .unwrap();
+    assert!(matches!(cells.verify(&tx, root), Err(CellError::Merkle(_))));
+    tx.abort();
+}
+
 fn malformed_singleton_key_is_rejected(db: &impl Store) {
     let cells = Cells::new(&HASH);
     let mut tx = db.begin_write().unwrap();
@@ -576,6 +619,7 @@ suite!(
     batches_report_original_and_final_values_and_skip_noops,
     snapshots_abort_and_old_branches,
     root_mismatches_and_corrupt_rows_are_errors,
+    verify_checks_every_row,
     malformed_singleton_key_is_rejected,
     writes_to_one_record_stay_on_its_path_and_subtree,
 );
@@ -625,6 +669,7 @@ proptest! {
             let got: BTreeMap<_, _> = rows(&tx, tables::CELL).into_iter().map(|(k,v)| (CellKey::decode(&k).unwrap(), CellValue::parse(v).unwrap())).collect();
             prop_assert_eq!(&got, &model);
             cells.validate_root(&tx, root).unwrap();
+            cells.verify(&tx, root).unwrap();
             // Rebuild in the opposite order in a separate store. Same final
             // state must have the same root despite different write history.
             let fresh = MemoryStore::new();
