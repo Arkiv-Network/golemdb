@@ -3,7 +3,6 @@ use golemdb_cells::{CellType, CellValueParseError};
 /// Input and payload failures. Storage and branch failures belong to later
 /// increments; malformed stored payloads remain distinct from invalid input.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ImmutableDataError {
     #[error("segment name must not be empty")]
     EmptySegmentName,

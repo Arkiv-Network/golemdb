@@ -219,12 +219,28 @@ impl From<ImmutableDataStorageError> for ApiError {
                 error @ (ImmutableDataError::InvalidPayload { .. }
                 | ImmutableDataError::PayloadArity { .. }),
             ) => Self::internal(error),
-            // ImmutableDataError is non-exhaustive outside its owning crate.
-            ImmutableDataStorageError::Input(error) => {
-                Self::invalid_input(&error.to_string(), error)
-            }
-            // ImmutableDataStorageError is also non-exhaustive.
-            error => Self::internal(error),
+            ImmutableDataStorageError::Input(
+                error @ (ImmutableDataError::EmptySegmentName
+                | ImmutableDataError::InvalidSegmentName { .. }
+                | ImmutableDataError::EmptySchema
+                | ImmutableDataError::EmptyColumnName { .. }
+                | ImmutableDataError::DuplicateColumn { .. }
+                | ImmutableDataError::RowArity { .. }
+                | ImmutableDataError::TypeMismatch { .. }
+                | ImmutableDataError::EmptyProjection
+                | ImmutableDataError::UnknownColumn { .. }
+                | ImmutableDataError::ColumnNotSelected { .. }
+                | ImmutableDataError::UnnamedRow
+                | ImmutableDataError::DuplicateProjection { .. }
+                | ImmutableDataError::NativeConversion { .. }),
+            ) => Self::invalid_input(&error.to_string(), error),
+            error @ (ImmutableDataStorageError::Configuration(_)
+            | ImmutableDataStorageError::Store(_)
+            | ImmutableDataStorageError::Io(_)
+            | ImmutableDataStorageError::NippyJar(_)
+            | ImmutableDataStorageError::Corrupt(_)
+            | ImmutableDataStorageError::Invalid(_)
+            | ImmutableDataStorageError::Overflow) => Self::internal(error),
         }
     }
 }
@@ -304,8 +320,17 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
         } else if let Some(error) = error.downcast_ref::<ImmutableDataStorageError>() {
             match error {
                 ImmutableDataStorageError::Store(error) => Some(error),
-                // This enum is non-exhaustive; retain generic source traversal.
-                _ => error.source(),
+                // Foreign errors: follow their own sources generically.
+                ImmutableDataStorageError::Io(error) => Some(error),
+                ImmutableDataStorageError::NippyJar(error) => Some(error),
+                ImmutableDataStorageError::Input(_)
+                | ImmutableDataStorageError::Configuration(_)
+                | ImmutableDataStorageError::Corrupt(_)
+                | ImmutableDataStorageError::Invalid(_)
+                | ImmutableDataStorageError::AlreadyExists
+                | ImmutableDataStorageError::NotFound
+                | ImmutableDataStorageError::CommitUnavailable { .. }
+                | ImmutableDataStorageError::Overflow => None,
             }
         } else if let Some(error) = error.downcast_ref::<ModelError>() {
             match error {

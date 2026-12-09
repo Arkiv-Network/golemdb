@@ -1,7 +1,6 @@
 use crate::{ImmutableDataConfigError, ImmutableDataError};
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ImmutableDataStorageError {
     #[error(transparent)]
     Input(#[from] ImmutableDataError),
