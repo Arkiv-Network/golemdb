@@ -28,8 +28,8 @@ pub trait PostingSource {
 
     /// [`Self::scan`] with each term's postings confined to `regions`: one
     /// bitmap per term in `range`, in ascending key order, of its record IDs
-    /// in them. Every term is still stepped; only its containers in those
-    /// regions are read.
+    /// in them; a term with none there may be left out. Every term is still
+    /// stepped; only its containers in those regions are read.
     fn scan_within(
         &self,
         range: TermRange,

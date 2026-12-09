@@ -502,8 +502,10 @@ fn confined_reads_hold_the_containers_of_the_given_regions() {
                 "{wanted:?}, {value}"
             );
         }
-        // Every term in the range is still stepped, with its containers in
-        // the regions, and none past it.
+        // Every term in the range with containers in the regions is yielded
+        // with them, and none past it. Each term holds all of regions 0 to 7
+        // and the far one, so either every term has some or none has.
+        let held = wanted.iter().any(|&region| region < 8 || region == 1 << 30);
         for (range, terms) in [
             (
                 Some(TermRange::all()),
@@ -540,11 +542,17 @@ fn confined_reads_hold_the_containers_of_the_given_regions() {
                 .terms(&read, range.clone())
                 .unwrap()
                 .map(|entry| entry.map(|(term, bitmap)| (term, bitmap.within(&regions))))
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .map_or(true, |(_, bitmap)| !bitmap.treemap().is_empty())
+                })
                 .collect::<golemdb_index::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(confined, full, "{wanted:?}, {range:?}");
-            let stepped: Vec<_> = confined.into_iter().map(|(term, _)| term).collect();
-            assert_eq!(stepped, terms, "{wanted:?}, {range:?}");
+            let yielded: Vec<_> = confined.into_iter().map(|(term, _)| term).collect();
+            let expected = if held { terms } else { Vec::new() };
+            assert_eq!(yielded, expected, "{wanted:?}, {range:?}");
         }
     }
 }

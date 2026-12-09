@@ -31,6 +31,7 @@
 //! ```
 
 mod bitmap;
+mod confined;
 pub mod container;
 mod container_id;
 pub mod error;
@@ -45,11 +46,12 @@ mod term;
 mod term_range;
 
 pub use bitmap::Bitmap;
+pub use confined::TermsWithin;
 pub use container::BitmapContainer;
 pub use container_id::ContainerId;
 pub use error::{BitmapError, IndexError, Result};
 pub use index::{
-    ContainerValueChange, Index, IndexReader, IndexUpdate, PostingChange, TermsWithin, term_exists,
+    ContainerValueChange, Index, IndexReader, IndexUpdate, PostingChange, term_exists,
 };
 pub use key::IndexKey;
 pub use regions::Regions;

@@ -35,9 +35,26 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use golemdb_history::{CommitSet, HistoryError};
 use golemdb_storage::WriteTransaction;
 
 use crate::{BitmapError, ContainerValueChange, Result, tables};
+
+/// The commit whose pre-image of container `key` is its value at `target`,
+/// from the key's encoded `commits`: the first to change it after `target`.
+/// `None` when none did, so its live value is.
+pub(crate) fn successor(key: &[u8], commits: &[u8], target: u64) -> Result<Option<u64>> {
+    CommitSet::decode(commits)
+        .map(|commits| commits.first_after(target))
+        .map_err(|source| {
+            HistoryError::InvalidCommits {
+                table: tables::INDEX_HISTORY,
+                key: key.to_vec(),
+                source,
+            }
+            .into()
+        })
+}
 
 /// Record the net canonical changes returned by `Index::apply`, once per commit.
 /// The caller supplies origin pre-images, enforces global commit order, and

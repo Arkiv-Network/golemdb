@@ -2,7 +2,7 @@
 
 use std::{iter::FusedIterator, ops::Bound};
 
-use golemdb_history::{CommitSet, HistoryError, ReadOperation};
+use golemdb_history::ReadOperation;
 use golemdb_storage::{Entry, ReadCursor, ReadTransaction};
 
 use crate::{
@@ -123,17 +123,7 @@ impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
         };
         let key = IndexKey::decode(&encoded)?;
         let successor = commits
-            .map(|bytes| {
-                CommitSet::decode(&bytes)
-                    .map(|commits| commits.first_after(history.target))
-                    .map_err(|source| {
-                        IndexError::History(HistoryError::InvalidCommits {
-                            table: tables::INDEX_HISTORY,
-                            key: encoded.clone(),
-                            source,
-                        })
-                    })
-            })
+            .map(|bytes| crate::history::successor(&encoded, &bytes, history.target))
             .transpose()?
             .flatten();
         let value = match successor {
@@ -176,7 +166,8 @@ impl<R: ReadTransaction> Iterator for ContainerScan<'_, R> {
 
 impl<R: ReadTransaction> FusedIterator for ContainerScan<'_, R> {}
 
-fn within(key: &[u8], upper: &Bound<Vec<u8>>) -> bool {
+/// Whether `key` lies below the range's `upper` bound.
+pub(crate) fn within(key: &[u8], upper: &Bound<Vec<u8>>) -> bool {
     match upper {
         Bound::Unbounded => true,
         Bound::Included(end) => key <= end.as_slice(),
