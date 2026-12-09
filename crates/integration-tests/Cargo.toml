@@ -20,4 +20,4 @@ golemdb-record.workspace = true
 golemdb-storage.workspace = true
 golemdb-storage-mdbx.workspace = true
 proptest.workspace = true
-tempfile = "3"
+tempfile.workspace = true
