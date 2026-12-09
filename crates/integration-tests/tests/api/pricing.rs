@@ -42,7 +42,7 @@ fn lifecycle(store: impl Store + Clone + Send + Sync + 'static, cfg: &OpenConfig
             model.active.golemdb_code_version,
             model.active.host_code_version
         ),
-        (1, 1, 7)
+        (1, 2, 7)
     );
     assert_eq!(model.commit_id, CommitId::GENESIS);
     assert_eq!(model.active.activation_commit, CommitId::GENESIS);
@@ -252,7 +252,7 @@ fn reopening_refuses_malformed_or_unsupported_active_models() {
             &[0u64.to_be_bytes(), 99u64.to_be_bytes(), 0u64.to_be_bytes()].concat(),
         ),
         CellValue::from_bytes(
-            &[0u64.to_be_bytes(), 1u64.to_be_bytes(), 99u64.to_be_bytes()].concat(),
+            &[0u64.to_be_bytes(), 2u64.to_be_bytes(), 99u64.to_be_bytes()].concat(),
         ),
     ] {
         let cfg = config(HashAlgorithm::Keccak256);
@@ -284,7 +284,7 @@ fn reopening_requires_active_host_code_not_retired_genesis_host_code() {
         Keccak256Hasher,
         key,
         CellValue::from_bytes(
-            &[2u64.to_be_bytes(), 1u64.to_be_bytes(), 8u64.to_be_bytes()].concat(),
+            &[2u64.to_be_bytes(), 2u64.to_be_bytes(), 8u64.to_be_bytes()].concat(),
         ),
     );
     let db = Database::from_store(store.clone(), &cfg).unwrap();
@@ -296,7 +296,7 @@ fn reopening_requires_active_host_code_not_retired_genesis_host_code() {
         Some(MeteringModelMetadata {
             version: 2,
             activation_commit: CommitId::new(2),
-            golemdb_code_version: 1,
+            golemdb_code_version: 2,
             host_code_version: 8,
         })
     );
@@ -333,13 +333,17 @@ fn reopening_requires_active_host_code_not_retired_genesis_host_code() {
 fn host_weight_keys_must_fit_backend_even_though_user_caps_do_not_apply() {
     let dir = tempfile::tempdir().unwrap();
     let store = golemdb_storage_mdbx::MdbxStore::open(dir.path()).unwrap();
-    let mut cfg = config(HashAlgorithm::Keccak256);
-    let name = format!("host.{}", "x".repeat(store.max_key_size()));
-    cfg.genesis.metering.weights.insert(name.clone(), 1);
-    cfg.host_schemas[0].weight_names.push(name);
-    assert!(matches!(
-        Database::from_store(store.clone(), &cfg),
-        Err(OpenError::InvalidConfig(_))
-    ));
-    assert!(store.begin_write().unwrap().is_empty().unwrap());
+    // A live weight key contains record ID + model version + name. The second
+    // case fits live storage exactly but cannot fit its changeset commit prefix.
+    for name_len in [store.max_key_size() + 5, store.max_key_size() - 16] {
+        let mut cfg = config(HashAlgorithm::Keccak256);
+        let name = format!("host.{}", "x".repeat(name_len - 5));
+        cfg.genesis.metering.weights.insert(name.clone(), 1);
+        cfg.host_schemas[0].weight_names.push(name);
+        assert!(matches!(
+            Database::from_store(store.clone(), &cfg),
+            Err(OpenError::InvalidConfig(_))
+        ));
+        assert!(store.begin_write().unwrap().is_empty().unwrap());
+    }
 }

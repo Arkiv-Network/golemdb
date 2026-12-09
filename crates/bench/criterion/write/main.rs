@@ -5,13 +5,13 @@
 mod common;
 mod workload;
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use std::{env, fmt};
 
-use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
+use criterion::{Criterion, SamplingMode, criterion_group};
 use golemdb_api::{Api, BranchId, Database, OpenMode};
 use golemdb_storage::{Store, StoreStats};
 use golemdb_storage_mdbx::{MdbxOptions, MdbxStore};
@@ -155,7 +155,6 @@ fn write(c: &mut Criterion) {
     group.sampling_mode(SamplingMode::Flat);
     // Criterion calls each closure many times, and a filtered run may call none.
     let mut snapshot: Option<Snapshot> = None;
-    let mut storages = Vec::new();
 
     for (name, batch) in BATCHES {
         group.bench_function(format!("seal/{name}"), |b| {
@@ -177,13 +176,12 @@ fn write(c: &mut Criterion) {
         });
         if let Some(storage) = storage {
             println!("commit/{name}: {storage}\n");
-            storages.push((format!("{prefix}/commit/{name}"), storage));
+            let name = format!("{prefix}/commit/{name}");
+            common::record(&format!("{name} written"), storage.written as f64, "bytes");
+            common::record(&format!("{name} syncs"), storage.syncs as f64, "syncs");
         }
     }
     group.finish();
-    if let Ok(path) = env::var("BENCH_STORAGE_JSON") {
-        fs::write(path, Storage::json(&storages)).unwrap();
-    }
 }
 
 /// Storage work of one commit, and the database size after it.
@@ -191,25 +189,6 @@ struct Storage {
     written: u64,
     syncs: u64,
     db_size: u64,
-}
-
-impl Storage {
-    /// The `customSmallerIsBetter` format of github-action-benchmark.
-    fn json(storages: &[(String, Storage)]) -> String {
-        let entries: Vec<String> = storages
-            .iter()
-            .flat_map(|(name, storage)| {
-                [
-                    ("written", "bytes", storage.written),
-                    ("syncs", "syncs", storage.syncs),
-                ]
-                .map(|(metric, unit, value)| {
-                    format!(r#"{{"name":"{name} {metric}","unit":"{unit}","value":{value}}}"#)
-                })
-            })
-            .collect();
-        format!("[{}]", entries.join(","))
-    }
 }
 
 impl fmt::Display for Storage {
@@ -266,4 +245,8 @@ criterion_group! {
         .measurement_time(Duration::from_secs(10));
     targets = write
 }
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    common::finish("write");
+}

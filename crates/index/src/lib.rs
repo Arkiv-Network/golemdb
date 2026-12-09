@@ -34,10 +34,12 @@ mod bitmap;
 pub mod container;
 mod container_id;
 pub mod error;
+pub mod history;
 mod index;
 mod index_trie;
 mod key;
 mod regions;
+mod scan;
 pub mod tables;
 mod term;
 mod term_range;
@@ -46,9 +48,12 @@ pub use bitmap::Bitmap;
 pub use container::BitmapContainer;
 pub use container_id::ContainerId;
 pub use error::{BitmapError, IndexError, Result};
-pub use index::{Index, IndexUpdate, PostingChange, TermScan, TermsWithin, term_exists};
+pub use index::{
+    ContainerValueChange, Index, IndexReader, IndexUpdate, PostingChange, TermsWithin, term_exists,
+};
 pub use key::IndexKey;
 pub use regions::Regions;
+pub use scan::{ContainerScan, TermScan};
 pub use term::{IndexTerm, TermError};
 pub use term_range::{RangeError, TermRange};
 

@@ -11,6 +11,7 @@ golemdb-api.workspace = true
 golemdb-immutable-data.workspace = true
 golemdb-branch.workspace = true
 golemdb-cells.workspace = true
+golemdb-history.workspace = true
 golemdb-index.workspace = true
 golemdb-merkle.workspace = true
 golemdb-metering.workspace = true
@@ -19,17 +20,4 @@ golemdb-record.workspace = true
 golemdb-storage.workspace = true
 golemdb-storage-mdbx.workspace = true
 proptest.workspace = true
-criterion.workspace = true
 tempfile = "3"
-
-[[bench]]
-name = "write"
-harness = false
-
-[[bench]]
-name = "index"
-harness = false
-
-[[bench]]
-name = "query"
-harness = false

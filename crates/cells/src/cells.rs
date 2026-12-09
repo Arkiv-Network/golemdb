@@ -1,9 +1,11 @@
-use std::iter::FusedIterator;
-
+use golemdb_history::{HistoryError, ReadOperation, ValueSource};
 use golemdb_merkle::{HashProvider, RootRef};
-use golemdb_storage::{ReadCursor, ReadTransaction, Scan, Table, WriteTransaction, scan_prefix};
+use golemdb_storage::{ReadTransaction, Table, WriteTransaction};
 
-use crate::{CELL_TRIE_PATH_BYTES, CellKey, CellValue, Result, cell_trie::CellTrie, tables};
+use crate::{
+    CELL_TRIE_PATH_BYTES, CellKey, CellScan, CellValue, CellValueRef, Result, USER_CELL_SCAN_START,
+    cell_trie::CellTrie, tables,
+};
 
 /// Cell storage and commitment over caller-owned transactions.
 ///
@@ -60,7 +62,7 @@ impl<'h, H: HashProvider> Cells<'h, H> {
         &self,
         tx: &'tx T,
         record_id: u64,
-    ) -> Result<CellScan<T::Cursor<'tx>>> {
+    ) -> Result<CellScan<'tx, T>> {
         CellReader::new(tx).scan_record(record_id)
     }
 
@@ -138,34 +140,104 @@ fn normalize_changes(
 /// branch overlay. Read any associated head metadata from the same transaction.
 pub struct CellReader<'tx, R: ReadTransaction> {
     tx: &'tx R,
+    target: Option<u64>,
 }
 
 impl<'tx, R: ReadTransaction> CellReader<'tx, R> {
     pub fn new(tx: &'tx R) -> Self {
-        Self { tx }
+        Self { tx, target: None }
+    }
+
+    /// Read state after `commit` using this transaction's history and live cells.
+    /// The caller must validate the target against head and retention coverage
+    /// in the same snapshot. Missing history alone cannot establish coverage.
+    /// These are flat reads, not proofs against a historical root.
+    pub fn at(tx: &'tx R, commit: u64) -> Self {
+        Self {
+            tx,
+            target: Some(commit),
+        }
     }
 
     pub fn get(&self, key: &CellKey) -> Result<Option<CellValue>> {
-        read_value(self.tx, &key.encode())
+        self.with_encoded_value(key, |bytes| {
+            bytes
+                .map(|bytes| CellValueRef::parse(bytes).map(CellValue::from))
+                .transpose()
+                .map_err(Into::into)
+        })?
     }
 
-    /// Borrow the encoded value before validation or allocation. The caller can
-    /// inspect its length and refuse further work without copying its payload.
+    /// Inspect selected borrowed bytes without work callbacks. See
+    /// [`Self::with_encoded_value_with_callbacks`] for upfront work authorization.
     pub fn with_encoded_value<T>(
         &self,
         key: &CellKey,
         inspect: impl FnOnce(Option<&[u8]>) -> T,
     ) -> Result<T> {
-        Ok(self.tx.with_value(tables::CELL, &key.encode(), inspect)?)
+        self.with_encoded_value_with_callbacks(
+            key,
+            &mut (),
+            |_, _| Ok(()),
+            |_, bytes| Ok(inspect(bytes)),
+        )
+    }
+
+    /// Inspect borrowed bytes before domain parsing/copying. `before` authorizes
+    /// each lookup and commit-set package; a callback returning `Ok(())` permits
+    /// internal reads without charging. Empty pre-images mean absence; missing
+    /// selected changesets fail and empty live rows remain visible to validation.
+    pub fn with_encoded_value_with_callbacks<C, T, E>(
+        &self,
+        key: &CellKey,
+        context: &mut C,
+        mut before: impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
+        inspect: impl FnOnce(&mut C, Option<&[u8]>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<crate::CellError> + From<HistoryError>,
+    {
+        let encoded = key.encode();
+        let key = encoded.as_slice();
+        let Some(target) = self.target else {
+            before(context, ReadOperation::Lookup(tables::CELL))?;
+            return self
+                .tx
+                .with_value(tables::CELL, key, |raw| inspect(context, raw))
+                .map_err(crate::CellError::from)?;
+        };
+        tables::HISTORY.with_resolved_with_callbacks(
+            self.tx,
+            key,
+            target,
+            &mut (context, &mut before),
+            |(context, before), work| before(context, work),
+            |(context, before), source| match source {
+                ValueSource::Preimage(bytes) => inspect(context, bytes),
+                ValueSource::Live => {
+                    before(context, ReadOperation::Lookup(tables::CELL))?;
+                    self.tx
+                        .with_value(tables::CELL, key, |raw| inspect(context, raw))
+                        .map_err(crate::CellError::from)?
+                }
+            },
+        )
     }
 
     /// Scan one record in name-byte order. Rows are owned; the iterator borrows
     /// the snapshot and preserves raw reserved-record names.
-    pub fn scan_record(&self, record_id: u64) -> Result<CellScan<R::Cursor<'tx>>> {
-        Ok(CellScan {
-            scan: scan_prefix(self.tx, tables::CELL, record_id.to_be_bytes().to_vec())?,
-            done: false,
-        })
+    /// At a historical target, merge live and historical names and emit only
+    /// cells present at that target. The caller validates target availability.
+    pub fn scan_record(&self, record_id: u64) -> Result<CellScan<'tx, R>> {
+        CellScan::new(self.tx, record_id, self.target, b"")
+    }
+
+    /// Scan the same name range as branch user-cell scans: names at or after
+    /// `$`, excluding `#key` and `#meta`, which callers can point-read separately.
+    /// This assumes an admitted user record; it does not validate name grammar.
+    /// Use `scan_record` for unrestricted reserved/binary names.
+    pub fn scan_user_cells(&self, record_id: u64) -> Result<CellScan<'tx, R>> {
+        CellScan::new(self.tx, record_id, self.target, USER_CELL_SCAN_START)
     }
 }
 
@@ -189,31 +261,3 @@ fn write_values(tx: &mut impl WriteTransaction, changes: &[CellValueChange]) -> 
     }
     Ok(())
 }
-
-/// Lazy record scan. Storage or decoding errors are returned once and terminate
-/// iteration. Missing records produce an empty iterator.
-pub struct CellScan<C> {
-    scan: Scan<C>,
-    done: bool,
-}
-
-impl<C: ReadCursor> Iterator for CellScan<C> {
-    type Item = Result<(CellKey, CellValue)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let result = self
-            .scan
-            .next()?
-            .map_err(Into::into)
-            .and_then(|(key, value)| Ok((CellKey::decode(&key)?, CellValue::parse(value)?)));
-        if result.is_err() {
-            self.done = true;
-        }
-        Some(result)
-    }
-}
-
-impl<C: ReadCursor> FusedIterator for CellScan<C> {}

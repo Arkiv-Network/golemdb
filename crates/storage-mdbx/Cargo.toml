@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 golemdb-storage.workspace = true
-libmdbx = "=0.6.6"
+libmdbx.workspace = true
 # Match the binding's native version; used for size limits and I/O counters.
 mdbx-sys = "=13.11.0"
 

@@ -10,7 +10,7 @@ use std::hint::black_box;
 use std::ops::Bound;
 
 use criterion::measurement::WallTime;
-use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group};
 use golemdb_api::{
     Api, Bounds, CellName, CellNameRef, CellValue, CountOp, Database, EqValue, Filter, InValues,
     Metered, QueryOp, ReadTarget, RecordOp, SortKey, marker, op,
@@ -308,4 +308,8 @@ criterion_group! {
     config = Criterion::default().noise_threshold(0.03);
     targets = query
 }
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    common::finish("query");
+}
