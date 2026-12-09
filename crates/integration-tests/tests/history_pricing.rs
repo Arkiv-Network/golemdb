@@ -552,12 +552,13 @@ fn full_record_prepays_only_returned_bytes_and_checks_counters_before_copying() 
     prepaid.finish().unwrap();
     assert_eq!(actual, rows);
     let total = meter.into_accounting();
-    assert_eq!(total.cost, per_cell.cost + 91);
+    // `#key` (45), `#meta` (46) and `#is_live` (18) bytes, on top of the user cells.
+    assert_eq!(total.cost, per_cell.cost + 109);
     assert_eq!(
         total.ledger.count("read.cell_scan"),
         per_cell.ledger.count("read.cell_scan")
     );
-    let mut meter = ReadMeter::new(&schedule, Budget::Limited(bytes + 90));
+    let mut meter = ReadMeter::new(&schedule, Budget::Limited(bytes + 108));
     assert!(RecordPrepayment::new(&meta, &mut meter).is_err());
     assert!(meter.into_accounting().ledger.is_empty());
     let mut meter = ReadMeter::new(&schedule, Budget::Unlimited);

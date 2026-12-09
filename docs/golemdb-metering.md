@@ -703,14 +703,15 @@ or a `read.cell` charge. Otherwise, it pays for one lookup in `CellChangeSet` or
 
 **Full-record byte prepayment.** Historical `#meta` gives the user-cell count and returned byte
 size at T, not the number of names or cursor steps needed to reconstruct that state. Prepay
-`(#meta.cell_bytes + 45 + 46) × read.byte` once for the user cells, `#key` and `#meta`.
+`(#meta.cell_bytes + 45 + 46 + 18) × read.byte` once for the user cells, `#key`, `#meta` and
+`#is_live`.
 Do not also prepay `#meta.cells × read.cell_scan`: traversal, selected-value lookups and
 commit-set packages remain incremental.
 
 Track the remaining user-cell count and prepaid bytes. Each emitted user cell
 consumes that allowance before copying; exceeding either counter fails immediately. At the
 end, both must be zero. This checks that selected pre-images and live values together match
-historical `#meta`. The fixed `#key`/`#meta` bytes are prepaid but those cells are handled
+historical `#meta`. The fixed `#key`/`#meta`/`#is_live` bytes are prepaid but those cells are handled
 separately from the user-cell scan. Projections and scans without metadata prepayment charge
 returned bytes per emitted cell. Missing cells return no bytes. Bitmap bytes are always
 charged separately and never enter `#meta`, returned-cell size or query output-size limits.
@@ -1018,7 +1019,7 @@ Rules for using it:
    | `read.set_container` | once per combination, for all its input containers, before it runs |
    | `read.byte` | once per cell of a projection, for its D4 size, after the read and before the copy |
    | live full user-record scan | once per record, after the `#key`, `#meta` and `#is_live` point reads and before the scan: all scan steps and the bytes of the whole record, `#key`, `#meta` and `#is_live` included, from `#meta`'s counts |
-   | historical full user-record scan | prepay returned bytes from historical `#meta`, including `#key` and `#meta`; charge traversal and resolution incrementally |
+   | historical full user-record scan | prepay returned bytes from historical `#meta`, including `#key`, `#meta` and `#is_live`; charge traversal and resolution incrementally |
    | historical cursor advance | one `read.cell_scan` before each advance attempt of either cursor, including terminal/out-of-prefix probes |
    | commit-set processing | one `read.commit_set` plus encoded length × `read.byte`, admitted atomically before the first bitmap copy/processing |
    | `read.sort_compare` | once per sort, before it runs |

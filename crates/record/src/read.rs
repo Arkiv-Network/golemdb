@@ -20,7 +20,7 @@ pub(crate) const META_CELL_BYTES: u64 =
         as u64;
 
 /// D4 size: record ID + name + value tag + bool = 8 + 8 + 1 + 1 = 18.
-const LIVE_CELL_BYTES: u64 =
+pub(crate) const LIVE_CELL_BYTES: u64 =
     (size_of::<u64>() + reserved::IS_LIVE.as_bytes().len() + size_of::<u8>() + size_of::<bool>())
         as u64;
 

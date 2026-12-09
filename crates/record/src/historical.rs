@@ -55,8 +55,10 @@ pub fn returned(name: &CellName, raw: &[u8], meter: &mut ReadMeter<'_>) -> Resul
     super::read::returned(name, raw, meter)
 }
 
-/// Full user-record byte prepayment. Scan work remains incremental. Remaining
-/// counters prevent corrupt metadata from authorizing more copies than paid for.
+/// Full user-record byte prepayment: the user cells from `#meta`'s counts and
+/// the fixed `#key`, `#meta` and `#is_live` cells, as a live full read returns
+/// them. Scan work remains incremental. Remaining counters prevent corrupt
+/// metadata from authorizing more copies than paid for.
 #[derive(Debug)]
 pub struct RecordPrepayment {
     cells: u64,
@@ -67,7 +69,11 @@ impl RecordPrepayment {
     pub fn new(meta: &RecordMeta, meter: &mut ReadMeter<'_>) -> Result<Self> {
         let bytes = meta
             .cell_bytes
-            .checked_add(super::read::KEY_CELL_BYTES + super::read::META_CELL_BYTES)
+            .checked_add(
+                super::read::KEY_CELL_BYTES
+                    + super::read::META_CELL_BYTES
+                    + super::read::LIVE_CELL_BYTES,
+            )
             .ok_or(RecordError::AccountingOverflow)?;
         meter.charge(ReadStep::ReturnedBytes(bytes))?;
         Ok(Self {
