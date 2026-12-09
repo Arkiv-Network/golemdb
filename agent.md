@@ -445,6 +445,14 @@ context but do not reread schedules. Runtime admin writes and activation refresh
 iteration 8; low-level price changes and any rewind require reopening/reloading. Public
 CRUD enforces persisted prices and budgets; query metering remains deferred.
 
+`Api::deletion_cost(commit_id, cells, indexed_cells)` is the D5 deletion bound: what a
+successful delete of a user record with those `#meta` counts is charged at the selected
+commit's weights and the modeled depths. The call itself is free. Prices are the head commit's: a
+`commit_id` other than the head returns `CommitUnavailable`. Overflow or an unpriced weight
+returns `OutOfBudget`.
+More indexed cells than cells is `InvalidArgument`. `plan::delete_cost` prices it with the
+charges `plan::delete` makes; record tests compare the two, ledger included.
+
 ### Generated record keys and typed input conversion
 
 Deterministic key generation requires a specified hash domain, derivation inputs,

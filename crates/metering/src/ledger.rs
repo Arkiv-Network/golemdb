@@ -40,6 +40,14 @@ impl Ledger {
         }
         Ok(merged)
     }
+
+    pub(crate) fn checked_times(&self, count: u64) -> Result<Self, PricingError> {
+        let scaled = self.iter().map(|(name, units)| {
+            let units = units.checked_mul(count).ok_or(PricingError::Overflow)?;
+            Ok((name.clone(), units))
+        });
+        Ok(Self::from_counts(scaled.collect::<Result<Vec<_>, _>>()?))
+    }
 }
 
 /// A cost and the charged units that explain it under one schedule.
@@ -50,13 +58,22 @@ pub struct Accounting {
 }
 
 impl Accounting {
-    pub(crate) fn checked_merge(&self, other: &Self) -> Result<Self, PricingError> {
+    /// This accounting and `other` together.
+    pub fn checked_merge(&self, other: &Self) -> Result<Self, PricingError> {
         Ok(Self {
             cost: self
                 .cost
                 .checked_add(other.cost)
                 .ok_or(PricingError::Overflow)?,
             ledger: self.ledger.checked_merge(&other.ledger)?,
+        })
+    }
+
+    /// This accounting charged `count` times.
+    pub fn checked_times(&self, count: u64) -> Result<Self, PricingError> {
+        Ok(Self {
+            cost: self.cost.checked_mul(count).ok_or(PricingError::Overflow)?,
+            ledger: self.ledger.checked_times(count)?,
         })
     }
 }

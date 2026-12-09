@@ -3,7 +3,7 @@ use std::sync::Arc;
 use golemdb_branch::{BranchId, Branches, CellRead};
 use golemdb_cells::CellName;
 use golemdb_merkle::HashProvider;
-use golemdb_metering::{Accounting, Budget, ReadMeter, WriteMeter};
+use golemdb_metering::{Accounting, Budget, PricingError, ReadMeter, Schedule, WriteMeter};
 use golemdb_storage::Store;
 
 use crate::{
@@ -131,6 +131,21 @@ impl<S: Store, H: HashProvider> Records<S, H> {
             admission::base(key, meter)?;
             Ok(((), plan::delete(reader, key, meter)?))
         })
+    }
+
+    /// What [`Self::delete`] is charged under `schedule` for a record with
+    /// these `#meta` counts.
+    pub fn deletion_cost(
+        &self,
+        schedule: &Schedule,
+        cells: u64,
+        indexed_cells: u64,
+    ) -> std::result::Result<Accounting, PricingError> {
+        let cost = plan::delete_cost(schedule, self.pricing.depths, cells, indexed_cells);
+        if let Err(PricingError::Unpriced(weight)) = &cost {
+            tracing::warn!(%weight, "deletion cost failed because metering weight is unpriced");
+        }
+        cost
     }
 
     fn execute_write<T>(

@@ -588,6 +588,10 @@ the weight; `Unlimited` still rejects missing weights and arithmetic overflow.
 
 **Acceptance:** estimate/execution agreement for all CUD shapes; limited estimates stop at the same checkpoints; unlimited estimates still reject overflow, missing weights and invalid input; estimates leave state unchanged; deletion-bound cases cover indexed and non-indexed records at caps.
 
+**Implemented:** step 4 only, as `Api::deletion_cost(commit_id, cells, indexed_cells)`: the
+cost of a successful delete for those `#meta` counts at the selected commit's weights and the
+modeled depths. Tests compare it with the cost of actual deletes, at caps included.
+
 ### Iteration 8 — Runtime schedule administration and activation
 
 **Priority:** after Mumbai release — not priority 1.

@@ -440,7 +440,8 @@ By D2, deleting a record costs:
 
 ```
 delete cost = admission cost + read.key + write.record.delete
-            + system cell deletes                        (binding, #key, #meta; fixed size)
+            + 2 × read.cell                                                       (system cells #meta, #key)
+            + 3 × (write.cell.delete + cell_trie_depth × write.cell_trie_update)  (system cells binding, #key, #meta)
             + cells         × (read.cell + write.cell.delete + cell_trie_depth  × write.cell_trie_update)
             + indexed cells × (read.term + write.index.leave + index_trie_depth × write.index_trie_update)
 ```
@@ -449,7 +450,7 @@ Every leave costs the same, whether or not it empties the term (D2), and deleted
 
 - The cell and indexed-cell counts come from [`#meta`](#the-meta-cell), updated atomically with every count change; every successful patch pays for its read, and for its update when a count changes (D2).
 - Stores counts, not cost: counts are exact and independent of weights and D3 depth. The maximum deletion cost is computed from them at current weights and depth. Actual deletion may cost less, for example after the database shrinks.
-- System cells are not counted in `#meta`; their deletes are fixed-size system cell operations (D2).
+- System cells are not counted in `#meta`; their reads and deletes are fixed-size system cell operations (D2).
 - GolemDB's ceilings are deployment parameters in `#params`, fixed at genesis: `#maxCellNameLen`, `#maxStrLen`, `#maxBytesLen`, and the caps on cells and indexed cells per user record, `#maxRecordCells` and `#maxRecordIndexedCells`. System and admin records are exempt from the cell caps; they are never deleted, so they need no deletion bound.
 - After every `create` and `patch`, the record's resulting counts must stay within the caps. The plan phase checks this (D2); a violation fails the call and writes nothing.
 - The cell caps bound a record's maximum deletion cost; the length ceilings bound the size of each write.

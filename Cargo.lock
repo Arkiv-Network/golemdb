@@ -709,6 +709,7 @@ dependencies = [
  "golemdb-storage",
  "serde",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

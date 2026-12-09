@@ -170,6 +170,14 @@ impl Api for Database {
     ) -> Result<ModelWeights> {
         self.inner.model_weights(commit_id, version)
     }
+    fn deletion_cost(
+        &self,
+        commit_id: Option<CommitId>,
+        cells: u64,
+        indexed_cells: u64,
+    ) -> Result<u64> {
+        self.inner.deletion_cost(commit_id, cells, indexed_cells)
+    }
     fn head(&self) -> Result<CommitId> {
         self.inner.head()
     }
@@ -368,6 +376,21 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
             version,
             weights: self.pricing.model_weights(Some(version))?,
         })
+    }
+    fn deletion_cost(
+        &self,
+        commit_id: Option<CommitId>,
+        cells: u64,
+        indexed_cells: u64,
+    ) -> Result<u64> {
+        if indexed_cells > cells {
+            return Err(ApiError::invalid_argument("more indexed cells than cells"));
+        }
+        let snapshot = self.pricing_snapshot(commit_id)?;
+        self.records
+            .deletion_cost(&snapshot.model.schedule, cells, indexed_cells)
+            .map(|accounting| accounting.cost)
+            .map_err(|_| ApiError::OutOfBudget { required: None })
     }
     fn head(&self) -> Result<CommitId> {
         self.branches.head().map_err(Into::into)

@@ -2,14 +2,15 @@ use golemdb_branch::{BranchId, Branches};
 use golemdb_cells::{CellKey, CellKind, CellLimits, CellNameRef, CellValue, reserved, system};
 use golemdb_merkle::Keccak256Hasher;
 use golemdb_metering::{
-    Budget, FailureReason, ModeledDepths, Schedule, WRITE_CODE_VERSION, WeightName as W,
+    Accounting, Budget, FailureReason, ModeledDepths, PricingError, Schedule, WRITE_CODE_VERSION,
+    WeightName as W,
 };
 use golemdb_storage::{Entry, MemoryStore, ReadCursor, ReadTransaction, Store, Table};
 use std::sync::{Arc, Mutex};
 
 use crate::{
     CreateEntry, Effects, PatchChange, PatchEntry, ReadTarget, RecordError, RecordKey,
-    RecordLimits, Records, WritePricing, crud_tests,
+    RecordLimits, RecordMeta, Records, WritePricing, crud_tests,
 };
 
 const KEY: RecordKey = RecordKey([0x42; 32]);
@@ -841,4 +842,254 @@ fn get_stops_before_unpaid_storage_work_and_skips_user_tombstone_runs() {
             .count()
             <= 2
     );
+}
+
+/// [`pricing`] at other depths, each weight repriced or, on `None`, dropped.
+fn repriced(reprice: impl Fn(&W, u64) -> Option<u64>) -> WritePricing {
+    let base = pricing();
+    let snapshot = base.provider.snapshot(0).unwrap();
+    let weights = snapshot
+        .model
+        .schedule
+        .weights()
+        .filter_map(|(name, weight)| Some((name.clone(), reprice(name, weight)?)));
+    WritePricing {
+        provider: crud_tests::pricing_provider(Schedule::new(WRITE_CODE_VERSION, weights).unwrap()),
+        depths: ModeledDepths {
+            cell_trie: 7,
+            index_trie: 2,
+        },
+        ..base
+    }
+}
+
+/// `cells` user cells of different sizes, the first `indexed` of them attributes.
+fn shape(cells: u64, indexed: u64) -> Vec<CreateEntry> {
+    (0..cells)
+        .map(|n| {
+            let kind = match n < indexed {
+                true => CellKind::Attribute,
+                false => CellKind::Field,
+            };
+            let value = CellValue::from_str(&"x".repeat(1 + n as usize % 60));
+            entry(format!("cell{n}").as_bytes(), value, kind)
+        })
+        .collect()
+}
+
+/// `key`'s `#meta`, the deletion cost of its counts, and what deleting it is charged.
+fn delete_with_bound(
+    records: &Records<MemoryStore, Keccak256Hasher>,
+    pricing: &WritePricing,
+    branch: BranchId,
+    key: RecordKey,
+) -> (RecordMeta, Accounting, Accounting) {
+    let meta = records
+        .get(ReadTarget::Branch(branch), key, None, Budget::Unlimited)
+        .result
+        .unwrap()
+        .meta()
+        .unwrap();
+    let snapshot = pricing.provider.snapshot(0).unwrap();
+    let bound = records
+        .deletion_cost(&snapshot.model.schedule, meta.cells, meta.indexed_cells)
+        .unwrap();
+    let deleted = records.delete(branch, key, Budget::Unlimited);
+    deleted.result.unwrap();
+    (meta, bound, deleted.accounting)
+}
+
+#[test]
+fn deletion_cost_is_what_a_delete_of_that_shape_is_charged() {
+    let shapes = (0..=4)
+        .flat_map(|cells| (0..=cells).map(move |indexed| (cells, indexed)))
+        .chain([(100, 0), (100, 37), (100, 100)]);
+    for (cells, indexed) in shapes {
+        for pricing in [pricing(), repriced(|_, weight| Some(3 * weight + 1))] {
+            for committed in [false, true] {
+                let (_, branches, _) = crud_tests::setup();
+                let records = Records::new(branches.clone(), pricing.clone());
+                let mut branch = branches.begin().unwrap();
+                records
+                    .create(branch, KEY, shape(cells, indexed), Budget::Unlimited)
+                    .result
+                    .unwrap();
+                if committed {
+                    branches.commit(branch).unwrap();
+                    branch = branches.begin().unwrap();
+                }
+                let (meta, bound, charged) = delete_with_bound(&records, &pricing, branch, KEY);
+                assert_eq!((meta.cells, meta.indexed_cells), (cells, indexed));
+                assert_eq!(charged, bound, "{cells} cells, {indexed} indexed");
+            }
+        }
+    }
+}
+
+#[test]
+fn deletion_cost_follows_patches() {
+    let pricing = pricing();
+    let (_, branches, _) = crud_tests::setup();
+    let records = Records::new(branches.clone(), pricing.clone());
+    let branch = branches.begin().unwrap();
+    records
+        .create(branch, KEY, entries(), Budget::Unlimited)
+        .result
+        .unwrap();
+    let size = PatchChange::Write {
+        value: CellValue::from_str("large"),
+        kind: CellKind::Attribute,
+    };
+    for (change, counts) in [
+        (patch(b"size", size), (3, 2)),
+        (patch(b"age", PatchChange::Remove), (2, 2)),
+        (patch(b"color", PatchChange::Remove), (1, 1)),
+    ] {
+        records
+            .patch(branch, KEY, change, Budget::Unlimited)
+            .result
+            .unwrap();
+        branches.checkpoint(branch).unwrap();
+        let (meta, bound, charged) = delete_with_bound(&records, &pricing, branch, KEY);
+        assert_eq!((meta.cells, meta.indexed_cells), counts);
+        assert_eq!(charged, bound);
+        branches.rollback(branch).unwrap();
+    }
+}
+
+#[test]
+fn deletion_cost_is_the_same_whether_the_delete_keeps_or_empties_a_term() {
+    let pricing = pricing();
+    let (_, branches, _) = crud_tests::setup();
+    let records = Records::new(branches.clone(), pricing.clone());
+    let term_exists = |branch| {
+        let color = CellNameRef::raw(b"color");
+        branches
+            .read(branch, |r| {
+                r.origin_term_exists(color, &CellValue::from_str("red"))
+            })
+            .unwrap()
+    };
+    let mut branch = branches.begin().unwrap();
+    for key in [KEY, OTHER] {
+        records
+            .create(branch, key, entries(), Budget::Unlimited)
+            .result
+            .unwrap();
+    }
+    // Both hold `color = red`: deleting KEY keeps the term, deleting OTHER empties it.
+    for (key, term_left) in [(KEY, true), (OTHER, false)] {
+        branches.commit(branch).unwrap();
+        branch = branches.begin().unwrap();
+        assert!(term_exists(branch));
+        let (meta, bound, charged) = delete_with_bound(&records, &pricing, branch, key);
+        assert_eq!((meta.cells, meta.indexed_cells), (2, 1));
+        assert_eq!(charged, bound);
+        branches.commit(branch).unwrap();
+        branch = branches.begin().unwrap();
+        assert_eq!(term_exists(branch), term_left);
+    }
+}
+
+#[test]
+fn a_budget_of_the_deletion_cost_deletes_and_one_less_fails_naming_it() {
+    for (cells, indexed) in [(0, 0), (2, 1), (5, 5), (100, 37)] {
+        let pricing = pricing();
+        let (_, branches, _) = crud_tests::setup();
+        let records = Records::new(branches.clone(), pricing.clone());
+        let mut branch = branches.begin().unwrap();
+        records
+            .create(branch, KEY, shape(cells, indexed), Budget::Unlimited)
+            .result
+            .unwrap();
+        branches.commit(branch).unwrap();
+        branch = branches.begin().unwrap();
+        let snapshot_at = pricing.provider.snapshot(0).unwrap();
+        let bound = records
+            .deletion_cost(&snapshot_at.model.schedule, cells, indexed)
+            .unwrap();
+        let before = snapshot(&branches, branch);
+
+        let short = records.delete(branch, KEY, Budget::Limited(bound.cost - 1));
+        let Err(RecordError::Metering(failure)) = short.result else {
+            panic!("{cells} cells, {indexed} indexed")
+        };
+        assert_eq!(failure.required, Some(bound.cost));
+        assert_eq!(short.effects, Effects::default());
+        assert_eq!(snapshot(&branches, branch), before);
+
+        let exact = records.delete(branch, KEY, Budget::Limited(bound.cost));
+        exact.result.unwrap();
+        assert_eq!(exact.accounting, bound);
+    }
+}
+
+#[test]
+fn deletion_cost_fails_on_overflow_and_needs_no_price_for_absent_index_work() {
+    let unindexed = repriced(|name, weight| {
+        let index_work = name.as_str() == "read.term" || name.as_str().starts_with("write.index");
+        (!index_work).then_some(weight)
+    });
+    let (_, branches, _) = crud_tests::setup();
+    let records = Records::new(branches.clone(), unindexed.clone());
+    let branch = branches.begin().unwrap();
+    records
+        .create(branch, KEY, shape(3, 0), Budget::Unlimited)
+        .result
+        .unwrap();
+    let (_, bound, charged) = delete_with_bound(&records, &unindexed, branch, KEY);
+    assert_eq!(charged, bound);
+
+    let snapshot = unindexed.provider.snapshot(0).unwrap();
+    let schedule = &snapshot.model.schedule;
+    assert!(matches!(
+        records.deletion_cost(schedule, 3, 1),
+        Err(PricingError::Unpriced(name)) if name.as_str() == "read.term"
+    ));
+    // The charged units overflow as well as the cost: free weights do not hide it.
+    let free = repriced(|_, _| Some(0)).provider.snapshot(0).unwrap();
+    for schedule in [schedule, &free.model.schedule] {
+        for (cells, indexed) in [(u64::MAX, 0), (u64::MAX - 3, 0), (u64::MAX / 2, 0)] {
+            assert_eq!(
+                records.deletion_cost(schedule, cells, indexed),
+                Err(PricingError::Overflow),
+                "{cells} cells"
+            );
+        }
+    }
+}
+
+#[test]
+fn deletion_cost_of_the_metering_specs_worked_example_is_its_delete_subtotal() {
+    let example = [
+        (W::READ_KEY, 100),
+        (W::READ_CELL, 100),
+        (W::READ_TERM, 100),
+        (W::WRITE_RECORD_DELETE, 150),
+        (W::WRITE_CELL_DELETE, 350),
+        (W::WRITE_INDEX_LEAVE, 650),
+        (W::WRITE_CELL_TRIE_UPDATE, 100),
+        (W::WRITE_INDEX_TRIE_UPDATE, 100),
+    ];
+    // The example gives admission no value: it is free here.
+    let pricing = WritePricing {
+        depths: ModeledDepths {
+            cell_trie: 6,
+            index_trie: 6,
+        },
+        ..repriced(|name, _| {
+            let listed = example.iter().find(|(listed, _)| listed == name);
+            Some(listed.map_or(0, |(_, weight)| *weight))
+        })
+    };
+    let (_, branches, _) = crud_tests::setup();
+    let records = Records::new(branches.clone(), pricing.clone());
+    let branch = branches.begin().unwrap();
+    records
+        .create(branch, KEY, shape(3, 2), Budget::Unlimited)
+        .result
+        .unwrap();
+    let (_, bound, charged) = delete_with_bound(&records, &pricing, branch, KEY);
+    assert_eq!(charged, bound);
+    assert_eq!(bound.cost, 9_150);
 }

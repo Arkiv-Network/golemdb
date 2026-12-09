@@ -1112,7 +1112,8 @@ needs earlier writes visible to later ones runs in a disposable branch. Host res
 are in [metering D8](golemdb-metering.md#shared-planner-and-arkiv-usage-contexts).
 
 **Deletion is not prepaid at creation.** A host whose records expire, where expiry rather than a
-caller triggers the delete, prepays deletion in its own pricing, using the bound of metering D5.
+caller triggers the delete, prepays deletion in its own pricing, using the bound of metering D5,
+which `deletion_cost` returns.
 
 ### Proofs
 
@@ -1155,6 +1156,7 @@ API writes. Several model versions can share the same code versions and differ o
 | `set_weight` | `(version, name, weight) → ()` | patches one weight |
 | `metering_model` | `(at?: CommitId) → {active_version, golemdb_code, host_code, pending?}` | the active model, its code versions and any pending activation |
 | `model_weights` | `(version?) → map<name, u64>` | the weights of a model version, `host.*` included; absent = active |
+| `deletion_cost` | `(at?: CommitId, cells: u64, indexed_cells: u64) → u64` | what a successful `delete` of a user record with these [`#meta`](#meta) counts is charged at the active model's weights and the current modeled depth: the bound of [metering D5](golemdb-metering.md#d5-record-shape-and-deletion-bound). The call is not charged and reads no record: counts above the record caps are priced as given. `InvalidArgument` when `indexed_cells` exceeds `cells`; `OutOfBudget` when the cost overflows or needs an unpriced weight. To price as a write was priced, pass its receipt's `priced_at` |
 
 Lifecycle rules; a violation is `InvalidArgument`:
 

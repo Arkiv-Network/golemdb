@@ -297,6 +297,66 @@ fn missing_weights_and_overflow_fail_under_limited_and_unlimited_budgets() {
 }
 
 #[test]
+fn deletion_cost_from_meta_is_the_delete_receipts_cost_at_each_databases_prices() {
+    for (cell_delete, cost) in [(4, 73), (40, 253)] {
+        let mut config = genesis();
+        let weights = &mut config.metering.weights;
+        weights.insert("write.cell.delete".into(), cell_delete);
+        each_backend(config, |db| {
+            let branch = db.begin().unwrap();
+            db.create(branch, create(KEY, Budget::Unlimited))
+                .result
+                .unwrap();
+            let meta = RecordOp::get(KEY, Budget::Unlimited).only(["#meta"]);
+            let meta = db.get(ReadTarget::Branch(branch), meta).result.unwrap();
+            let meta = meta.meta().unwrap();
+            let bound = db.deletion_cost(None, meta.cells, meta.indexed_cells);
+            assert_eq!(bound.unwrap(), cost);
+            let deleted = db.delete(branch, RecordOp::delete(KEY, Budget::Unlimited));
+            deleted.result.unwrap();
+            assert_eq!(deleted.receipt.cost, cost);
+        });
+    }
+}
+
+#[test]
+fn deletion_cost_is_refused_as_the_delete_it_prices_would_be() {
+    let out_of_budget = |cost| matches!(cost, Err(ApiError::OutOfBudget { required: None }));
+    let mut unpriced = genesis();
+    unpriced.metering.weights.remove("write.cell.delete");
+    each_backend(unpriced, |db| {
+        assert!(out_of_budget(db.deletion_cost(None, 2, 1)));
+    });
+    each_backend(genesis(), |db| {
+        assert!(out_of_budget(db.deletion_cost(None, u64::MAX, 0)));
+        let head = db.commit(db.begin().unwrap()).unwrap();
+        assert_eq!(db.deletion_cost(Some(head), 2, 1).unwrap(), 73);
+        assert!(matches!(
+            db.deletion_cost(Some(CommitId::GENESIS), 2, 1),
+            Err(ApiError::CommitUnavailable { requested, head: current })
+                if requested == CommitId::GENESIS && current == head
+        ));
+    });
+}
+
+#[test]
+fn deletion_cost_rejects_more_indexed_cells_than_cells_and_prices_counts_above_the_caps() {
+    let mut config = genesis();
+    config.record_limits.max_cells = 2;
+    config.record_limits.max_indexed_cells = 1;
+    each_backend(config, |db| {
+        for (cells, indexed_cells) in [(0, 1), (2, 3)] {
+            assert!(matches!(
+                db.deletion_cost(None, cells, indexed_cells),
+                Err(ApiError::InvalidArgument { .. })
+            ));
+        }
+        assert_eq!(db.deletion_cost(None, 2, 1).unwrap(), 73);
+        assert!(db.deletion_cost(None, 3, 2).unwrap() > 73);
+    });
+}
+
+#[test]
 fn record_caps_reject_the_plan_without_allocating_or_applying_it() {
     let mut config = genesis();
     config.record_limits.max_cells = 1;
