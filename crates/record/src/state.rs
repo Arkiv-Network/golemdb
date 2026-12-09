@@ -1,5 +1,5 @@
 use golemdb_branch::CellRead;
-use golemdb_cells::{CellKey, CellNameRef, CellValue, reserved, system};
+use golemdb_cells::{CellKey, CellNameRef, CellValue, CellValueRef, reserved, system};
 use golemdb_storage::ReadTransaction;
 
 use crate::{RecordError, RecordKey, Result};
@@ -48,6 +48,22 @@ pub(crate) fn identity_key(identity: &CellValue) -> Option<RecordKey> {
         .as_bytes32()
         .filter(|_| !identity.is_indexable())
         .map(RecordKey)
+}
+
+/// The address of user record `id`'s `#is_live` marker.
+pub(crate) fn live_key(id: u64) -> CellKey {
+    CellKey::new(id, reserved::IS_LIVE)
+}
+
+/// A live user record's `#is_live` cell must hold exactly
+/// [`CellValueRef::LIVE`]: otherwise the index's live set and the record
+/// disagree.
+pub(crate) fn check_live(value: Option<&CellValue>) -> Result<()> {
+    match value {
+        Some(value) if value.as_view() == CellValueRef::LIVE => Ok(()),
+        Some(_) => Err(RecordError::CorruptState("invalid #is_live")),
+        None => Err(RecordError::CorruptState("user record has no #is_live")),
+    }
 }
 
 pub(crate) fn allocator_key() -> CellKey {

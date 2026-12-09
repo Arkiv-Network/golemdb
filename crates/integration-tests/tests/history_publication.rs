@@ -296,6 +296,12 @@ fn mdbx_history_reopens_with_its_committed_head() {
 fn metadata_checks(store: impl Store + Clone + Send + Sync + 'static) {
     let cfg = config();
     let original = *Database::from_store(store.clone(), &cfg).unwrap().info();
+    let format = store
+        .begin_read()
+        .unwrap()
+        .get(SUPERBLOCK, b"format")
+        .unwrap()
+        .expect("an initialized database records its format");
     let mut tx = store.begin_write().unwrap();
     tx.put(SUPERBLOCK, b"format", &1u32.to_be_bytes()).unwrap();
     tx.commit().unwrap();
@@ -315,7 +321,7 @@ fn metadata_checks(store: impl Store + Clone + Send + Sync + 'static) {
         before
     );
     let mut tx = store.begin_write().unwrap();
-    tx.put(SUPERBLOCK, b"format", &2u32.to_be_bytes()).unwrap();
+    tx.put(SUPERBLOCK, b"format", &format).unwrap();
     tx.commit().unwrap();
     for bytes in [
         None,

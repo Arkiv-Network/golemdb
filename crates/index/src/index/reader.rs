@@ -4,8 +4,8 @@ use golemdb_storage::{ReadCursor, ReadTransaction};
 
 use super::Index;
 use crate::{
-    Bitmap, BitmapContainer, ContainerScan, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Result,
-    TermRange, TermScan, tables,
+    Bitmap, BitmapContainer, ContainerScan, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Regions,
+    Result, TermRange, TermScan, TermsWithin, confined, tables,
 };
 
 /// Committed container reads from one caller-owned snapshot, without a hash
@@ -135,6 +135,36 @@ impl<'tx, R: ReadTransaction> IndexReader<'tx, R> {
     pub fn terms(&self, range: TermRange) -> Result<TermScan<'tx, R>> {
         Ok(TermScan::new(self.containers_for_range(range)?))
     }
+
+    /// [`Self::postings`] confined to `regions`: the term's containers in
+    /// them, and no other is resolved or decoded. Equal to
+    /// `postings(term).within(regions)`. A leapfrog over the term's keys
+    /// from its first wanted region: a key of a region not wanted is passed
+    /// over, and the read then seeks to the next wanted region. So it seeks
+    /// at most once per wanted region and passes over at most one key per
+    /// wanted region, however many containers the term has. At a historical
+    /// target the keys are the live and history tables' merged, and a table
+    /// whose next key already lies past a seek is not sought.
+    pub fn postings_within(&self, term: &IndexTerm, regions: &Regions) -> Result<Bitmap> {
+        confined::postings_within(self.tx, self.target, term, regions)
+    }
+
+    /// [`Self::terms`] with each term's postings confined to `regions`:
+    /// every term in `range` with postings in them, in order, with those
+    /// postings; a term with none there is not yielded. Equal to `terms`
+    /// with each bitmap `within(regions)` and the empty ones left out. One
+    /// walk carries its position across the range, and each term is read
+    /// as [`Self::postings_within`] reads it, but on from the key that
+    /// ended the term before it, which, wanted or not, never makes the scan
+    /// seek. Past a term's last wanted region, the scan steps on, and seeks
+    /// past the term only once it passes over another of the term's keys.
+    pub fn terms_within<'r>(
+        &self,
+        range: TermRange,
+        regions: &'r Regions,
+    ) -> Result<TermsWithin<'tx, 'r, R>> {
+        TermsWithin::new(self.tx, self.target, range, regions)
+    }
 }
 
 /// Whether `term` has postings: one seek to its first container row, decoding
@@ -179,6 +209,26 @@ impl<H: HashProvider> Index<'_, H> {
         range: TermRange,
     ) -> Result<TermScan<'tx, R>> {
         IndexReader::new(tx).terms(range)
+    }
+
+    /// [`IndexReader::postings_within`] at the head.
+    pub fn postings_within(
+        &self,
+        tx: &impl ReadTransaction,
+        term: &IndexTerm,
+        regions: &Regions,
+    ) -> Result<Bitmap> {
+        IndexReader::new(tx).postings_within(term, regions)
+    }
+
+    /// [`IndexReader::terms_within`] at the head.
+    pub fn terms_within<'t, 'r, T: ReadTransaction>(
+        &self,
+        tx: &'t T,
+        range: TermRange,
+        regions: &'r Regions,
+    ) -> Result<TermsWithin<'t, 'r, T>> {
+        IndexReader::new(tx).terms_within(range, regions)
     }
 }
 

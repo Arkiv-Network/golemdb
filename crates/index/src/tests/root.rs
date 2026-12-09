@@ -1,11 +1,11 @@
-use std::ops::RangeBounds;
+use std::ops::{Bound, RangeBounds};
 
 use golemdb_cells::CellType;
 use golemdb_merkle::HASH_BYTES;
 use proptest::prelude::*;
 
 use crate::index_trie::IndexTriePath;
-use crate::{ContainerId, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, TermRange};
+use crate::{ContainerId, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, TermRange, key::ScanBounds};
 
 #[test]
 fn container_trie_paths_are_the_term_path_then_its_hi48() {
@@ -72,8 +72,8 @@ proptest! {
         let prefix = String::from_utf8_lossy(&b).into_owned();
         if prefix.as_bytes() == b.as_slice() {
             let range = TermRange::with_prefix(golemdb_cells::CellNameRef::raw(b"s"), &prefix).unwrap();
-            let (lower, upper) = crate::key::bounds(range.bounds());
-            prop_assert_eq!((lower, upper).contains(&ka), a.starts_with(&b));
+            let ScanBounds { start_key, upper } = ScanBounds::from_term_range(&range);
+            prop_assert_eq!((Bound::Included(start_key), upper).contains(&ka), a.starts_with(&b));
         }
     }
 }

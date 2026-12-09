@@ -7,8 +7,8 @@ license.workspace = true
 
 [dependencies]
 golemdb-cells.workspace = true
-golemdb-index.workspace = true
 golemdb-immutable-data.workspace = true
+golemdb-index.workspace = true
 golemdb-merkle.workspace = true
 golemdb-pruning.workspace = true
 golemdb-storage.workspace = true
@@ -18,4 +18,4 @@ tracing.workspace = true
 [dev-dependencies]
 golemdb-storage-mdbx.workspace = true
 proptest.workspace = true
-tempfile = "3"
+tempfile.workspace = true

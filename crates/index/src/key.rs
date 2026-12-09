@@ -2,7 +2,7 @@ use std::ops::Bound;
 
 use golemdb_cells::Width;
 
-use crate::{ContainerId, IndexError, IndexTerm, TermError, term_range::past};
+use crate::{ContainerId, IndexError, IndexTerm, TermError, TermRange, term_range::past};
 
 /// The widest fixed-width attribute value: 256-bit numbers and 32-byte fixed
 /// bytes.
@@ -52,31 +52,46 @@ pub(crate) fn encode(term: &IndexTerm, container_id: ContainerId) -> Vec<u8> {
     [term.as_bytes(), &container_id.to_bytes()].concat()
 }
 
-/// Bounds on `Index` keys holding exactly the containers of the terms within
-/// `terms` ([`crate::TermRange::bounds`]). Every key of a term starts with
-/// it, so an included lower or excluded upper term bounds the keys as is; an
-/// excluded lower term starts past all its keys, and an included upper one
-/// ends past them.
-pub(crate) fn bounds(
-    (lower, upper): (Bound<&[u8]>, Bound<&[u8]>),
-) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
-    let lower = match lower {
-        Bound::Included(term) => Bound::Included(term.to_vec()),
-        Bound::Excluded(term) => after(term),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let upper = match upper {
-        Bound::Included(term) => past(term.to_vec()),
-        Bound::Excluded(term) => Bound::Excluded(term.to_vec()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    (lower, upper)
+/// Where a scan of `Index` keys starts and stops: bounds on terms, converted
+/// to bounds on the keys of their containers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScanBounds {
+    /// The first key the scan may read; empty when unbounded below.
+    pub(crate) start_key: Vec<u8>,
+    /// The bound every key read must stay within: `Excluded` or `Unbounded`.
+    pub(crate) upper: Bound<Vec<u8>>,
 }
 
-/// The lower bound just past every key that starts with `term`.
-fn after(term: &[u8]) -> Bound<Vec<u8>> {
+impl ScanBounds {
+    /// The keys of the containers of the terms within `range`.
+    pub(crate) fn from_term_range(range: &TermRange) -> Self {
+        let (lower, upper) = range.bounds();
+        let start_key = match lower {
+            Bound::Included(term) => term.to_vec(),
+            Bound::Excluded(term) => after(term),
+            Bound::Unbounded => Vec::new(),
+        };
+        let upper = match upper {
+            Bound::Included(term) => past(term.to_vec()),
+            Bound::Excluded(term) => Bound::Excluded(term.to_vec()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        Self { start_key, upper }
+    }
+
+    /// The keys of `term`'s containers alone.
+    pub(crate) fn for_term(term: &IndexTerm) -> Self {
+        Self {
+            start_key: term.as_bytes().to_vec(),
+            upper: past(term.as_bytes().to_vec()),
+        }
+    }
+}
+
+/// The first key past every key that starts with `term`.
+pub(crate) fn after(term: &[u8]) -> Vec<u8> {
     match past(term.to_vec()) {
-        Bound::Excluded(next) => Bound::Included(next),
+        Bound::Excluded(next) => next,
         // Only an all-0xff prefix has no key after it, and every term
         // holds the 0x00 after its name.
         _ => unreachable!("a term holds a 0x00 byte"),
@@ -87,4 +102,89 @@ fn after(term: &[u8]) -> Bound<Vec<u8>> {
 /// length is a corrupt key.
 pub(crate) fn container_id(hi48: &[u8]) -> crate::Result<ContainerId> {
     ContainerId::from_slice(hi48).ok_or(IndexError::Corruption("malformed Index key"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::{
+        Bound::{self, Excluded, Included, Unbounded},
+        RangeBounds,
+    };
+
+    use golemdb_cells::{CellNameRef, CellType, CellValue};
+
+    use super::*;
+
+    fn term(name: &str, ty: CellType, n: u32) -> IndexTerm {
+        let value = match ty {
+            CellType::Uint(Width::W8) => u64::from(n).to_be_bytes().to_vec(),
+            _ => n.to_be_bytes().to_vec(),
+        };
+        IndexTerm::new(name, ty, &value).unwrap()
+    }
+
+    /// `a`, a `u32`, equal to `n`.
+    fn a(n: u32) -> IndexTerm {
+        term("a", CellType::Uint(Width::W4), n)
+    }
+
+    /// The first and the last key a term's containers can have.
+    fn keys(term: &IndexTerm) -> [Vec<u8>; 2] {
+        [ContainerId::new(0).unwrap(), ContainerId::MAX].map(|region| encode(term, region))
+    }
+
+    /// Whether a scan within `bounds` reads `key`.
+    fn reads(bounds: &ScanBounds, key: &[u8]) -> bool {
+        key >= bounds.start_key.as_slice()
+            && match &bounds.upper {
+                Excluded(end) => key < end.as_slice(),
+                Unbounded => true,
+                Included(_) => panic!("the upper side is never included"),
+            }
+    }
+
+    #[test]
+    fn a_range_s_bounds_hold_exactly_its_terms_keys() {
+        let sides = [Included(3), Excluded(3), Unbounded];
+        for (lower, upper) in sides.iter().flat_map(|lower| {
+            [Included(6), Excluded(6), Unbounded].map(move |upper| (*lower, upper))
+        }) {
+            let value = |side: Bound<u32>| side.map(CellValue::from_u32);
+            let (low, high) = (value(lower), value(upper));
+            let range = TermRange::between(
+                CellNameRef::raw(b"a"),
+                CellType::Uint(Width::W4),
+                low.as_ref().map(CellValue::as_view),
+                high.as_ref().map(CellValue::as_view),
+            )
+            .unwrap()
+            .expect("bounds that admit values");
+            let bounds = ScanBounds::from_term_range(&range);
+            for n in 0..10 {
+                let inside = (lower, upper).contains(&n);
+                for key in keys(&a(n)) {
+                    assert_eq!(reads(&bounds, &key), inside, "{lower:?}..{upper:?}: {n}");
+                }
+            }
+            // A term of another type or name is never read.
+            for neighbour in [
+                term("a", CellType::Uint(Width::W8), 4),
+                term("b", CellType::Uint(Width::W4), 4),
+            ] {
+                for key in keys(&neighbour) {
+                    assert!(!reads(&bounds, &key), "{lower:?}..{upper:?}: {neighbour:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_s_bounds_hold_exactly_its_keys() {
+        let bounds = ScanBounds::for_term(&a(5));
+        for n in 0..10 {
+            for key in keys(&a(n)) {
+                assert_eq!(reads(&bounds, &key), n == 5, "{n}");
+            }
+        }
+    }
 }
