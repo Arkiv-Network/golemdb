@@ -14,7 +14,8 @@ use golemdb_storage::{ReadCursor, ReadTransaction};
 
 use crate::{
     Bitmap, BitmapContainer, ContainerId, IndexKey, IndexTerm, Regions, Result, TermRange, history,
-    key, scan, tables,
+    key::{self, ScanBounds},
+    scan, tables,
 };
 
 /// The postings of `term` in `regions` at `target` (`None` for the head),
@@ -31,7 +32,7 @@ pub(crate) fn postings_within(
     term: &IndexTerm,
     regions: &Regions,
 ) -> Result<Bitmap> {
-    let mut read = Confined::new(regions.as_slice());
+    let mut read = ConfinedTermRead::new(regions.as_slice());
     let &[first, ..] = read.rest else {
         return Ok(Bitmap::default());
     };
@@ -67,7 +68,7 @@ pub struct TermsWithin<'t, 'r, T: ReadTransaction> {
     upper: Bound<Vec<u8>>,
     regions: &'r [ContainerId],
     /// The term being read, from its first key on.
-    current: Option<(IndexTerm, Confined<'r>)>,
+    current: Option<(IndexTerm, ConfinedTermRead<'r>)>,
     /// Whether no key is left in the range past `current`'s.
     ended: bool,
 }
@@ -79,9 +80,9 @@ impl<'t, 'r, T: ReadTransaction> TermsWithin<'t, 'r, T> {
         range: TermRange,
         regions: &'r Regions,
     ) -> Result<Self> {
-        let (start, upper) = key::bounds(range.bounds());
+        let ScanBounds { start_key, upper } = ScanBounds::from_term_range(&range);
         Ok(Self {
-            rows: Rows::new(tx, target, &start)?,
+            rows: Rows::new(tx, target, &start_key)?,
             upper,
             regions: regions.as_slice(),
             current: None,
@@ -143,7 +144,7 @@ enum Next<'r> {
     /// One more of the current term's keys, read into its read.
     Same,
     /// The first key of the next term, read into a read of it.
-    Term(IndexTerm, Confined<'r>),
+    Term(IndexTerm, ConfinedTermRead<'r>),
     /// No key, or one past the range: the scan is over.
     End,
 }
@@ -153,7 +154,7 @@ enum Next<'r> {
 /// `upper`.
 fn next_row<'r, T: ReadTransaction>(
     row: Option<Row<'_, T>>,
-    current: Option<&mut (IndexTerm, Confined<'r>)>,
+    current: Option<&mut (IndexTerm, ConfinedTermRead<'r>)>,
     upper: &Bound<Vec<u8>>,
     regions: &'r [ContainerId],
 ) -> Result<Next<'r>> {
@@ -171,22 +172,24 @@ fn next_row<'r, T: ReadTransaction>(
         return Ok(Next::End);
     }
     let IndexKey { term, container_id } = IndexKey::decode(row.key)?;
-    let read = Confined::starting_at(regions, container_id, &row)?;
+    let read = ConfinedTermRead::starting_at(regions, container_id, &row)?;
     Ok(Next::Term(term, read))
 }
 
 /// A term whose confined read is done, with its postings; `None` when it has
 /// none in the regions.
-fn finish((term, read): (IndexTerm, Confined<'_>)) -> Result<Option<(IndexTerm, Bitmap)>> {
+fn finish((term, read): (IndexTerm, ConfinedTermRead<'_>)) -> Result<Option<(IndexTerm, Bitmap)>> {
     if read.found.is_empty() {
         return Ok(None);
     }
     Ok(Some((term, Bitmap::from_containers(read.found)?)))
 }
 
-/// A term's read confined to some regions, partway through: the containers
-/// taken so far, and the wanted regions still ahead.
-struct Confined<'r> {
+/// One term's read confined to some regions, partway through: the wanted
+/// regions still ahead, the containers taken so far, and whether the read
+/// must seek before reading on. A "confined term read" in the metering spec
+/// (D6.2).
+struct ConfinedTermRead<'r> {
     /// The wanted regions past the last key read, ascending.
     rest: &'r [ContainerId],
     found: Vec<BitmapContainer>,
@@ -195,7 +198,7 @@ struct Confined<'r> {
     behind: bool,
 }
 
-impl<'r> Confined<'r> {
+impl<'r> ConfinedTermRead<'r> {
     fn new(regions: &'r [ContainerId]) -> Self {
         Self {
             rest: regions,

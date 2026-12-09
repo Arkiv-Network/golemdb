@@ -6,8 +6,8 @@ use golemdb_history::ReadOperation;
 use golemdb_storage::{Entry, ReadCursor, ReadTransaction};
 
 use crate::{
-    Bitmap, BitmapContainer, IndexError, IndexKey, IndexTerm, Result, TermRange, key, tables,
-    term_range::past,
+    Bitmap, BitmapContainer, IndexError, IndexKey, IndexTerm, Result, TermRange, key::ScanBounds,
+    tables,
 };
 
 /// Lazy containers in `(term, hi48)` order, bound to one storage snapshot.
@@ -29,23 +29,23 @@ pub struct ContainerScan<'tx, R: ReadTransaction> {
 
 impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
     pub(crate) fn for_term(tx: &'tx R, target: Option<u64>, term: &IndexTerm) -> Result<Self> {
-        Self::new(tx, target, term.as_bytes(), past(term.as_bytes().to_vec()))
+        Self::new(tx, target, ScanBounds::for_term(term))
     }
 
     pub(crate) fn for_range(tx: &'tx R, target: Option<u64>, range: TermRange) -> Result<Self> {
-        let (start, upper) = key::bounds(range.bounds());
-        Self::new(tx, target, &start, upper)
+        Self::new(tx, target, ScanBounds::from_term_range(&range))
     }
 
-    fn new(tx: &'tx R, target: Option<u64>, start: &[u8], upper: Bound<Vec<u8>>) -> Result<Self> {
+    fn new(tx: &'tx R, target: Option<u64>, bounds: ScanBounds) -> Result<Self> {
+        let ScanBounds { start_key, upper } = bounds;
         Ok(Self {
             tx,
-            live: tx.cursor(tables::INDEX, start)?,
+            live: tx.cursor(tables::INDEX, &start_key)?,
             history: target
                 .map(|target| {
                     Ok::<_, IndexError>(HistoricalScan {
                         target,
-                        cursor: tx.cursor(tables::INDEX_HISTORY, start)?,
+                        cursor: tx.cursor(tables::INDEX_HISTORY, &start_key)?,
                         live_key: None,
                         history_row: None,
                         live_done: false,

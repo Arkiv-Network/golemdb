@@ -1,5 +1,5 @@
 use golemdb_cells::{
-    CellNameRef, CellType, CellValue, CellValueParseError, CellValueRef, FloatWidth, reserved,
+    CellNameRef, CellType, CellValueParseError, CellValueRef, FloatWidth, reserved,
 };
 use golemdb_merkle::{Hash, HashProvider};
 use std::{error::Error, fmt};
@@ -92,7 +92,7 @@ impl IndexTerm {
     /// its [`reserved::IS_LIVE`] cell. Its postings are the set of all live
     /// user records.
     pub fn live() -> Self {
-        Self::from_cell_name(reserved::IS_LIVE, CellValue::live().as_view())
+        Self::from_cell_name(reserved::IS_LIVE, CellValueRef::LIVE)
             .expect("`#is_live` is an indexed engine name, and a bool has a term")
     }
 
@@ -278,7 +278,7 @@ impl Error for TermError {
 
 #[cfg(test)]
 mod tests {
-    use golemdb_cells::CellKind;
+    use golemdb_cells::{CellKind, CellValue};
 
     use super::*;
 
@@ -407,8 +407,8 @@ mod tests {
     #[test]
     fn the_indexed_engine_names_are_term_names() {
         // The live set's term, as seal indexes it and decoding reads it back.
-        let live = CellValue::live();
-        let term = IndexTerm::from_cell_name(reserved::IS_LIVE, live.as_view()).expect("indexed");
+        let term =
+            IndexTerm::from_cell_name(reserved::IS_LIVE, CellValueRef::LIVE).expect("indexed");
         assert_eq!(term.as_bytes(), b"#is_live\0\x81\x01");
         assert_eq!(IndexTerm::live(), term);
         assert_eq!(IndexTerm::decode(term.as_bytes()), Ok(term));
@@ -418,7 +418,7 @@ mod tests {
             .filter(|name| !reserved::INDEXED.contains(name))
         {
             assert_eq!(
-                IndexTerm::from_cell_name(*name, live.as_view()),
+                IndexTerm::from_cell_name(*name, CellValueRef::LIVE),
                 Err(TermError::InvalidName),
                 "{name}"
             );

@@ -149,13 +149,13 @@ fn kind_conversion_only_changes_metadata_and_rejects_unindexable_bytes() {
 
 #[test]
 fn the_live_marker_is_the_bool_true_as_an_attribute() {
+    let expected = CellValue::from_bool(true)
+        .with_kind(CellKind::Attribute)
+        .unwrap();
+    assert_eq!(CellValueRef::LIVE, expected.as_view());
+    // The owned copy is the same value, and round-trips through storage.
     let live = CellValue::live();
-    assert_eq!(
-        live,
-        CellValue::from_bool(true)
-            .with_kind(CellKind::Attribute)
-            .unwrap()
-    );
+    assert_eq!(live, expected);
     assert_eq!(CellValue::parse(live.clone().into_bytes()), Ok(live));
 }
 

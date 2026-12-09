@@ -213,17 +213,9 @@ impl CellValue {
         Self::field_from_typed(CellType::Bool, &[u8::from(value)])
     }
 
-    /// The value of every live user record's
-    /// [`reserved::IS_LIVE`](crate::reserved::IS_LIVE) cell: the bool `true`, as an
-    /// attribute. All live user records share it, so its one index term lists
-    /// them all.
+    /// [`CellValueRef::LIVE`], owned: to write the cell or return it.
     pub fn live() -> Self {
-        CellValueRef {
-            ty: CellType::Bool,
-            value: &[1],
-            indexable: true,
-        }
-        .into()
+        CellValueRef::LIVE.into()
     }
 
     /// Copy valid UTF-8 as a field. Deployment length limits are checked later.
@@ -380,6 +372,19 @@ impl From<CellValueRef<'_>> for CellValue {
             ty: cell.ty,
         }
     }
+}
+
+impl CellValueRef<'static> {
+    /// The value of every live user record's
+    /// [`reserved::IS_LIVE`](crate::reserved::IS_LIVE) cell: the bool `true`,
+    /// as an attribute. All live user records share it, so its one index term
+    /// lists them all. Compare and index with it as is;
+    /// [`CellValue::live`] is the owned copy.
+    pub const LIVE: Self = Self {
+        ty: CellType::Bool,
+        value: &[1],
+        indexable: true,
+    };
 }
 
 impl<'a> CellValueRef<'a> {

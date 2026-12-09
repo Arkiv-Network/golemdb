@@ -78,7 +78,7 @@ pub(crate) fn compute(
         // invariant. Removing the cell is the record's delete, and always allowed.
         if change.key.name() == reserved::IS_LIVE
             && change.after.as_ref().is_some_and(|after| {
-                *after != CellValue::live() || record_id < system::FIRST_USER_RECORD_ID
+                after.as_view() != CellValueRef::LIVE || record_id < system::FIRST_USER_RECORD_ID
             })
         {
             return Err(BranchError::InvalidLiveCell { record_id });
