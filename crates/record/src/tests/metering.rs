@@ -851,7 +851,8 @@ fn get_stops_before_unpaid_storage_work_and_skips_user_tombstone_runs() {
     let full = records.get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited);
     // x39, #key, #meta and #is_live.
     assert_eq!(full.result.unwrap().cells.len(), 4);
-    assert_eq!(full.accounting.ledger.count("read.cell"), 3);
+    // #key and #meta: #is_live is returned unread.
+    assert_eq!(full.accounting.ledger.count("read.cell"), 2);
     assert_eq!(full.accounting.ledger.count("read.cell_scan"), 1);
     assert!(
         accesses

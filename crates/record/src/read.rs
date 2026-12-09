@@ -75,9 +75,7 @@ pub(crate) fn get<R: ReadTransaction>(
                 .get(&CellKey::new(id, reserved::META))?
                 .ok_or(RecordError::CorruptState("user record has no #meta"))?;
             let meta = meta::required(Some(&metadata))?;
-            meter.charge(ReadStep::CellRead)?;
-            let live = reader.get(&state::live_key(id))?;
-            state::check_live(live.as_ref())?;
+            // `#is_live` is returned without a read: its value is fixed.
             let returned_bytes = meta
                 .cell_bytes
                 .checked_add(KEY_CELL_BYTES + META_CELL_BYTES + LIVE_CELL_BYTES)

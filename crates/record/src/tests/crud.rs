@@ -1028,7 +1028,7 @@ fn metadata_has_the_specified_encoding_and_equal_size_updates_do_not_rewrite_it(
 }
 
 #[test]
-fn full_reads_and_deletes_require_the_live_marker() {
+fn deletes_require_the_live_marker_that_full_reads_report_unread() {
     for bad in [
         None,
         Some(CellValue::from_bool(true)),
@@ -1054,17 +1054,18 @@ fn full_reads_and_deletes_require_the_live_marker() {
             })
             .unwrap();
         let before = snapshot(&branches, b);
-        assert!(matches!(
-            records
-                .get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited)
-                .result,
-            Err(RecordError::CorruptState(_))
-        ));
+        // Delete reads the cell before removing it, and refuses.
         assert!(matches!(
             records.delete(b, KEY, Budget::Unlimited).result,
             Err(RecordError::CorruptState(_))
         ));
         assert_eq!(snapshot(&branches, b), before);
+        // A full read does not read it: it reports the fixed value.
+        let full = records
+            .get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited)
+            .result
+            .unwrap();
+        assert_eq!(full.cells[b"#is_live".as_slice()], CellValue::live());
         // A projection returns the stored cell as it is.
         let projection = [name(b"#is_live")];
         let record = records

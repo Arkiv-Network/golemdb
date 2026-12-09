@@ -574,7 +574,7 @@ resolution charges specified in [D6.2 Historical Cell Reads](#d62-historical-cel
 | --- | --- | --- |
 | projection `.only(names)` | one `read.cell` per distinct name, present or absent | the D4 size of each cell found |
 | existence check `.only([])` | none beyond resolving the record | none |
-| full record | one `read.cell` each of `#key`, `#meta` and `#is_live`, `#meta` giving the record's exact counts; then one `read.cell_scan` per user cell | `cell_bytes` from `#meta`, plus 45 for `#key`, 46 for `#meta` and 18 for `#is_live` |
+| full record | one `read.cell` each of `#key` and `#meta`, `#meta` giving the record's exact counts; then one `read.cell_scan` per user cell. `#is_live` is returned without a read: its value is fixed | `cell_bytes` from `#meta`, plus 45 for `#key`, 46 for `#meta` and 18 for `#is_live` |
 
 A full live user record's charge is known from `#meta` before its user cells are scanned, so
 the scan is charged as one step. A projection may name reserved cells, such as `#meta` alone

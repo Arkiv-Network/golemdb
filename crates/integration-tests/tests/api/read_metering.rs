@@ -74,7 +74,8 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
         let branch = create(&db);
         let exercise = |target, commit| {
             // User cells occupy 16 + 17 bytes, and #key/#meta/#is_live 45 + 46 + 18.
-            // Base = 2 + 3 + 7; full = base + 3*11 + 2*13 + 142*2 = 355.
+            // Base = 2 + 3 + 7; full = base + 2*11 + 2*13 + 142*2 = 344: #is_live
+            // is returned unread.
             for (budget, spent) in [
                 (0, 0),
                 (1, 0),
@@ -87,16 +88,14 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
                 (23, 23),
                 (33, 23),
                 (34, 34),
-                (44, 34),
-                (45, 45),
-                (354, 45),
-                (355, 355),
+                (343, 34),
+                (344, 344),
             ] {
                 let call = db.get(target, RecordOp::get(KEY, Budget::Limited(budget)));
                 check(&call, spent, commit, &db);
-                if budget == 355 {
+                if budget == 344 {
                     assert_eq!(call.result.unwrap().cells.len(), 5);
-                    assert_eq!(call.receipt.ledger.count("read.cell"), 3);
+                    assert_eq!(call.receipt.ledger.count("read.cell"), 2);
                     assert_eq!(call.receipt.ledger.count("read.cell_scan"), 2);
                     assert_eq!(call.receipt.ledger.count("read.byte"), 142);
                 } else {

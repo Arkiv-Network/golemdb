@@ -722,7 +722,8 @@ serves; a standalone `Not`, anywhere else, subtracts from this term's postings: 
 - **Charged as a system cell**, together with its term's join on `create` and leave on `delete`
   ([metering](golemdb-metering.md#record-model)). It is not counted in `#meta`.
 - **Read with `get`**: a full read includes `#is_live`, so a whole-record read still withholds no
-  cell. A missing or different `#is_live` on a live record is corrupt state.
+  cell. It returns the fixed value without reading it, and charges its bytes. `delete` reads it
+  before removing it: a missing or different `#is_live` on a live record is corrupt state.
 
 ### Cell Names
 

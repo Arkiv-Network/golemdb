@@ -124,7 +124,8 @@ name bytes (duplicates included), `read.base`, and `read.key`. Distinct projecte
 names cost `read.cell` each, including absent cells; found cells also pay `read.byte`
 on encoded key + tagged value size, before decoding/copying. An empty projection
 only resolves the binding. `#key` consistency is checked when that cell is returned.
-A full user record reads `#key`, `#meta` and `#is_live` (three `read.cell`), then atomically charges
+A full user record reads `#key` and `#meta` (two `read.cell`) and returns `#is_live`, whose value is
+fixed, without a read; it then atomically charges
 `meta.cells * read.cell_scan + (meta.cell_bytes + 109) * read.byte` before scanning.
 Its metadata must be valid. A full reserved record has no `#meta`: it charges scan
 attempts and returned bytes incrementally. Attempts include the terminating probe,
@@ -504,8 +505,8 @@ Each user record also stores `#is_live`: the `bool` `true` as an attribute, the 
 engine cell. Its single index term, `#is_live = true`, lists every live user record, the set a
 standalone `Not` subtracts from. `create` writes it and `delete` removes it; both pay for
 the cell and for joining or leaving its term, like any attribute. Filters and sort keys cannot
-name it. Full `get` and delete require it, and a missing or different `#is_live` returns
-`Internal`.
+name it. A full `get` returns it without reading it, as its value is fixed; delete reads it
+first, and a missing or different `#is_live` returns `Internal`.
 
 Segment names match `[a-z][a-z0-9_]{0,63}` and are rejected rather than normalized
 when invalid. Column names use the cell user-name grammar, independently of the
