@@ -6,18 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+golemdb-branch.workspace = true
 golemdb-cells.workspace = true
 golemdb-history.workspace = true
 golemdb-immutable-data.workspace = true
-golemdb-branch.workspace = true
-golemdb-record.workspace = true
-golemdb-storage.workspace = true
-golemdb-storage-mdbx.workspace = true
+golemdb-index.workspace = true
 golemdb-merkle.workspace = true
 golemdb-metering.workspace = true
 golemdb-pruning.workspace = true
-golemdb-index.workspace = true
 golemdb-query.workspace = true
+golemdb-record.workspace = true
+golemdb-storage.workspace = true
+golemdb-storage-mdbx.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 thiserror.workspace = true

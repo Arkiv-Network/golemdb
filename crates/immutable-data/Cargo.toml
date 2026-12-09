@@ -9,8 +9,8 @@ license.workspace = true
 golemdb-cells.workspace = true
 golemdb-storage.workspace = true
 reth-nippy-jar.workspace = true
-thiserror.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
