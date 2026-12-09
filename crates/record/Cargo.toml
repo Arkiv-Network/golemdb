@@ -14,3 +14,4 @@ golemdb-merkle.workspace = true
 golemdb-metering.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true

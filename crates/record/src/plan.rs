@@ -4,7 +4,10 @@
 
 use golemdb_branch::{CellLocation, CellRead, CellWrite};
 use golemdb_cells::{CellKey, CellName, CellValue, reserved};
-use golemdb_metering::{MutationCharge, PlanningStep, RecordOpKind, WriteMeter};
+use golemdb_metering::{
+    Accounting, ModeledDepths, MutationCharge, PlanningStep, PricingError, RecordOpKind, Schedule,
+    WriteMeter,
+};
 use golemdb_storage::ReadTransaction;
 
 use crate::{
@@ -311,4 +314,46 @@ pub(crate) fn delete<R: ReadTransaction>(
         meter,
     )?;
     Ok(plan)
+}
+
+/// System cells [`delete`] reads: `#meta` and `#key`.
+const SYSTEM_CELLS_READ: u64 = 2;
+/// System cells [`delete`] deletes: `#meta`, `#key` and the binding.
+const SYSTEM_CELLS_DELETED: u64 = 3;
+
+/// What a [`delete`] of a record with these `#meta` counts is charged,
+/// admission included.
+pub(crate) fn delete_cost(
+    schedule: &Schedule,
+    depths: ModeledDepths,
+    cells: u64,
+    indexed_cells: u64,
+) -> std::result::Result<Accounting, PricingError> {
+    let step = |count, step: PlanningStep| times(count, || step.price(schedule));
+    let mutation = |count, charge: MutationCharge| times(count, || charge.price(schedule, depths));
+    let plus = |system| cells.checked_add(system).ok_or(PricingError::Overflow);
+    // Once per delete, then per cell, then per indexed cell.
+    [
+        step(1, PlanningStep::AdmissionBase),
+        step(1, PlanningStep::RecordBase(RecordOpKind::Delete)),
+        step(plus(SYSTEM_CELLS_READ)?, PlanningStep::CellRead),
+        mutation(plus(SYSTEM_CELLS_DELETED)?, MutationCharge::CellDelete),
+        step(indexed_cells, PlanningStep::TermRead),
+        mutation(indexed_cells, MutationCharge::IndexLeave),
+    ]
+    .into_iter()
+    .try_fold(Accounting::default(), |total, charge| {
+        total.checked_merge(&charge?)
+    })
+}
+
+/// `count` charges of one price. A count of zero needs no price.
+fn times(
+    count: u64,
+    price: impl FnOnce() -> std::result::Result<Accounting, PricingError>,
+) -> std::result::Result<Accounting, PricingError> {
+    if count == 0 {
+        return Ok(Accounting::default());
+    }
+    price()?.checked_times(count)
 }

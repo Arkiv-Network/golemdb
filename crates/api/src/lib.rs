@@ -132,6 +132,16 @@ pub trait Api {
         version: Option<u64>,
     ) -> Result<ModelWeights>;
 
+    /// The cost of deleting a record whose `#meta` holds these counts. The call
+    /// itself is free. Prices are the head commit's: a `commit_id` other than
+    /// the head fails with CommitUnavailable.
+    fn deletion_cost(
+        &self,
+        commit_id: Option<CommitId>,
+        cells: u64,
+        indexed_cells: u64,
+    ) -> Result<u64>;
+
     // Branch lifecycle. IDs are valid only for their issuing engine.
     fn head(&self) -> Result<CommitId>;
     fn begin(&self) -> Result<BranchId>;
