@@ -4,8 +4,8 @@ The Rust interface GolemDB presents to the layer above it (crate `golemdb-api`):
 can say and what comes back.** Its shape was worked out in an experimental implementation on
 branch `matthiaszimmermann/feat/record-ops` (revision `cb323d8`), and the sections up to
 [Errors](#errors) are precise enough to reproduce that experiment: signatures, rules, check order,
-encodings and errors. [Specified, not yet implemented](#specified-not-yet-implemented) covers what
-neither implementation builds yet, such as queries, proofs and the metering admin API.
+encodings and errors. [Specified, not yet implemented](#specified-not-yet-implemented) covers
+future contracts, such as proofs and model activation.
 
 The implementation that counts is `feature/golem-db-api`. It matches this spec in its lower layers
 but not yet in the record-call surface and the stored format; [api-priorities.md](api-priorities.md)
@@ -20,7 +20,8 @@ Related documents:
 - [golemdb-design.md](golemdb-design.md): data model, reserved records, commitment, branches.
   Cited as _design §n_.
 - [golemdb-metering.md](golemdb-metering.md): costs, budgets, receipts. Cited as _metering Dn_.
-  Metering is not implemented: every cost is 0 and budgets are not enforced.
+  CRUD enforces budgets and returns real costs/ledgers. Active-model weight updates
+  are implemented; model installation/activation and query/count pricing are deferred.
 
 ## Contents
 
@@ -926,10 +927,12 @@ receipt states what they cost. Today `OutOfBudget` is a variant without fields.
 
 ## Specified, not yet implemented
 
-Neither the experiment nor `feature/golem-db-api` builds the following yet. The subsections below
-carry over the previous spec's contracts for them; their Rust signatures are not pinned.
+The list below identifies deferred features; the subsections describe their contracts and any
+available subset.
 
-- Metering: real costs, budget enforcement, the cost ledger, the metering admin API.
+- Metering: query/count pricing and model installation/activation. CRUD pricing,
+  committed pricing inspection and active-model weight updates are implemented;
+  see [Administration](#administration--the-metering-api).
 - History and change-sets: historical `get`, `begin(at?)`, `rewind`.
 - `branch_hash`, `roots(at?)`, `params()`.
 - `query` and `count`.
@@ -956,7 +959,8 @@ Every new genesis cell above changes the genesis identity when added.
   _choice_ is the host's job.
 - **Reads on a branch are point reads only.** `query` and `count` target committed state; a
   branch cannot query its own uncommitted writes.
-- **A commit is homogeneous:** either data operations or admin operations, never both.
+- **A branch may mix data and weight updates.** The host controls access to the
+  weight API; all calls on that branch use its committed origin's prices.
 - **`branch_hash`** answers the block-validation case: a node re-executing a proposed block needs
   the resulting root before it accepts the header. It is **not incremental and not O(1)**: the
   database merkleizes once at commit, so the call runs one pass over the branch's net touched
@@ -1161,33 +1165,39 @@ API writes. Several model versions can share the same code versions and differ o
 
 | op | signature | meaning |
 | --- | --- | --- |
-| `install_model` | `(version, activation: CommitId, golemdb_code: u64, host_code: u64, weights: map) → ()` | installs a future model version, its code versions and its complete weight set, in one admin commit |
-| `set_weight` | `(version, name, weight) → ()` | patches one weight |
-| `metering_model` | `(at?: CommitId) → {active_version, golemdb_code, host_code, pending?}` | the active model, its code versions and any pending activation |
-| `model_weights` | `(version?) → map<name, u64>` | the weights of a model version, `host.*` included; absent = active |
+| `install_model` | `(branch: BranchId, model: ModelInstallation) → Result<()>` | reserved for future model installation; returns `NotImplemented { operation: "install_model" }` without changing state |
+| `set_weight` | `(branch: BranchId, version: u64, name: &str, value: u64) → Result<()>` | stages one weight of the active model |
+| `metering_model` | `(commit_id: Option<CommitId>) → Result<MeteringModelInfo>` | resolved commit, active metadata and optional pending metadata |
+| `model_weights` | `(commit_id: Option<CommitId>, version: Option<u64>) → Result<ModelWeights>` | resolved commit/version and weights, including `host.*`; absent version = active |
 
-Lifecycle rules; a violation is `InvalidArgument`:
+These methods are on the ordinary `Api`/`Database` handle and are unmetered.
+`set_weight` is host-funded and stages a weight change with normal branch and history
+semantics. A branch may contain both data operations and weight updates; the host controls
+who may call the metering API.
 
-1. **Install, then validate at activation.** `install_model` requires `version` > current,
-   `activation ≥ head + 1 + #minActivationDelay` (a genesis parameter), and parseable cells.
-   Weight names cannot be checked by every node at install; the admin tool, running the new
-   version's code, rejects unknown or missing names before sending it. At activation, a missing
-   weight is **unpriced**: calls needing it fail with `OutOfBudget`, and a warn log names it.
-   Nodes without code for its GolemDB or host code version halt at activation; a model on the
-   active code versions changes weights only and halts no node.
-2. **Weight names are a fixed list coded with each code version.** `set_weight` on the active
-   model with a name its GolemDB or host code version does not declare is reverted with
-   `InvalidArgument`.
-3. **The active model takes immediate patches only.** `set_weight` on it takes effect at the
-   next committed head, after the admin commit succeeds, never mid-branch. There is no
-   scheduling for the current model; future work is staged under the pending version.
-4. **Capture pricing once, never re-price in flight** ([Receipts](#receipts), metering D9).
-5. **At most one pending model** at a time.
+Rules for `set_weight`:
 
-**Surface separation.** Opening returns a data handle and a separate admin handle. Admin
-operations take no branch: each forms its own single-purpose commit, which makes commit
-homogeneity structural. **Authorization is the host's:** the database validates the lifecycle
-rules, not who may call the API.
+1. The version must be active at the branch's origin. Unknown versions return `NotFound`;
+   known non-active versions return `InvalidArgument`. Metadata and code versions do not change.
+2. Names must be declared by the active GolemDB or host schema; otherwise `InvalidArgument`.
+   A missing declared weight can be supplied and zero is valid. Storage limits apply;
+   user record caps do not.
+3. Weight changes take effect only after a successful commit. Calls on the branch use its
+   committed origin's prices; failed commits, rollback and discard do not change those prices.
+4. Calls already in progress keep their captured prices ([Receipts](#receipts), metering D9).
+
+Inspection reads committed state, never branch overlays. `None` selects head; explicit
+non-head commits currently return `CommitUnavailable`. Related inspection calls should use
+the same explicit commit. Unknown stored names remain inspectable but are ignored by pricing.
+
+Publish weight changes through one `Database` instance or its clones; concurrent publication
+through independently opened instances is not supported.
+
+`ModelInstallation` contains `metadata: MeteringModelMetadata` (version, activation commit,
+GolemDB and host code versions) and `weights: BTreeMap<String, u64>`.
+
+Model installation and activation remain deferred; their intended lifecycle is specified in
+[metering D9](golemdb-metering.md#d9-cost-schedules).
 
 > **Consensus note.** A weight change moves the boundary between success and `OutOfBudget`, so it
 > affects outcomes in blockchain mode. Model activations must be coordinated by the chain

@@ -142,13 +142,23 @@ fn failure_contract(database: impl Store + Clone + Send + Sync + 'static) {
         pending
     );
 
+    let prices = db.model_weights(None, None).unwrap();
+    db.set_weight(branch, 1, "read.cell", 7).unwrap();
     fail_writes.store(true, Ordering::SeqCst);
     diagnostic(db.commit(branch).unwrap_err());
+    assert!(Arc::ptr_eq(
+        &prices.weights,
+        &db.model_weights(None, None).unwrap().weights
+    ));
     assert_eq!(db.head().unwrap(), golemdb_branch::CommitId::new(0));
     assert!(db.branch_info(branch).unwrap().sealed);
     let sealed = db.seal(branch).unwrap();
     fail_writes.store(false, Ordering::SeqCst);
     assert_eq!(db.commit(branch).unwrap(), sealed.commit_id);
+    assert_eq!(
+        db.model_weights(None, None).unwrap().weights["read.cell"],
+        7
+    );
     assert_eq!(
         db.get(
             ReadTarget::Head,

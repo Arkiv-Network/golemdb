@@ -572,7 +572,17 @@ fn paused_database() -> (Database, PausingStore) {
 
 #[test]
 fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
-    for operation in ["get", "branch get", "query", "count"] {
+    let cases: &[(&str, &[u64])] = &[
+        ("get", &[]),
+        ("branch get", &[]),
+        ("get", &[3, 0]),
+        ("branch get", &[3, 0]),
+        ("get", &[3]),
+        ("branch get", &[3]),
+        ("query", &[3]),
+        ("count", &[3]),
+    ];
+    for &(operation, weight_updates) in cases {
         let (db, store) = paused_database();
         let branch = db.begin().unwrap();
         db.create(branch, create()).result.unwrap();
@@ -582,6 +592,9 @@ fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
         db.delete(deleting, RecordOp::delete(KEY, BUDGET))
             .result
             .unwrap();
+        for &value in weight_updates {
+            db.set_weight(deleting, 1, "read.cell", value).unwrap();
+        }
         let (captured_tx, captured_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
@@ -611,17 +624,46 @@ fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
         captured_rx
             .recv_timeout(READ_TIMEOUT)
             .expect("reader captures its snapshot before the commit");
-        let new_head = db.commit(deleting).unwrap();
-        resume_tx
-            .send(())
-            .expect("resume the reader after the commit");
+        let publisher = db.clone();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let commit = std::thread::spawn(move || {
+            committed_tx.send(publisher.commit(deleting)).unwrap();
+        });
+        // CRUD holds the pricing guard while selecting its storage snapshot.
+        // Only changed prices require exclusion. Data-only and net-zero price
+        // commits must finish while CRUD still holds its pricing read guard.
+        let price = weight_updates.last().copied().unwrap_or(0);
+        let must_wait = price != 0 && matches!(operation, "get" | "branch get");
+        let early = committed_rx.recv_timeout(if must_wait {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        });
+        resume_tx.send(()).expect("resume snapshot/pricing capture");
+        assert_eq!(
+            early.is_ok(),
+            !must_wait,
+            "{operation}, updates {weight_updates:?}: {early:?}"
+        );
+        let new_head = match early {
+            Ok(result) => result.unwrap(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                committed_rx.recv_timeout(READ_TIMEOUT).unwrap().unwrap()
+            }
+            Err(error) => panic!("publication disconnected: {error}"),
+        };
         let outcome = completed_rx
             .recv_timeout(READ_TIMEOUT)
             .expect("reader completes after resuming");
         task.join().unwrap();
+        commit.join().unwrap();
         unchanged(&outcome, Some(old_head));
         assert_eq!(outcome.result.unwrap(), 1);
         assert!(new_head > old_head);
+        assert_eq!(
+            db.model_weights(None, None).unwrap().weights["read.cell"],
+            price
+        );
     }
 }
 

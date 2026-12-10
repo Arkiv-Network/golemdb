@@ -191,7 +191,8 @@ impl From<ModelError> for ApiError {
     fn from(error: ModelError) -> Self {
         match error {
             ModelError::ModelNotFound(_) => Self::NotFound,
-            error @ (ModelError::InvalidConfig(_)
+            error @ (ModelError::Poisoned
+            | ModelError::InvalidConfig(_)
             | ModelError::CorruptState(_)
             | ModelError::UnsupportedGolemDbCode(_)
             | ModelError::UnsupportedHostCode(_)
@@ -335,7 +336,8 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
         } else if let Some(error) = error.downcast_ref::<ModelError>() {
             match error {
                 ModelError::Cells(error) => Some(error),
-                ModelError::InvalidConfig(_)
+                ModelError::Poisoned
+                | ModelError::InvalidConfig(_)
                 | ModelError::CorruptState(_)
                 | ModelError::UnsupportedGolemDbCode(_)
                 | ModelError::UnsupportedHostCode(_)

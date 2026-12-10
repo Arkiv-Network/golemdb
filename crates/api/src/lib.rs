@@ -43,6 +43,7 @@ mod database;
 mod error;
 mod genesis;
 mod metered;
+mod metering_admin;
 mod open;
 mod open_error;
 mod pricing;
@@ -67,7 +68,7 @@ pub use golemdb_storage_mdbx::MdbxOptions;
 pub use metered::{Details, Metered, Receipt};
 pub use open::OpenInfo;
 pub use open_error::{OpenError, OpenResult};
-pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelWeights};
+pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelInstallation, ModelWeights};
 pub use query_op::{CountOp, QueryOp};
 pub use record_op::{RecordOp, op};
 pub use types::SealInfo;
@@ -131,6 +132,15 @@ pub trait Api {
         commit_id: Option<CommitId>,
         version: Option<u64>,
     ) -> Result<ModelWeights>;
+
+    /// Stage an unmetered weight patch for the active model. The trusted host
+    /// controls access. Uses ordinary branch rollback/commit/history; calls on
+    /// the branch keep committed prices until its changes are published.
+    fn set_weight(&self, branch: BranchId, version: u64, name: &str, value: u64) -> Result<()>;
+
+    /// Reserved for future model upgrades. Always returns NotImplemented without
+    /// validating the request, changing branch state or affecting cached prices.
+    fn install_model(&self, branch: BranchId, model: ModelInstallation) -> Result<()>;
 
     // Branch lifecycle. IDs are valid only for their issuing engine.
     fn head(&self) -> Result<CommitId>;

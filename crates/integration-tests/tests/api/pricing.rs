@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use golemdb_api::*;
 use golemdb_branch::Branches;
-use golemdb_cells::{CellKey, CellNameRef, CellValue, system};
+use golemdb_cells::{CellKey, CellNameRef, CellReader, CellValue, system};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_storage::{MemoryStore, Store, WriteTransaction};
 
@@ -346,4 +346,167 @@ fn host_weight_keys_must_fit_backend_even_though_user_caps_do_not_apply() {
         ));
         assert!(store.begin_write().unwrap().is_empty().unwrap());
     }
+}
+
+fn runtime_weights(store: impl Store + Clone + Send + Sync + 'static, cfg: &OpenConfig) {
+    let db = Database::from_store(store.clone(), cfg).unwrap();
+    let old = db.model_weights(None, None).unwrap();
+    let model = db.metering_model(None).unwrap();
+    let branch = db.begin().unwrap();
+    let key = RecordKey([7; 32]);
+    db.create(branch, RecordOp::create(key, Budget::Unlimited))
+        .result
+        .unwrap();
+    db.checkpoint(branch).unwrap();
+    db.set_weight(branch, 1, "read.cell", 99).unwrap();
+    db.rollback(branch).unwrap();
+    db.set_weight(branch, 1, "read.cell", 22).unwrap();
+    db.set_weight(branch, 1, "read.cell", 33).unwrap();
+    db.set_weight(branch, 1, "host.storage_price", 20).unwrap();
+    db.set_weight(branch, 1, "host.max_lifetime", 0).unwrap();
+    assert_eq!(db.model_weights(None, None).unwrap(), old);
+    let before = db.patch(branch, RecordOp::patch(key, Budget::Limited(22)));
+    before.result.unwrap();
+    assert_eq!(before.receipt.cost, 22); // two reads still use committed weight 11
+    assert_eq!(before.receipt.priced_at, Some(CommitId::GENESIS));
+
+    let commit = db.commit(branch).unwrap(); // implicit seal, mixed data and prices
+    let prices = db.clone().model_weights(None, None).unwrap();
+    assert_eq!(prices.commit_id, commit);
+    assert_eq!(prices.weights["read.cell"], 33);
+    assert_eq!(prices.weights["host.storage_price"], 20);
+    assert_eq!(prices.weights["host.max_lifetime"], 0);
+    assert_eq!(db.metering_model(None).unwrap().active, model.active);
+    assert_eq!(old.weights["read.cell"], 11); // retained callers' maps stay immutable
+    assert!(!Arc::ptr_eq(&old.weights, &prices.weights));
+    let branch = db.begin().unwrap();
+    let after = db.patch(branch, RecordOp::patch(key, Budget::Limited(66)));
+    after.result.unwrap();
+    assert_eq!(after.receipt.cost, 66);
+    assert_eq!(after.receipt.priced_at, Some(commit));
+    assert!(matches!(
+        db.patch(branch, RecordOp::patch(key, Budget::Limited(65)))
+            .result,
+        Err(ApiError::OutOfBudget { .. })
+    ));
+    db.discard(branch).unwrap();
+    let tx = store.begin_read().unwrap();
+    for (name, previous) in [("read.cell", Some(11)), ("host.max_lifetime", None)] {
+        let name = [1u64.to_be_bytes().as_slice(), name.as_bytes()].concat();
+        let key = CellKey::new(system::MODEL_WEIGHT.id, CellNameRef::raw(&name));
+        assert_eq!(
+            CellReader::at(&tx, 0)
+                .get(&key)
+                .unwrap()
+                .and_then(|v| v.as_u64()),
+            previous
+        );
+    }
+    drop(tx);
+
+    // Discard, rollback and a net-zero patch must not replace the cached map.
+    let discarded = db.begin().unwrap();
+    db.set_weight(discarded, 1, "read.cell", 100).unwrap();
+    db.discard(discarded).unwrap();
+    for rollback in [false, true] {
+        let branch = db.begin().unwrap();
+        db.checkpoint(branch).unwrap();
+        db.set_weight(branch, 1, "read.cell", 100).unwrap();
+        if rollback {
+            db.rollback(branch).unwrap();
+        } else {
+            db.set_weight(branch, 1, "read.cell", 33).unwrap();
+        }
+        db.seal(branch).unwrap();
+        db.commit(branch).unwrap();
+        assert!(Arc::ptr_eq(
+            &prices.weights,
+            &db.model_weights(None, None).unwrap().weights
+        ));
+    }
+    let losing = db.begin().unwrap();
+    db.set_weight(losing, 1, "read.cell", 200).unwrap();
+    db.commit(db.begin().unwrap()).unwrap();
+    assert!(matches!(db.commit(losing), Err(ApiError::Conflict)));
+    assert!(Arc::ptr_eq(
+        &prices.weights,
+        &db.model_weights(None, None).unwrap().weights
+    ));
+    let expected = db.model_weights(None, None).unwrap();
+    drop(db);
+    let reopened = Database::from_store(store, cfg).unwrap();
+    assert_eq!(reopened.model_weights(None, None).unwrap(), expected);
+}
+
+#[test]
+fn active_weight_changes_use_branch_history_and_publish_cached_prices() {
+    for hash in [HashAlgorithm::Keccak256, HashAlgorithm::Blake3] {
+        let cfg = config(hash);
+        runtime_weights(MemoryStore::new(), &cfg);
+        let dir = tempfile::tempdir().unwrap();
+        runtime_weights(
+            golemdb_storage_mdbx::MdbxStore::open(dir.path()).unwrap(),
+            &cfg,
+        );
+    }
+}
+
+#[test]
+fn weight_validation_and_install_placeholder_leave_branch_unchanged() {
+    let mut cfg = config(HashAlgorithm::Blake3);
+    cfg.genesis.metering.weights.remove("read.cell");
+    // A declared name absent at genesis still needs physical limit validation when set.
+    let dir = tempfile::tempdir().unwrap();
+    let store = golemdb_storage_mdbx::MdbxStore::open(dir.path()).unwrap();
+    let long = format!("host.{}", "x".repeat(store.max_key_size()));
+    cfg.host_schemas[0].weight_names.push(long.clone());
+    let db = Database::from_store(store, &cfg).unwrap();
+    let branch = db.begin().unwrap();
+    let before = db.branch_info(branch).unwrap();
+    let prices = db.model_weights(None, None).unwrap();
+    for name in ["write.typo", "host.typo", &long] {
+        assert!(matches!(
+            db.set_weight(branch, 1, name, 5),
+            Err(ApiError::InvalidArgument { .. })
+        ));
+    }
+    assert!(matches!(
+        db.set_weight(branch, 99, "read.cell", 5),
+        Err(ApiError::NotFound)
+    ));
+    assert!(matches!(
+        db.install_model(
+            branch,
+            ModelInstallation {
+                metadata: MeteringModelMetadata {
+                    version: 2,
+                    activation_commit: CommitId::new(100),
+                    golemdb_code_version: 99,
+                    host_code_version: 99
+                },
+                weights: Default::default(),
+            }
+        ),
+        Err(ApiError::NotImplemented {
+            operation: "install_model"
+        })
+    ));
+    assert_eq!(db.branch_info(branch).unwrap(), before);
+    assert_eq!(db.model_weights(None, None).unwrap(), prices);
+    // An unmetered host patch can repair a missing price even when CRUD is blocked.
+    let key = RecordKey([8; 32]);
+    db.create(branch, RecordOp::create(key, Budget::Unlimited))
+        .result
+        .unwrap();
+    assert!(matches!(
+        db.patch(branch, RecordOp::patch(key, Budget::Unlimited))
+            .result,
+        Err(ApiError::OutOfBudget { .. })
+    ));
+    db.set_weight(branch, 1, "read.cell", 0).unwrap();
+    db.commit(branch).unwrap();
+    let branch = db.begin().unwrap();
+    db.patch(branch, RecordOp::patch(key, Budget::Limited(0)))
+        .result
+        .unwrap();
 }

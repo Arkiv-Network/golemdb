@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use golemdb_cells::{CellKey, CellNameRef, CellReader, CellValue, system, tables};
+use golemdb_cells::{CellKey, CellNameRef, CellReader, CellValue, CellValueChange, system, tables};
 use golemdb_storage::{MemoryStore, Store, WriteTransaction};
 
 use crate::*;
@@ -108,6 +108,69 @@ fn snapshots_share_prices_across_commits_and_keep_their_own_commit() {
 }
 
 #[test]
+fn collected_weights_prepare_a_replacement_without_changing_published_prices() {
+    let provider = load(&store(&PricingConfig::zero()), 0, &[]).unwrap();
+    let pricing = provider.read().unwrap();
+    let mut changes = vec![CellValueChange {
+        key: CellKey::new(64, CellNameRef::raw(b"user_field")),
+        before: None,
+        after: Some(CellValue::from_str("unrelated data")),
+    }];
+    assert!(
+        PricingProvider::collect_weight_updates(&changes)
+            .unwrap()
+            .is_empty()
+    );
+    for (name, value) in [("read.cell", 17), ("write.cell_byte", 4)] {
+        let (key, value) = pricing.weight_cell(1, name, value).unwrap();
+        changes.push(CellValueChange {
+            key,
+            before: Some(CellValue::from_u64(0)),
+            after: Some(value),
+        });
+    }
+    let updates = PricingProvider::collect_weight_updates(&changes).unwrap();
+    assert_eq!(updates.len(), 2);
+    let next = pricing.prepare_update(0, 1, &updates).unwrap();
+    assert_eq!(
+        next.snapshot(1).unwrap().model.schedule.weight("read.cell"),
+        Some(17)
+    );
+    assert_eq!(next.model_weights(None).unwrap()["write.cell_byte"], 4);
+    assert_eq!(
+        pricing
+            .snapshot(0)
+            .unwrap()
+            .model
+            .schedule
+            .weight("read.cell"),
+        Some(0)
+    );
+
+    // Unsupported model changes and malformed weight values cannot become an
+    // empty update list and accidentally enter the unchanged-pricing path.
+    for (record, value) in [
+        (
+            system::METERING_MODEL.id,
+            Some(CellValue::from_bytes(&[0; 24])),
+        ),
+        (system::MODEL_WEIGHT.id, None),
+        (
+            system::MODEL_WEIGHT.id,
+            Some(CellValue::from_str("bad price")),
+        ),
+    ] {
+        let name = [1u64.to_be_bytes().as_slice(), b"read.cell"].concat();
+        let invalid = CellValueChange {
+            key: CellKey::new(record, CellNameRef::raw(&name)),
+            before: None,
+            after: value,
+        };
+        assert!(PricingProvider::collect_weight_updates(&[invalid]).is_err());
+    }
+}
+
+#[test]
 fn missing_weights_remain_unpriced_while_zero_and_host_values_are_preserved() {
     let host = [HostMeteringSchema {
         code_version: 4,
@@ -208,7 +271,7 @@ fn activation_selection_never_falls_back_from_unsupported_active_code() {
     model(&store, 2, 10, 99, 0);
     let provider = load(&store, 9, &[]).unwrap();
     assert_eq!(provider.snapshot(9).unwrap().model.metadata.version, 1);
-    assert_eq!(provider.pending().unwrap().version, 2);
+    assert_eq!(provider.read().unwrap().pending().unwrap().version, 2);
     assert!(matches!(
         provider.snapshot(10),
         Err(ModelError::ReloadRequired(10))
