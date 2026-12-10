@@ -1,83 +1,29 @@
+mod common;
+
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::os::unix::fs::PermissionsExt;
 
+use common::{ROUNDS, SUPERBLOCK, genesis, history};
 use golemdb_api::FORMAT;
-use golemdb_branch::{Branches, CommitId, ROOTS, Roots, init_head, read_roots};
+use golemdb_branch::{CommitId, ROOTS, read_roots};
 use golemdb_cells::{
-    CELL_BRANCH_DOMAIN, CellKey, CellNameRef, CellType, CellValue, CellValueRef,
+    CELL_BRANCH_DOMAIN,
     tables::{CELL, CELL_TRIE},
 };
 use golemdb_index::{INDEX_BRANCH_DOMAIN, tables::INDEX_TRIE};
-use golemdb_merkle::{HashAlgorithm, Keccak256Hasher, RootRef, Trie};
-use golemdb_pruning::{Pruner, PruningConfig, STALE};
+use golemdb_merkle::{Keccak256Hasher, Trie};
+use golemdb_pruning::{PruningConfig, STALE};
 use golemdb_storage::{MemoryStore, StorageError, Store, Table, WriteTransaction, scan};
 use golemdb_storage_mdbx::MdbxStore;
-use golemdb_tools::prune::{PruneError, PruneOptions, Report, prune};
+use golemdb_tools::{
+    SuperblockError,
+    prune::{PruneError, PruneOptions, Report, prune},
+};
 
-const SUPERBLOCK: Table = Table("Superblock");
 const OTHER: Table = Table("Other");
 const LIVE: [Table; 3] = [SUPERBLOCK, CELL, golemdb_index::tables::INDEX];
-const ROUNDS: u64 = 80;
-
-fn genesis(db: &impl Store) {
-    let mut tx = db.begin_write().unwrap();
-    tx.put(SUPERBLOCK, b"format", &FORMAT.to_be_bytes())
-        .unwrap();
-    tx.put(
-        SUPERBLOCK,
-        b"hash_fn",
-        &HashAlgorithm::Keccak256.id().to_be_bytes(),
-    )
-    .unwrap();
-    let empty = Roots {
-        state: RootRef::Empty,
-        index: RootRef::Empty,
-    };
-    init_head(&mut tx, &empty, &Keccak256Hasher).unwrap();
-    Pruner::initialize(&mut tx).unwrap();
-    tx.commit().unwrap();
-}
-
-/// `ROUNDS` commits of random tag puts and deletes, each with the pruning
-/// `phase` gives its round.
-fn history<S: Store + Clone>(db: &S, seed: u64, phase: impl Fn(u64) -> Option<u64>) {
-    genesis(db);
-    let mut state = seed;
-    let mut random = move |bound: u64| {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (state >> 33) % bound
-    };
-    for round in 0..ROUNDS {
-        let pruning = phase(round).map(PruningConfig::new);
-        let branches = Branches::new(db.clone(), Keccak256Hasher, None, pruning).unwrap();
-        let branch = branches.begin().unwrap();
-        let ops: Vec<_> = (0..1 + random(12))
-            .map(|_| (random(24), random(6)))
-            .collect();
-        branches
-            .write(branch, |cells| {
-                for (record, choice) in ops {
-                    let id = (record % 3) << 16 | (64 + record);
-                    let key = CellKey::new(id, CellNameRef::parse_user(b"tag", 64).unwrap());
-                    match choice {
-                        0 => cells.delete(key),
-                        _ => {
-                            let text = format!("t{choice}");
-                            let value = CellValueRef::new(CellType::Str, text.as_bytes(), true);
-                            cells.put(key, CellValue::from(value.unwrap()))
-                        }
-                    }
-                }
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-        branches.commit(branch).unwrap();
-    }
-}
 
 type Rows = BTreeSet<(Table, Vec<u8>, Vec<u8>)>;
 
@@ -331,7 +277,10 @@ fn another_format_is_refused() {
         .unwrap();
         tx.commit().unwrap();
         let refused = prune(&store, &MemoryStore::new(), options(5));
-        assert!(matches!(refused, Err(PruneError::Format(_))));
+        assert!(matches!(
+            refused,
+            Err(PruneError::Superblock(SuperblockError::Format(_)))
+        ));
     }
     assert_eq!(rows(&store, &tries()), before);
 }

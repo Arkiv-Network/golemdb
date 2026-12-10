@@ -112,4 +112,34 @@ impl<'h, H: HashProvider> IndexTrie<'h, H> {
         }
         Ok(())
     }
+
+    pub(crate) fn verify(
+        &self,
+        tx: &impl ReadTransaction,
+        root: RootRef<INDEX_TRIE_PATH_BYTES>,
+    ) -> Result<()> {
+        let mut leaves = 0u64;
+        for leaf in self.trie.walk(tx, root) {
+            leaf?;
+            leaves += 1;
+        }
+        let mut rows = 0u64;
+        let mut cursor = tx.cursor(tables::INDEX, b"")?;
+        while let Some((key, value)) = cursor.next()? {
+            let IndexKey { term, container_id } = IndexKey::decode(&key)?;
+            BitmapContainer::decode(container_id, &value)?;
+            let path = IndexTriePath::new(&term.routing_path(self.hasher), container_id);
+            let leaf = LeafRef::new(path.0, self.leaf_hash(&path, &value));
+            if self.trie.get(tx, root, &path.0)? != Some(leaf) {
+                return Err(IndexError::RootMismatch);
+            }
+            rows += 1;
+        }
+        // Distinct rows give distinct paths, so equal counts leave no leaf
+        // without a row.
+        if rows != leaves {
+            return Err(IndexError::RootMismatch);
+        }
+        Ok(())
+    }
 }

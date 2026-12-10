@@ -78,6 +78,16 @@ impl<'h, H: HashProvider> Cells<'h, H> {
         self.trie.validate_root(tx, root)
     }
 
+    /// Check `root` against this snapshot's whole `Cell` table: each row must be
+    /// one of its leaves, with no other leaves. Reads every row.
+    pub fn verify(
+        &self,
+        tx: &impl ReadTransaction,
+        root: RootRef<CELL_TRIE_PATH_BYTES>,
+    ) -> Result<()> {
+        self.trie.verify(tx, root)
+    }
+
     /// Apply each key's final value once, skipping no-ops and absent deletions.
     /// Affected commitments are checked against the original `Cell` values even
     /// for no-ops. This is not a whole-state audit; the caller must supply the

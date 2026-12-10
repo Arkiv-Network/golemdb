@@ -9,18 +9,18 @@ pub(crate) fn delete(
     store: &impl Store,
     table: Table,
     upper: Bound<Vec<u8>>,
-    rows: usize,
+    batch: usize,
     doomed: impl Fn(&[u8]) -> Result<bool>,
 ) -> Result<u64> {
     let (mut lower, mut deleted) = (Bound::Unbounded, 0);
     loop {
-        let (mut batch, mut last) = (Vec::new(), None);
+        let (mut keys, mut last) = (Vec::new(), None);
         {
             let read = store.begin_read()?;
-            for row in scan(&read, table, lower.clone(), upper.clone())?.take(rows) {
+            for row in scan(&read, table, lower.clone(), upper.clone())?.take(batch) {
                 let key = row?.0;
                 if doomed(&key)? {
-                    batch.push(key.clone());
+                    keys.push(key.clone());
                 }
                 last = Some(key);
             }
@@ -28,14 +28,14 @@ pub(crate) fn delete(
         let Some(last) = last else {
             return Ok(deleted);
         };
-        if !batch.is_empty() {
+        if !keys.is_empty() {
             let mut tx = store.begin_write()?;
-            for key in &batch {
+            for key in &keys {
                 tx.delete(table, key)?;
             }
             tx.commit()?;
         }
-        deleted += batch.len() as u64;
+        deleted += keys.len() as u64;
         lower = Bound::Excluded(last);
     }
 }

@@ -190,6 +190,16 @@ impl<H: HashProvider> Index<'_, H> {
         self.trie.validate_root(tx, root)
     }
 
+    /// Check `root` against this snapshot's whole `Index` table: each
+    /// container must be one of its leaves, with no other leaves. Reads every row.
+    pub fn verify(
+        &self,
+        tx: &impl ReadTransaction,
+        root: RootRef<INDEX_TRIE_PATH_BYTES>,
+    ) -> Result<()> {
+        self.trie.verify(tx, root)
+    }
+
     /// Materialize a term's postings from its container rows; absent terms
     /// return None, never an empty bitmap.
     pub fn bitmap(&self, tx: &impl ReadTransaction, term: &IndexTerm) -> Result<Option<Bitmap>> {

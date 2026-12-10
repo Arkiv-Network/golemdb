@@ -111,4 +111,32 @@ impl<'h, H: HashProvider> CellTrie<'h, H> {
         }
         Ok(())
     }
+
+    pub(crate) fn verify(
+        &self,
+        tx: &impl ReadTransaction,
+        root: RootRef<CELL_TRIE_PATH_BYTES>,
+    ) -> Result<()> {
+        let mut leaves = 0u64;
+        for leaf in self.trie.walk(tx, root) {
+            leaf?;
+            leaves += 1;
+        }
+        let mut rows = 0u64;
+        let mut cursor = tx.cursor(tables::CELL, b"")?;
+        while let Some((key, value)) = cursor.next()? {
+            let key = CellKey::decode(&key)?;
+            let leaf = self.leaf(self.path(&key), &CellValue::parse(value)?);
+            if self.trie.get(tx, root, &leaf.path)? != Some(leaf) {
+                return Err(CellError::RootMismatch);
+            }
+            rows += 1;
+        }
+        // Distinct rows give distinct paths, so equal counts leave no leaf
+        // without a row.
+        if rows != leaves {
+            return Err(CellError::RootMismatch);
+        }
+        Ok(())
+    }
 }
