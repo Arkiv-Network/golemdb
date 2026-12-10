@@ -302,8 +302,15 @@ fn reopening_requires_active_host_code_not_retired_genesis_host_code() {
     );
     // Reopening at activation selects the new schema without requiring the old
     // host implementation. Live activation/cache replacement remains deferred.
-    db.commit(db.begin().unwrap()).unwrap();
+    let head = db.commit(db.begin().unwrap()).unwrap();
     let branch = db.begin().unwrap();
+    let read = db.get(
+        ReadTarget::Branch(branch),
+        RecordOp::get(RecordKey([4; 32]), Budget::Unlimited),
+    );
+    assert!(matches!(read.result, Err(ApiError::Internal { .. })));
+    assert_eq!(read.receipt.priced_at, None);
+    assert_eq!(read.receipt.evaluated_at, Some(head));
     let blocked = db.create(
         branch,
         RecordOp::create(RecordKey([4; 32]), Budget::Unlimited),
