@@ -264,9 +264,50 @@ fn explicit_seal_is_not_recomputed_by_commit() {
     let fail = Arc::new(AtomicBool::new(false));
     let branches = Branches::new(db, SwitchHash(fail.clone()), None, None).unwrap();
     let branch = stage(&branches, "Alice");
-    branches.seal(branch).unwrap();
+    let sealed = branches.seal(branch).unwrap();
     fail.store(true, Ordering::Relaxed);
+    assert!(Arc::ptr_eq(
+        &sealed,
+        &branches.prepare_commit(branch).unwrap()
+    ));
     assert_eq!(branches.commit(branch).unwrap(), crate::CommitId::new(1));
+}
+
+#[test]
+fn commit_preparation_freezes_cells_and_preserves_conflict_semantics() {
+    let db = MemoryStore::new();
+    seed(&db, &Keccak256Hasher, 0, &[]);
+    let branches = Branches::new(db, Keccak256Hasher, None, None).unwrap();
+    let prepared = stage(&branches, "Alice");
+    let stale = branches.begin().unwrap();
+    let sealed = branches.prepare_commit(prepared).unwrap();
+    assert_eq!(branches.head().unwrap(), crate::CommitId::GENESIS);
+    assert!(Arc::ptr_eq(
+        &sealed,
+        &branches.prepare_commit(prepared).unwrap()
+    ));
+    assert!(matches!(
+        branches.write(prepared, |_| Ok::<_, ()>(())),
+        Err(crate::OperationError::Branch(BranchError::Sealed))
+    ));
+    branches.commit(branches.begin().unwrap()).unwrap();
+    // Both initial preparation and final publication retain commit's stale error.
+    assert!(matches!(
+        branches.prepare_commit(stale),
+        Err(BranchError::Conflict)
+    ));
+    assert!(matches!(
+        branches.commit(prepared),
+        Err(BranchError::Conflict)
+    ));
+    assert!(matches!(
+        branches.prepare_commit(stale),
+        Err(BranchError::HandleInvalid)
+    ));
+    assert!(matches!(
+        branches.commit(prepared),
+        Err(BranchError::HandleInvalid)
+    ));
 }
 
 #[test]

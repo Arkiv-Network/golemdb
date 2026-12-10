@@ -5,7 +5,7 @@ use std::sync::Arc;
 use golemdb_branch::{Branches, read_head};
 use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
-use golemdb_metering::{PricingProvider, PricingSnapshot};
+use golemdb_metering::{PricingProvider, PricingSnapshot, PricingState};
 use golemdb_pruning::PruningConfig;
 use golemdb_query::{FetchAndSort, Queries};
 use golemdb_record::{Records, WritePricing};
@@ -14,8 +14,9 @@ use golemdb_storage::Store;
 use crate::{
     Api, ApiError, BranchId, BranchInfo, CommitId, CountOp, Genesis, HashAlgorithm,
     ImmutableDataAddress, ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataReadOptions,
-    ImmutableDataRow, ImmutableDataSchema, MeteringModelInfo, ModelWeights, OpenConfig, OpenInfo,
-    OpenResult, QueryOp, QueryPage, ReadTarget, Record, RecordKey, RecordOp, Result, SealInfo, op,
+    ImmutableDataRow, ImmutableDataSchema, MeteringModelInfo, ModelInstallation, ModelWeights,
+    OpenConfig, OpenInfo, OpenResult, QueryOp, QueryPage, ReadTarget, Record, RecordKey, RecordOp,
+    Result, SealInfo, op,
 };
 
 /// Cloneable public database handle. Clones share one engine and branch registry;
@@ -49,6 +50,8 @@ impl Database {
     /// `MemoryStore` and `MdbxStore` do. With immutable segments, supply
     /// `OpenConfig::with_immutable_data_directory` and use one engine (or its
     /// clones) for publication; the directory is exclusively owned.
+    /// Runtime pricing publication also requires one engine (or its clones) per
+    /// store. Independent engines do not share pricing caches/publication locks.
     pub fn from_store<S: Store + Clone + Send + Sync + 'static>(
         store: S,
         config: &OpenConfig,
@@ -169,6 +172,12 @@ impl Api for Database {
         version: Option<u64>,
     ) -> Result<ModelWeights> {
         self.inner.model_weights(commit_id, version)
+    }
+    fn set_weight(&self, branch: BranchId, version: u64, name: &str, value: u64) -> Result<()> {
+        self.inner.set_weight(branch, version, name, value)
+    }
+    fn install_model(&self, branch: BranchId, model: ModelInstallation) -> Result<()> {
+        self.inner.install_model(branch, model)
     }
     fn head(&self) -> Result<CommitId> {
         self.inner.head()
@@ -299,9 +308,13 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
 }
 
 impl<S: Store, H: HashProvider> Inner<S, H> {
-    fn pricing_snapshot(&self, commit_id: Option<CommitId>) -> Result<PricingSnapshot> {
-        // Resolve selection once. Ordinary commits keep the initial schedule;
-        // the call's commit changes without reloading or copying its weights.
+    fn pricing_snapshot(
+        &self,
+        pricing: &PricingState,
+        commit_id: Option<CommitId>,
+    ) -> Result<PricingSnapshot> {
+        // The caller holds the pricing read guard before selecting storage, so
+        // publication cannot separate this head from its cached weights.
         let tx = self.store.begin_read().map_err(ApiError::internal)?;
         let head = read_head(&tx)?;
         if let Some(requested) = commit_id
@@ -309,7 +322,7 @@ impl<S: Store, H: HashProvider> Inner<S, H> {
         {
             return Err(ApiError::CommitUnavailable { requested, head });
         }
-        self.pricing.snapshot(head.get()).map_err(Into::into)
+        pricing.snapshot(head.get()).map_err(Into::into)
     }
     fn immutable_reader(&self) -> Result<&ImmutableDataReader> {
         self.immutable_reader.as_ref().ok_or(ApiError::NotFound)
@@ -349,11 +362,12 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
         self.queries.count_report(commit, filter, budget).into()
     }
     fn metering_model(&self, commit_id: Option<CommitId>) -> Result<MeteringModelInfo> {
-        let snapshot = self.pricing_snapshot(commit_id)?;
+        let pricing = self.pricing.read()?;
+        let snapshot = self.pricing_snapshot(&pricing, commit_id)?;
         Ok(MeteringModelInfo {
             commit_id: CommitId::new(snapshot.commit_id),
             active: snapshot.model.metadata.into(),
-            pending: self.pricing.pending().map(Into::into),
+            pending: pricing.pending().map(Into::into),
         })
     }
     fn model_weights(
@@ -361,12 +375,28 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
         commit_id: Option<CommitId>,
         version: Option<u64>,
     ) -> Result<ModelWeights> {
-        let snapshot = self.pricing_snapshot(commit_id)?;
+        let pricing = self.pricing.read()?;
+        let snapshot = self.pricing_snapshot(&pricing, commit_id)?;
         let version = version.unwrap_or(snapshot.model.metadata.version);
         Ok(ModelWeights {
             commit_id: CommitId::new(snapshot.commit_id),
             version,
-            weights: self.pricing.model_weights(Some(version))?,
+            weights: pricing.model_weights(Some(version))?,
+        })
+    }
+    fn set_weight(&self, branch: BranchId, version: u64, name: &str, value: u64) -> Result<()> {
+        crate::metering_admin::set_weight(
+            &self.branches,
+            &self.pricing,
+            branch,
+            version,
+            name,
+            value,
+        )
+    }
+    fn install_model(&self, _branch: BranchId, _model: ModelInstallation) -> Result<()> {
+        Err(ApiError::NotImplemented {
+            operation: "install_model",
         })
     }
     fn head(&self) -> Result<CommitId> {
@@ -391,7 +421,26 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
             .map_err(Into::into)
     }
     fn commit(&self, branch: BranchId) -> Result<CommitId> {
-        self.branches.commit(branch).map_err(Into::into)
+        // Freeze cells and release the branch lock before choosing a pricing guard.
+        // Commit reuses this seal and rechecks head, rejecting a competing publication.
+        let sealed = self.branches.prepare_commit(branch)?;
+        let updates = PricingProvider::collect_weight_updates(&sealed.cells.changed_cells)?;
+        if updates.is_empty() {
+            // Same schedule at either head: readers can capture prices throughout
+            // this commit. A pricing-changing publisher still requires exclusion.
+            let _pricing = self.pricing.read()?;
+            return self.branches.commit(branch).map_err(Into::into);
+        }
+        // Publication lock order: pricing -> branch -> store writer. Never acquire
+        // this write guard inside a branch callback while readers wait for that branch.
+        let mut pricing = self.pricing.publication()?;
+        let (commit, replacement) = self.branches.commit_with(branch, |origin, sealed| {
+            pricing
+                .prepare_update(origin.get(), sealed.commit_id.get(), &updates)
+                .map_err(ApiError::from)
+        })?;
+        *pricing = replacement;
+        Ok(commit)
     }
     fn discard(&self, branch: BranchId) -> Result<()> {
         self.branches.discard(branch).map_err(Into::into)

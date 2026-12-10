@@ -362,6 +362,18 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
         })?
     }
 
+    /// Seal for publication, returning the frozen net changes after releasing
+    /// the branch lock. The connection can then choose its publication guards.
+    /// Unlike `seal`, a stale branch is consumed with `Conflict`, as in `commit`.
+    /// No head is reserved: commit revalidates it and reuses the cached seal.
+    pub fn prepare_commit(&self, branch_id: BranchId) -> Result<Arc<SealedCommit>> {
+        self.with_slot(branch_id, BranchError::Conflict, |slot, origin| {
+            slot.as_mut()
+                .ok_or(BranchError::HandleInvalid)?
+                .seal(origin, &self.inner.hasher)
+        })?
+    }
+
     /// Seal if necessary, then atomically persist the computed rows and head.
     /// Head is checked again inside the storage writer before any row is written.
     /// Success consumes the branch; competitors over the old head become stale.
@@ -388,66 +400,87 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
     /// A panic during file/metadata publication blocks further publication;
     /// reopen to recover.
     pub fn commit(&self, branch_id: BranchId) -> Result<CommitId> {
+        self.commit_with(branch_id, |_, _| Ok::<_, BranchError>(()))
+            .map(|(commit, ())| commit)
+    }
+
+    /// Prepare connection-owned state from the validated origin and sealed net
+    /// diff before persistence. The callback runs under the branch guard, including
+    /// when commit seals implicitly. Its error retains the sealed branch for retry.
+    /// Return the prepared value only after durable success; callers can then
+    /// publish it without another fallible read. The caller must coordinate its
+    /// readers with this entire call and the subsequent publication. Do not call
+    /// back into this branch from `prepare`.
+    pub fn commit_with<T, E: From<BranchError>>(
+        &self,
+        branch_id: BranchId,
+        prepare: impl FnOnce(CommitId, &SealedCommit) -> std::result::Result<T, E>,
+    ) -> std::result::Result<(CommitId, T), E> {
         let started = Instant::now();
-        let commit_id = self.with_slot(branch_id, BranchError::Conflict, |slot, origin| {
-            let state = slot.as_mut().ok_or(BranchError::HandleInvalid)?;
-            let sealed = state.seal(origin, &self.inner.hasher)?;
-            let outcome = if let Some(writer) = &self.inner.immutable_writer {
-                let mut writer = writer
-                    .lock()
-                    .map_err(|_| BranchError::Poisoned("immutable writer"))?;
-                // Release the writer lock before propagating panics. File
-                // publication remains blocked until reopen/recovery after a panic.
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    crate::commit::publish(
-                        &mut writer,
-                        &self.inner.store,
+        let (commit_id, prepared) = self.with_slot(
+            branch_id,
+            BranchError::Conflict,
+            |slot, origin| -> std::result::Result<_, E> {
+                let state = slot.as_mut().ok_or(BranchError::HandleInvalid)?;
+                let sealed = state.seal(origin, &self.inner.hasher)?;
+                let prepared = prepare(state.commit_id, &sealed)?;
+                let outcome = if let Some(writer) = &self.inner.immutable_writer {
+                    let mut writer = writer
+                        .lock()
+                        .map_err(|_| BranchError::Poisoned("immutable writer"))?;
+                    // Release the writer lock before propagating panics. File
+                    // publication remains blocked until reopen/recovery after a panic.
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        crate::commit::publish(
+                            &mut writer,
+                            &self.inner.store,
+                            state.commit_id,
+                            &sealed,
+                            &state.immutable_data,
+                            &self.inner.immutable_segments,
+                            &self.inner.hasher,
+                            self.inner.pruner.as_ref(),
+                        )
+                    }));
+                    drop(writer);
+                    match outcome {
+                        Ok(result) => result,
+                        Err(panic) => resume_unwind(panic),
+                    }
+                } else {
+                    // Without immutable files, the store writer serializes commits.
+                    crate::commit::persist(
+                        self.inner.store.begin_write().map_err(BranchError::from)?,
                         state.commit_id,
                         &sealed,
-                        &state.immutable_data,
-                        &self.inner.immutable_segments,
                         &self.inner.hasher,
                         self.inner.pruner.as_ref(),
                     )
-                }));
-                drop(writer);
+                };
                 match outcome {
-                    Ok(result) => result,
-                    Err(panic) => resume_unwind(panic),
+                    Ok(commit_id) => {
+                        *slot = None;
+                        // Publication has succeeded. Registry housekeeping must not
+                        // turn that durable success into an apparent commit failure.
+                        // Queued callers already holding this entry see None.
+                        let _ = self.remove(branch_id);
+                        Ok((commit_id, prepared))
+                    }
+                    Err(BranchError::Conflict) => {
+                        *slot = None;
+                        self.remove(branch_id)?;
+                        Err(BranchError::Conflict.into())
+                    }
+                    Err(error) => Err(error.into()),
                 }
-            } else {
-                // Without immutable files, the store writer serializes commits.
-                crate::commit::persist(
-                    self.inner.store.begin_write()?,
-                    state.commit_id,
-                    &sealed,
-                    &self.inner.hasher,
-                    self.inner.pruner.as_ref(),
-                )
-            };
-            match outcome {
-                Ok(commit_id) => {
-                    *slot = None;
-                    // Publication has succeeded. Registry housekeeping must not
-                    // turn that durable success into an apparent commit failure.
-                    // Queued callers already holding this entry see None.
-                    let _ = self.remove(branch_id);
-                    Ok(commit_id)
-                }
-                Err(BranchError::Conflict) => {
-                    *slot = None;
-                    self.remove(branch_id)?;
-                    Err(BranchError::Conflict)
-                }
-                Err(error) => Err(error),
-            }
-        })??;
+            },
+        )??;
         tracing::info!(
             commit_id = commit_id.get(),
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "commit completed"
         );
-        Ok(commit_id)
+        Ok((commit_id, prepared))
     }
 
     /// Consume a live branch without reverse replay. A stale or already

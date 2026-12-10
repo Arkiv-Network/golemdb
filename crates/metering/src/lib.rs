@@ -34,7 +34,7 @@ pub use meter::{FailureReason, MeteringFailure, WriteMeter};
 pub use model::{HostMeteringSchema, ModelError, ModelMetadata, PricingConfig};
 pub use persisted::model_cells;
 pub use pricing::{INITIAL_DEPTHS, ModeledDepths, MutationCharge, PlanningStep, RecordOpKind};
-pub use provider::{PricingModel, PricingProvider, PricingSnapshot};
+pub use provider::{PricingModel, PricingProvider, PricingSnapshot, PricingState, WeightUpdate};
 pub use read::{ReadMeter, ReadStep};
 pub use schedule::{PricingError, Schedule, ScheduleError, WRITE_CODE_VERSION};
 pub use weight::{GOLEMDB_WEIGHT_NAMES, WeightName};
