@@ -102,6 +102,7 @@ amplification even when it hardly moves the times.
 | `query/100k/eq` | `unique = X`, one match; `quarter = 'q0'`, one term holding 25% of records, with the default page, a page 80% of the way in, and `count`; `skewed = 'big' AND quarter = 'q0'`, two large terms |
 | `query/100k/and` | An empty `quarter = 'q9'` before the 99% `unique` range, which evaluation then skips |
 | `query/100k/union` | `IN` over 8 and 512 values of about five scattered records each, and over 512 `cluster` values of 100 consecutive records each; the same 512 scattered values as an unordered `OR` of `Eq`s; `(q0 OR q1) AND skewed = 'small-1'` |
+| `query/100k/not` | `skewed = 'big' AND NOT quarter = 'q0'`, the same reads as `eq`'s `AND`; a standalone `NOT quarter = 'q0'`, every live record but `q0`'s, about 75%, with the default page and `count` |
 | `query/100k/sort` | `quarter = 'q0'` sorted by `number`, its first page and one 80% of the way in; every record by `number`, and by `quarter` then `number`; the latest 10 `q0` records, by `unique` descending |
 | `query/100k/scan` | `Prefix` matching 11 terms, about 18% of records; `Exists` of any type over 4 terms |
 | `query/100k/get` | `get` by key, a different record each call, and of keys no record has |
