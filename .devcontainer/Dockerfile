@@ -31,3 +31,9 @@ RUN case "$(dpkg --print-architecture)" in \
     && curl -LsSf "https://get.nexte.st/latest/$platform" | tar zxf - -C /usr/local/bin
 
 RUN cargo install cargo-hack --locked
+
+# The history integration test selects Lean from proofs/lean-toolchain.
+RUN curl -fsSL https://elan.lean-lang.org/elan-init.sh -o /tmp/elan-init.sh \
+    && su vscode -c 'sh /tmp/elan-init.sh -y --default-toolchain none --no-modify-path' \
+    && rm /tmp/elan-init.sh
+ENV PATH="/home/vscode/.elan/bin:${PATH}"

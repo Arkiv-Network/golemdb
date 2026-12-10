@@ -1,0 +1,22 @@
+[package]
+name = "golemdb-history-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+golemdb-integration-tests = { path = "../crates/integration-tests" }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[[bin]]
+name = "history_read_parity"
+path = "fuzz_targets/history_read_parity.rs"
+test = false
+doc = false
+bench = false

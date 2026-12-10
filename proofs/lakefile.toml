@@ -1,0 +1,10 @@
+name = "historyProofs"
+defaultTargets = ["historyOracle"]
+
+[[lean_lib]]
+name = "History"
+roots = ["History.Read"]
+
+[[lean_exe]]
+name = "historyOracle"
+root = "History.ReadOracle"

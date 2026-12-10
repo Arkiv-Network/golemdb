@@ -55,6 +55,10 @@ The unpublished integration-test package is a workspace member only.
 
 ## Build
 
+The full test suite uses Lean to check historical reads against a reference model.
+Install [elan](https://lean-lang.org/install/) so that `lake` is on your path.
+The history test builds the toolchain-pinned oracle on its first run.
+
 ```sh
 cargo build --workspace
 cargo nextest run --workspace

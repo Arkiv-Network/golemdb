@@ -17,6 +17,12 @@ jobs:
       # Picks up the `channel` pinned in rust-toolchain.toml.
       - run: rustup show
 
+      - name: Set up Lean for the history seed test
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: proofs
+          auto-config: false
+
       - name: Install Just command runner
         uses: extractions/setup-just@v3
 

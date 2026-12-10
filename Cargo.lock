@@ -643,6 +643,7 @@ dependencies = [
  "golemdb-storage",
  "golemdb-storage-mdbx",
  "proptest",
+ "serde_json",
  "tempfile",
 ]
 
