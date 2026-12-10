@@ -64,7 +64,8 @@ impl From<ModelError> for OpenError {
             ModelError::InvalidConfig(_)
             | ModelError::UnsupportedGolemDbCode(_)
             | ModelError::UnsupportedHostCode(_) => Self::InvalidConfig(error.to_string()),
-            error @ (ModelError::ModelNotFound(_)
+            error @ (ModelError::Poisoned
+            | ModelError::ModelNotFound(_)
             | ModelError::ReloadRequired(_)
             | ModelError::Cells(_)
             | ModelError::Schedule(_)) => Self::internal(error),
