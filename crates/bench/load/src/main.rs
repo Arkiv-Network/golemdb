@@ -64,6 +64,7 @@ fn run(scenario: &Scenario) -> Result<()> {
             max_cells: u64::MAX,
             max_indexed_cells: u64::MAX,
         },
+        0,
         None,
         // Nothing is charged: every operation runs with an unlimited budget.
         PricingConfig::zero(),
