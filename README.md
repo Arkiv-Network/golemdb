@@ -107,6 +107,9 @@ runs documentation examples, and checks that benchmarks compile. Individual
 members without tests do not fail that workspace run. The API crate opens MDBX
 by default; no feature flag is needed.
 
+`.github/workflows/dependencies.yml` runs `just deny`
+([cargo-deny](https://github.com/EmbarkStudios/cargo-deny)) when dependencies change.
+
 ## Dev container (optional)
 
 `.devcontainer/` holds a light container with the pinned Rust toolchain
@@ -121,3 +124,17 @@ so rebuilding the container keeps them.
 cargo build --workspace
 cargo nextest run --workspace
 ```
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
