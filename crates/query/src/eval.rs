@@ -338,7 +338,7 @@ mod tests {
 
     /// Admission, then evaluation: the sequence `query` and `count` follow.
     fn evaluate(source: &impl PostingSource, filter: &Filter) -> Result<Bitmap> {
-        match_set(source, Plan::admit(filter, None)?)
+        match_set(source, Plan::admit(filter, u32::MAX)?)
     }
 
     fn ids(source: &FakeSource, filter: Filter) -> Vec<u64> {

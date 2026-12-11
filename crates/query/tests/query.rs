@@ -11,7 +11,7 @@ use golemdb_branch::{BranchError, Branches};
 use golemdb_cells::system::FIRST_USER_RECORD_ID;
 use golemdb_cells::{CellKey, CellValue, reserved};
 use golemdb_merkle::Keccak256Hasher;
-use golemdb_query::{FetchAndSort, Queries, QueryError, QueryRequest};
+use golemdb_query::{FetchAndSort, Queries, QueryError, QueryLimits, QueryRequest};
 use golemdb_record::RecordError;
 use golemdb_storage::MemoryStore;
 use support::{TestDb, eq, key, range, record};
@@ -251,9 +251,8 @@ fn snapshot_selection_precedes_admission() {
     assert!(matches!(count, Err(ApiError::CommitUnavailable { .. })));
 }
 
-/// `Database`'s query limit: its page size, hardcoded there until it is read
-/// from genesis.
-const MAX_QUERY_LIMIT: u32 = 100;
+/// The page size of `Database`'s default query limits.
+const MAX_QUERY_LIMIT: u32 = QueryLimits::DEFAULT.max_query_limit;
 
 #[test]
 fn a_page_holds_the_first_matches_up_to_the_page_size() {
@@ -457,17 +456,14 @@ fn five_blue_records() -> (MemoryStore, Vec<RecordKey>) {
 /// built with `max_query_limit`.
 fn blue_page(
     store: &MemoryStore,
-    max_query_limit: Option<u32>,
+    max_query_limit: u32,
     paging: impl FnOnce(QueryRequest) -> QueryRequest,
 ) -> golemdb_query::Result<(Vec<RecordKey>, Option<u64>)> {
-    let queries = Queries::new(
-        store.clone(),
-        Keccak256Hasher,
-        None,
+    let limits = QueryLimits {
         max_query_limit,
-        None,
-        FetchAndSort,
-    );
+        ..QueryLimits::DEFAULT
+    };
+    let queries = Queries::new(store.clone(), Keccak256Hasher, limits, FetchAndSort);
     let request = QueryRequest {
         filter: eq("color", blue()),
         sort: vec![],
@@ -485,14 +481,18 @@ fn blue_page(
 fn the_page_size_is_set_when_queries_are_built() {
     let (store, keys) = five_blue_records();
     let page = |max_query_limit| blue_page(&store, max_query_limit, |op| op).unwrap();
-    // With no cap, every match.
-    assert_eq!(page(None), (keys.clone(), Some(5)));
-    assert_eq!(page(Some(5)), (keys.clone(), Some(5)));
-    assert_eq!(page(Some(3)), (keys[..3].to_vec(), Some(5)));
-    assert_eq!(page(Some(0)), (vec![], Some(5)));
+    // With the largest cap, every match.
+    assert_eq!(page(u32::MAX), (keys.clone(), Some(5)));
+    assert_eq!(page(5), (keys.clone(), Some(5)));
+    assert_eq!(page(3), (keys[..3].to_vec(), Some(5)));
+    assert_eq!(page(0), (vec![], Some(5)));
 
     // A count returns no records: the page size plays no part.
-    let queries = Queries::new(store, Keccak256Hasher, None, Some(1), None, FetchAndSort);
+    let limits = QueryLimits {
+        max_query_limit: 1,
+        ..QueryLimits::DEFAULT
+    };
+    let queries = Queries::new(store, Keccak256Hasher, limits, FetchAndSort);
     assert_eq!(
         queries
             .count(None, eq("color", blue()), Budget::Limited(u64::MAX))
@@ -510,17 +510,14 @@ fn a_limit_holds_up_to_the_page_size_of_its_queries() {
             ..request
         })
     };
-    assert_eq!(page(Some(3), 2).unwrap(), (keys[..2].to_vec(), Some(5)));
-    assert_eq!(page(Some(3), 3).unwrap(), (keys[..3].to_vec(), Some(5)));
-    assert_eq!(page(Some(10), 8).unwrap(), (keys.clone(), Some(5)));
-    // With no page size, any limit holds.
-    assert_eq!(page(None, 4).unwrap(), (keys[..4].to_vec(), Some(5)));
-    assert_eq!(page(None, u64::MAX).unwrap(), (keys.clone(), Some(5)));
+    assert_eq!(page(3, 2).unwrap(), (keys[..2].to_vec(), Some(5)));
+    assert_eq!(page(3, 3).unwrap(), (keys[..3].to_vec(), Some(5)));
+    assert_eq!(page(10, 8).unwrap(), (keys.clone(), Some(5)));
     // Past the page size, a limit fails, whatever the matches.
     for limit in [4, 10] {
         assert!(
             matches!(
-                page(Some(3), limit),
+                page(3, limit),
                 Err(QueryError::LimitExceeded {
                     limit: "query limit",
                     max: 3
@@ -530,13 +527,13 @@ fn a_limit_holds_up_to_the_page_size_of_its_queries() {
         );
     }
     // A limit of 0 never holds.
-    for max_query_limit in [None, Some(3)] {
+    for max_query_limit in [3, u32::MAX] {
         assert!(
             matches!(
                 page(max_query_limit, 0),
                 Err(QueryError::InvalidQuery { .. })
             ),
-            "{max_query_limit:?}"
+            "{max_query_limit}"
         );
     }
 }
@@ -547,9 +544,9 @@ fn an_offset_starts_the_page_of_its_queries() {
     let page = |max_query_limit, paging: fn(QueryRequest) -> QueryRequest| {
         blue_page(&store, max_query_limit, paging)
     };
-    // With no page size, the page holds every match past the offset.
+    // With the largest page size, the page holds every match past the offset.
     assert_eq!(
-        page(None, |request| QueryRequest {
+        page(u32::MAX, |request| QueryRequest {
             offset: Some(2),
             ..request
         })
@@ -558,7 +555,7 @@ fn an_offset_starts_the_page_of_its_queries() {
     );
     // With one, it holds up to the page size, or up to the limit.
     assert_eq!(
-        page(Some(3), |request| QueryRequest {
+        page(3, |request| QueryRequest {
             offset: Some(1),
             ..request
         })
@@ -566,7 +563,7 @@ fn an_offset_starts_the_page_of_its_queries() {
         (keys[1..4].to_vec(), Some(5))
     );
     assert_eq!(
-        page(Some(3), |request| QueryRequest {
+        page(3, |request| QueryRequest {
             offset: Some(4),
             ..request
         })
@@ -574,7 +571,7 @@ fn an_offset_starts_the_page_of_its_queries() {
         (keys[4..].to_vec(), Some(5))
     );
     assert_eq!(
-        page(Some(3), |request| QueryRequest {
+        page(3, |request| QueryRequest {
             offset: Some(1),
             limit: Some(2),
             ..request
@@ -583,7 +580,7 @@ fn an_offset_starts_the_page_of_its_queries() {
         (keys[1..3].to_vec(), Some(5))
     );
     assert_eq!(
-        page(Some(3), |request| QueryRequest {
+        page(3, |request| QueryRequest {
             offset: Some(5),
             ..request
         })

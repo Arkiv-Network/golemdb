@@ -78,7 +78,8 @@ pub use golemdb_cells::{
     marker,
 };
 pub use golemdb_query::{
-    Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryPage, SortKey, ValuesError,
+    Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryLimits, QueryPage, SortKey,
+    ValuesError,
 };
 pub use golemdb_record::{
     CreateEntry, PatchChange, PatchEntry, ReadTarget, Record, RecordKey, RecordLimits, RecordMeta,

@@ -211,7 +211,7 @@ mod tests {
     };
 
     fn plan(keys: &[SortKey]) -> SortPlan {
-        SortPlan::admit(keys, None)
+        SortPlan::admit(keys, u32::MAX)
             .expect("valid keys")
             .expect("a key at least")
     }

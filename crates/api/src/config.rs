@@ -7,6 +7,7 @@ use golemdb_index::IndexKey;
 use golemdb_merkle::HashAlgorithm;
 use golemdb_metering::{HostMeteringSchema, PricingConfig};
 use golemdb_pruning::PruningConfig;
+use golemdb_query::QueryLimits;
 use golemdb_record::RecordLimits;
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +136,10 @@ pub enum OpenMode {
 pub struct OpenConfig {
     pub genesis: Genesis,
     pub mode: OpenMode,
+    /// Caps on what one query may ask for. Opening rejects a
+    /// `max_query_depth` above [`QueryLimits::DEPTH_CEILING`] and a
+    /// `max_query_limit` of 0.
+    pub query_limits: QueryLimits,
     /// Local binary capabilities; names/versions, not persisted weight values.
     pub host_schemas: Vec<HostMeteringSchema>,
     /// Local immutable-file directory; does not affect genesis identity.
@@ -150,6 +155,7 @@ impl OpenConfig {
         Self {
             genesis,
             mode: OpenMode::CreateIfMissing,
+            query_limits: QueryLimits::DEFAULT,
             host_schemas: Vec::new(),
             immutable_data_directory: None,
             pruning: None,
@@ -158,6 +164,12 @@ impl OpenConfig {
 
     pub const fn with_mode(mut self, mode: OpenMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Admit queries under `query_limits`.
+    pub const fn with_query_limits(mut self, query_limits: QueryLimits) -> Self {
+        self.query_limits = query_limits;
         self
     }
 
@@ -175,5 +187,26 @@ impl OpenConfig {
     pub const fn with_pruning(mut self, pruning: PruningConfig) -> Self {
         self.pruning = Some(pruning);
         self
+    }
+
+    pub(crate) fn validate(&self, max_key: usize, max_value: usize) -> OpenResult<()> {
+        self.genesis.validate(max_key, max_value)?;
+        let QueryLimits {
+            max_query_depth,
+            max_query_limit,
+            ..
+        } = self.query_limits;
+        if max_query_depth > QueryLimits::DEPTH_CEILING {
+            return Err(OpenError::InvalidConfig(format!(
+                "max_query_depth {max_query_depth} is above the ceiling {}",
+                QueryLimits::DEPTH_CEILING
+            )));
+        }
+        if max_query_limit == 0 {
+            return Err(OpenError::InvalidConfig(
+                "max_query_limit must be positive".into(),
+            ));
+        }
+        Ok(())
     }
 }

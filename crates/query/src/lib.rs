@@ -66,5 +66,5 @@ pub use model::{
     ValuesError,
 };
 pub use posting_source::PostingSource;
-pub use queries::Queries;
+pub use queries::{Queries, QueryLimits};
 pub use sorting::{FetchAndSort, SortLevel, SortPlan, SortingStrategy, Window};
