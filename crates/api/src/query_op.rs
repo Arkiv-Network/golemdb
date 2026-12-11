@@ -50,7 +50,7 @@ impl QueryOp {
 
     /// Return at most `limit` records, the first in query order. The call
     /// rejects a limit of 0, and one above the `max_query_limit` of the
-    /// [`golemdb_query::Queries`] it runs on.
+    /// [`QueryLimits`](crate::QueryLimits) the database was opened with.
     pub fn limit(mut self, limit: u64) -> Self {
         self.request.limit = Some(limit);
         self

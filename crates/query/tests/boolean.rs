@@ -6,7 +6,7 @@ mod support;
 
 use std::{collections::BTreeMap, ops::Bound};
 
-use golemdb_api::{ApiError, CellType, Filter, RecordKey};
+use golemdb_api::{ApiError, CellType, Filter, QueryLimits, RecordKey};
 use golemdb_cells::CellValue;
 use golemdb_index::TermError;
 use proptest::prelude::*;
@@ -200,10 +200,6 @@ fn an_invalid_leaf_anywhere_is_an_error_not_an_empty_result() {
     assert_eq!(cause(test.keys(filter)), Some(TermError::InvalidName));
 }
 
-/// `Database`'s cap on `And` / `Or` nesting, hardcoded there until it is read
-/// from genesis.
-const MAX_QUERY_DEPTH: u32 = 64;
-
 /// `levels` `And` / `Or` levels over "aged 30", in the shape that takes the
 /// most stack per level: each `Or` nests its only child, each `And` its last.
 fn aged_30_nested(levels: u32) -> Filter {
@@ -220,22 +216,22 @@ fn aged_30_nested(levels: u32) -> Filter {
 fn a_filter_nests_up_to_the_depth_cap() {
     let test = people();
     // Admitted and evaluated at the cap, on a test thread's stack.
-    let at_the_cap = aged_30_nested(MAX_QUERY_DEPTH);
+    let at_the_cap = aged_30_nested(QueryLimits::DEPTH_CEILING);
     assert_eq!(test.keys(at_the_cap.clone()).unwrap(), [key(1), key(4)]);
     assert_eq!(test.count(at_the_cap).unwrap(), 2);
-    let over_the_cap = aged_30_nested(MAX_QUERY_DEPTH + 1);
+    let over_the_cap = aged_30_nested(QueryLimits::DEPTH_CEILING + 1);
     assert!(matches!(
         test.keys(over_the_cap.clone()),
         Err(ApiError::LimitExceeded {
             limit: "filter depth",
-            max: MAX_QUERY_DEPTH
+            max: QueryLimits::DEPTH_CEILING
         })
     ));
     assert!(matches!(
         test.count(over_the_cap),
         Err(ApiError::LimitExceeded {
             limit: "filter depth",
-            max: MAX_QUERY_DEPTH
+            max: QueryLimits::DEPTH_CEILING
         })
     ));
 }

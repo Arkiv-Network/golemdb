@@ -256,7 +256,7 @@ node (QR4, QR7).
 
 ### Caps
 
-Four genesis parameters in `#params`, each `u32`, fixed per deployment and readable with `get`:
+Four caps, each `u32`, set when opening the database (`OpenConfig::query_limits`):
 
 | Cap | Bounds | Proposed value | Code ceiling | Why the budget does not |
 | --- | --- | --- | --- | --- |
@@ -279,20 +279,17 @@ Why these values:
   on reth, whose response limit is 160 MiB by default; with bytes hex-encoded on the wire, a
   logical page of about 80 MiB already reaches it. The ceiling is twice that, since Arkiv nodes
   serve data rather than general-purpose traffic. A request's `max_bytes` asks for smaller pages.
-  **TODO (verify):** reth's current default for `--rpc.max-response-size`. Genesis validation
+  **TODO (verify):** reth's current default for `--rpc.max-response-size`. Opening
   checks that `#maxQueryBytes` is at least the largest possible record on the same byte basis
   (`#maxRecordCells` × the largest cell), so every record fits a page.
 - **`#maxSortKeys`:** queries sort by one or two keys, rarely three; a sort holds up to `N × S`
   values.
 
-They are genesis parameters, not node settings, because they decide whether a query is accepted,
-and Arkiv runs queries during block execution (its expiry purge), so every node must agree. They
-are fixed per chain: unlike the protocol limits a host keeps in the cost schedule, they cannot be
-changed after genesis.
+They are not genesis parameters: no stored state depends on them, so they may change between
+openings.
 
 **Policy within physics.** What depth is safe depends on the implementation, so the code defines a
-hard ceiling for each cap, versioned with the format, and genesis validation rejects a cap above
-it, as it already rejects limits that would not fit an MDBX key (design §4). There is no
+hard ceiling for each cap, and opening rejects a cap above it. There is no
 node-count cap: the size of a tree is paid for by admission's per-node charge and bounded by the
 request-size limit of metering's admission procedure.
 
@@ -342,6 +339,7 @@ Gaps against this proposal:
   argument. No receipt, no caps.
 - `QueryOp::from_filter` is to be renamed to `QueryOp::filter`.
 - `max_bytes` and `#maxQueryBytes` do not exist yet.
+- Only `#maxQueryDepth` has a code ceiling.
 
 **Steps:**
 
@@ -375,7 +373,6 @@ A first cut (MVP): `Eq`, `In`, `Range`, `And`, materialization, `limit` / `offse
 - `decisions_for_architect.md` and `CHANGES.md` D01: record the switch to a tree.
 - `decisions_for_architect.md` D09 item 9.13: replace the DNF caps (`#maxFilterGroups`,
   `#maxPredicatesPerGroup`) with `#maxQueryDepth`, `#maxQueryLimit`, `#maxQueryBytes`, `#maxSortKeys`.
-- `golemdb-design.md` §4 `#params` table: add the four caps.
 - `golemdb-metering.md` D6: charge set combinations per bitmap container.
 - `api-priorities.md`: add the query MVP to the 2-week scope.
 - Delete this file.

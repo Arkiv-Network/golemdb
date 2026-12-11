@@ -678,10 +678,10 @@ are never indexed, so filters never see them. A `Not` anywhere else, standalone,
 every live record: it reads the index's `#is_live` term first, and when that is empty, skips its
 child. Every child of an `And` after its first, and everything under it, reads only the index
 containers in the regions (blocks of 65 536 record IDs) the `And`'s running set occupies, skipping
-the rest of each posting list. A filter nests at most 64 `And` / `Or` / `Not` levels, a
-hardcoded cap until it is read from genesis; a deeper one returns `ApiError::LimitExceeded`. A query returns at most 100 records, the first matches in record ID
-order, a hardcoded page size until it is read from genesis; `total_matched` and `count` still
-count every match. `limit(n)` returns at most `n` records: a `limit` of 0 returns
+the rest of each posting list. A filter nests at most 64 `And` / `Or` / `Not` levels, which
+`OpenConfig::query_limits` can lower; a deeper one returns `ApiError::LimitExceeded`. A query
+returns at most 100 records by default, the first matches in record ID order; `total_matched`
+and `count` still count every match. `limit(n)` returns at most `n` records: a `limit` of 0 returns
 `ApiError::InvalidQuery`, and one above the page size `ApiError::LimitExceeded`, whose `max` is
 the page size. `offset(n)` starts the page past the first `n` matches, so the next page's
 offset is the previous one plus the records returned; an offset past the last match returns an
@@ -697,9 +697,9 @@ of its type.
 Queries read committed state only: `None` reads the head, and an explicit commit
 other than the head returns `ApiError::CommitUnavailable`. A sorted query orders its matches by
 each sort key in turn, records every key ties in ascending record ID order, and pages over that
-order. It sorts by at most 4 keys, a hardcoded cap until it is read from genesis; more return
-`ApiError::LimitExceeded`. Query budgets are accepted but not enforced. Cost
-receipts, generated keys, OCC, and transport serialization are deferred.
+order. It sorts by at most 4 keys by default; more return `ApiError::LimitExceeded`. Query
+budgets are accepted but not enforced. Cost receipts, generated keys, OCC, and transport
+serialization are deferred.
 
 Use scripted mocks for consumer error paths behind `Arc<dyn Api + Send + Sync>`. For tests, replace the storage opening with
 `Database::open_memory(&config.genesis)?` to get a fresh in-memory database. Arkiv can

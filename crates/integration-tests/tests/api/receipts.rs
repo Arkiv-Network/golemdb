@@ -419,7 +419,7 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
         ));
-        // More sort keys than `Database`'s cap of four.
+        // More sort keys than the default cap of four.
         let by_age_five_times = vec![SortKey::asc("age", marker::I32); 5];
         let over_cap = db.query(
             None,
@@ -506,7 +506,7 @@ fn limit_failures_retain_the_selected_head() {
         let zero = query(0);
         unchanged(&zero, Some(head));
         assert!(matches!(zero.result, Err(ApiError::InvalidQuery { .. })));
-        // Database currently caps a query's limit at its page size, 100.
+        // The default limits cap a query's limit at its page size, 100.
         let over = query(101);
         unchanged(&over, Some(head));
         assert!(matches!(

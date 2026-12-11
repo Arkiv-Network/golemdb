@@ -59,13 +59,11 @@ impl SortPlan {
     /// checked first; then [`QueryError::InvalidArgument`] for the first
     /// key whose name is not a valid cell name, as for a filter leaf's. A
     /// key's type is indexable by construction.
-    pub fn admit(keys: &[SortKey], max_sort_keys: Option<u32>) -> Result<Option<Self>> {
-        if let Some(max) = max_sort_keys
-            && keys.len() > max as usize
-        {
+    pub fn admit(keys: &[SortKey], max_sort_keys: u32) -> Result<Option<Self>> {
+        if keys.len() > max_sort_keys as usize {
             return Err(QueryError::LimitExceeded {
                 limit: "sort key count",
-                max,
+                max: max_sort_keys,
             });
         }
         let mut levels = keys.iter().map(SortLevel::admit);
@@ -194,8 +192,8 @@ mod tests {
 
     #[test]
     fn no_key_is_no_sort() {
-        assert!(matches!(SortPlan::admit(&[], None), Ok(None)));
-        assert!(matches!(SortPlan::admit(&[], Some(0)), Ok(None)));
+        assert!(matches!(SortPlan::admit(&[], u32::MAX), Ok(None)));
+        assert!(matches!(SortPlan::admit(&[], 0), Ok(None)));
     }
 
     #[test]
@@ -205,7 +203,7 @@ mod tests {
             SortKey::asc("name", Str),
             SortKey::desc("age", I32),
         ];
-        let plan = SortPlan::admit(&keys, None)
+        let plan = SortPlan::admit(&keys, u32::MAX)
             .expect("valid keys")
             .expect("three keys");
         let levels: Vec<_> = std::iter::once(plan.first())
@@ -245,7 +243,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(
-                        SortPlan::admit(&keys, None),
+                        SortPlan::admit(&keys, u32::MAX),
                         Err(QueryError::InvalidArgument {
                             field,
                             source: TermError::InvalidName,
@@ -264,14 +262,14 @@ mod tests {
             SortKey::desc("b", Str),
             SortKey::asc("c", I32),
         ];
-        for max_sort_keys in [None, Some(3), Some(4)] {
+        for max_sort_keys in [3, 4, u32::MAX] {
             assert!(
                 SortPlan::admit(&keys, max_sort_keys).is_ok(),
                 "{max_sort_keys:?}"
             );
         }
         assert!(matches!(
-            SortPlan::admit(&keys, Some(2)),
+            SortPlan::admit(&keys, 2),
             Err(QueryError::LimitExceeded {
                 limit: "sort key count",
                 max: 2
@@ -280,7 +278,7 @@ mod tests {
         // The count is checked before the names.
         let bad_names = [SortKey::asc("1bad", U32), SortKey::asc("2bad", U32)];
         assert!(matches!(
-            SortPlan::admit(&bad_names, Some(1)),
+            SortPlan::admit(&bad_names, 1),
             Err(QueryError::LimitExceeded { .. })
         ));
     }
@@ -352,7 +350,7 @@ mod tests {
         keys: &[SortKey],
         window: Window,
     ) -> Vec<u64> {
-        let sort = SortPlan::admit(keys, None)
+        let sort = SortPlan::admit(keys, u32::MAX)
             .expect("valid keys")
             .expect("a key at least");
         strategy

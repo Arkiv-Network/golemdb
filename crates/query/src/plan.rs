@@ -53,16 +53,16 @@ impl Plan {
     /// Admission, depth-first and children left to right, so the first error
     /// in the written order is the one reported. Fails with
     /// [`QueryError::LimitExceeded`] on a node more than `max_depth` `And` /
-    /// `Or` / `Not` levels deep (a leaf adds no level; `None` sets no cap),
-    /// with [`QueryError::InvalidQuery`] on an `And` or `Or` with no child,
-    /// and with [`QueryError::InvalidArgument`] on a leaf with a bad field
+    /// `Or` / `Not` levels deep (a leaf adds no level), with
+    /// [`QueryError::InvalidQuery`] on an `And` or `Or` with no child, and
+    /// with [`QueryError::InvalidArgument`] on a leaf with a bad field
     /// name or a value no attribute can hold, such as a `str` with `0x00`.
     /// A `Not` after an `And`'s first child is [`AndChild::Not`], against
     /// the running set; any other is [`Plan::Not`], against the live set.
     /// A leaf that admits no value is [`Plan::Empty`]. `Eq` values, `In`
     /// values, `Range` bounds and `Exists` types are of one indexable type
     /// by construction.
-    pub(crate) fn admit(filter: &Filter, max_depth: Option<u32>) -> Result<Self> {
+    pub(crate) fn admit(filter: &Filter, max_depth: u32) -> Result<Self> {
         Admission { max_depth }.plan(filter, 0)
     }
 }
@@ -71,7 +71,7 @@ impl Plan {
 /// recurse once per `And` / `Or` / `Not` level, so the cap bounds their
 /// stack too: a node over it fails before admission goes any deeper.
 struct Admission {
-    max_depth: Option<u32>,
+    max_depth: u32,
 }
 
 impl Admission {
@@ -165,13 +165,13 @@ impl Admission {
     /// the cap, the node fails as [`QueryError::LimitExceeded`].
     fn level(&self, depth: u32) -> Result<u32> {
         let depth = depth + 1;
-        match self.max_depth.filter(|&max| depth > max) {
-            Some(max) => Err(QueryError::LimitExceeded {
+        if depth > self.max_depth {
+            return Err(QueryError::LimitExceeded {
                 limit: "filter depth",
-                max,
-            }),
-            None => Ok(depth),
+                max: self.max_depth,
+            });
         }
+        Ok(depth)
     }
 }
 
@@ -247,9 +247,9 @@ mod tests {
     use super::*;
     use crate::EqValue;
 
-    /// Admission with no depth cap; the depth tests set one.
+    /// Admission with no effective depth cap; the depth tests set one.
     fn admit(filter: &Filter) -> Result<Plan> {
-        Plan::admit(filter, None)
+        Plan::admit(filter, u32::MAX)
     }
 
     #[test]
@@ -839,12 +839,12 @@ mod tests {
         for cap in [1, 2, 3, 64] {
             let at_the_cap = nested(cap);
             assert_eq!(
-                Plan::admit(&at_the_cap, Some(cap)).expect("nests within the cap"),
+                Plan::admit(&at_the_cap, cap).expect("nests within the cap"),
                 plan_of(&at_the_cap),
                 "{cap}"
             );
             assert!(
-                over_the_cap(&Plan::admit(&nested(cap + 1), Some(cap)), cap),
+                over_the_cap(&Plan::admit(&nested(cap + 1), cap), cap),
                 "{cap}"
             );
         }
@@ -854,24 +854,18 @@ mod tests {
     fn depth_counts_the_levels_of_the_longest_path() {
         // A leaf adds no level: it is admitted under a cap of 0, a node is not.
         let leaf = eq_u32(b"a", 1);
-        Plan::admit(&leaf, Some(0)).expect("a leaf has no depth");
-        assert!(over_the_cap(
-            &Plan::admit(&Filter::Or(vec![leaf]), Some(0)),
-            0
-        ));
+        Plan::admit(&leaf, 0).expect("a leaf has no depth");
+        assert!(over_the_cap(&Plan::admit(&Filter::Or(vec![leaf]), 0), 0));
         // Siblings add no level, however many.
         let wide = Filter::Or((0..1000).map(|n| eq_u32(b"a", n)).collect());
-        Plan::admit(&wide, Some(1)).expect("one level");
+        Plan::admit(&wide, 1).expect("one level");
         // The deepest child sets the depth, wherever it is written.
         for uneven in [
             Filter::And(vec![nested(3), eq_u32(b"b", 1), nested(1)]),
             Filter::Or(vec![nested(1), nested(3)]),
         ] {
-            Plan::admit(&uneven, Some(4)).expect("four levels");
-            assert!(
-                over_the_cap(&Plan::admit(&uneven, Some(3)), 3),
-                "{uneven:?}"
-            );
+            Plan::admit(&uneven, 4).expect("four levels");
+            assert!(over_the_cap(&Plan::admit(&uneven, 3), 3), "{uneven:?}");
         }
     }
 
@@ -879,19 +873,14 @@ mod tests {
     fn a_not_is_a_level_of_its_own() {
         let (a, b) = (eq_u32(b"a", 1), eq_u32(b"b", 2));
         let filter = Filter::And(vec![a.clone(), not(b.clone())]);
-        Plan::admit(&filter, Some(2)).expect("two levels");
-        assert!(over_the_cap(&Plan::admit(&filter, Some(1)), 1));
+        Plan::admit(&filter, 2).expect("two levels");
+        assert!(over_the_cap(&Plan::admit(&filter, 1), 1));
         // A standalone `Not` is one too, over the cap or not.
-        Plan::admit(&not(b.clone()), Some(1)).expect("one level");
-        assert!(over_the_cap(&Plan::admit(&not(b.clone()), Some(0)), 0));
+        Plan::admit(&not(b.clone()), 1).expect("one level");
+        assert!(over_the_cap(&Plan::admit(&not(b.clone()), 0), 0));
         let filter = Filter::Or(vec![not(not(b))]);
-        Plan::admit(&filter, Some(3)).expect("three levels");
-        assert!(over_the_cap(&Plan::admit(&filter, Some(2)), 2));
-    }
-
-    #[test]
-    fn with_no_cap_the_depth_is_not_checked() {
-        Plan::admit(&nested(100), None).expect("no cap");
+        Plan::admit(&filter, 3).expect("three levels");
+        assert!(over_the_cap(&Plan::admit(&filter, 2), 2));
     }
 
     #[test]
@@ -901,15 +890,15 @@ mod tests {
         // Whichever error is written first is the one reported.
         let filter = Filter::And(vec![bad_name.clone(), too_deep.clone()]);
         assert!(matches!(
-            Plan::admit(&filter, Some(2)),
+            Plan::admit(&filter, 2),
             Err(QueryError::InvalidArgument { .. })
         ));
         let filter = Filter::And(vec![too_deep, bad_name]);
-        assert!(over_the_cap(&Plan::admit(&filter, Some(2)), 2));
+        assert!(over_the_cap(&Plan::admit(&filter, 2), 2));
         // A node over the cap fails before its children are looked at, so
         // before it is found to have none.
         let filter = Filter::And(vec![Filter::Or(vec![])]);
-        assert!(over_the_cap(&Plan::admit(&filter, Some(1)), 1));
+        assert!(over_the_cap(&Plan::admit(&filter, 1), 1));
     }
 
     #[test]
@@ -917,6 +906,6 @@ mod tests {
         // Admitted in full, 5,000 levels would overflow a test thread's stack
         // in either build; under a cap, admission goes one level past it.
         let deep = nested(5_000);
-        assert!(over_the_cap(&Plan::admit(&deep, Some(64)), 64));
+        assert!(over_the_cap(&Plan::admit(&deep, 64), 64));
     }
 }
