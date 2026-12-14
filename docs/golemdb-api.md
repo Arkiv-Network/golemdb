@@ -561,7 +561,7 @@ Every call checks in three stages, as metering D2 specifies; the first failure i
 | Stage | Checks | Cost |
 | --- | --- | --- |
 | 1. Handle | writes and branch reads: the branch handle is valid and, for writes, not sealed. Reads of `Head` or a commit select their snapshot instead | 0 |
-| 2. Admission | builder errors, reserved keys, key mode, genesis limits; no record state is read | admission |
+| 2. Admission | reserved keys, key mode, then per entry genesis limits and builder errors; no record state is read | admission |
 | 3. Record state | the binding, then `#meta`, cells and index terms; caps, once added | state reads |
 
 So a bad operation on a dead branch reports `HandleInvalid` and costs nothing. Both the experiment
@@ -577,11 +577,10 @@ is written:
 
 1. Handle: unknown or consumed handle, or stale origin → `HandleInvalid`; sealed → `Sealed`.
 2. Admission:
-   1. builder error → `InvalidArgument`;
-   2. caller-assigned key equal to a reserved key → `Reserved`;
-   3. key mode → `KeyModeMismatch`;
-   4. each name against `#maxCellNameLen` and each `str` / `bytes` value against its limit, in
-      name order → `InvalidArgument`.
+   1. caller-assigned key equal to a reserved key → `Reserved`;
+   2. key mode → `KeyModeMismatch`;
+   3. each entry, in the caller's order: its name against `#maxCellNameLen` and its `str` /
+      `bytes` value against its limit, then builder errors → `InvalidArgument`.
 3. Record state:
    1. allocate the ID from `#nextRecordID`; derive the key in generated mode;
    2. key already bound → `AlreadyExists` in caller-assigned mode; corrupt state in generated
@@ -620,8 +619,8 @@ read reports corrupt state.
 Order of checks ([three stages](#order-of-checks)):
 
 1. Handle → `HandleInvalid` / `Sealed`.
-2. Admission: builder error → `InvalidArgument`; reserved key → `Reserved`; names and values
-   against the limits → `InvalidArgument`.
+2. Admission: reserved key → `Reserved`; then each entry, in the caller's order: its name and
+   value against the limits, then builder errors → `InvalidArgument`.
 3. Record state: key not bound → `NotFound`; then `#meta` and each named cell, in name order,
    as below.
 
