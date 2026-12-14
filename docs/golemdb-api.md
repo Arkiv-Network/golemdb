@@ -20,7 +20,6 @@ Related documents:
 - [golemdb-design.md](golemdb-design.md): data model, reserved records, commitment, branches.
   Cited as _design §n_.
 - [golemdb-metering.md](golemdb-metering.md): costs, budgets, receipts. Cited as _metering Dn_.
-  Metering is not implemented: every cost is 0 and budgets are not enforced.
 
 ## Contents
 
@@ -294,8 +293,8 @@ Initialization writes, in one store transaction:
 3. **The cell trie** over those cells. `head = (0, StateRoot, IndexRoot)` with
    `IndexRoot = H("")`, the empty root, since no genesis cell is indexed.
 
-`#roots` and `#rootIndex` hold only their identity cells. The two metering records hold only
-their identities and bindings.
+`#roots` and `#rootIndex` hold only their identity cells. The two metering records hold their
+identities and bindings, and model 1 with its weights.
 
 **Genesis identity:**
 
@@ -460,8 +459,8 @@ ASCII, zero-padded to 32 bytes. The implemented catalogue:
 | 2 | `#roots` | one cell per earlier commit: name = `commitNr` (`u64` BE), value = `StateRoot ‖ IndexRoot` (64-byte `bytes` field), written lag-one by each commit |
 | 3 | `#recordKeys` | bindings: name = raw record key, value = record ID (`u64`) |
 | 4 | `#rootIndex` | identity only |
-| 32 | `@meteringModel` | identity only |
-| 33 | `@modelWeight` | identity only |
+| 32 | `@meteringModel` | one cell per model version: its activation commit and code versions (metering D9) |
+| 33 | `@modelWeight` | one `u64` per model version and weight name (metering D9) |
 
 `create`, `patch` and `delete` on a reserved key return `Reserved`. `get` works on reserved
 records like on any other; a full read returns all their cells.
@@ -664,7 +663,9 @@ pub struct Metered<T> { pub result: Result<T, ApiError>, pub receipt: Receipt }
 // into_result() drops the receipt.
 
 #[non_exhaustive]
-pub struct Receipt { pub cost: u64, pub priced_at: Option<CommitId>, pub details: Details }
+pub struct Receipt {
+    pub cost: u64, pub priced_at: Option<CommitId>, pub details: Details, pub ledger: Ledger,
+}
 
 #[non_exhaustive]
 pub struct Details {
@@ -677,7 +678,8 @@ pub struct Details {
 
 Rust's `?` works only on `Result`, so callers write `.into_result()?` or `.result?`.
 
-**`cost`** is always 0 until metering is implemented.
+**`cost`** is the call's charge as the metering spec defines it; **`ledger`** counts the
+charged units per weight name, and `cost` is their weighted sum.
 
 **`priced_at`** is the commit whose cost schedule prices the call:
 
@@ -707,13 +709,11 @@ System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted:
 
 Sizes are as for `#meta`. Effects, not requests: a no-op counts nothing. Failed calls and
 reads report all zeros. Details are always present; metering R9 allows a transport to make
-them opt-in. "Index terms created" is not reported yet: it needs the index-term reads that
-come with metering (metering D2 step 4).
+them opt-in. "Index terms created" is not reported yet.
 
-**Budget.** `feature/golem-db-api`'s `RecordOp` has no budget yet; it becomes a constructor
-argument ([Explicit budgets](#agreed-changes-not-yet-implemented)), not enforced at first. `OutOfBudget`
-exists and is never returned yet; when it is, the amount spent is the receipt's `cost`, and the
-error carries `required` ([Agreed changes](#agreed-changes-not-yet-implemented)).
+**Budget.** Every `RecordOp` takes its budget as a constructor argument, and the call enforces
+it: a call its budget cannot cover fails with `OutOfBudget { required }`, and the amount spent is
+the receipt's `cost`.
 
 ---
 
@@ -824,7 +824,7 @@ internal failures keep their causes as sources.
 | `CellNotFound { name }` (agreed) | a patch's `set` names a cell the record does not have |
 | `AlreadyExists` | a caller-assigned create names a bound key |
 | `KeyModeMismatch` | a create's key does not match the key mode |
-| `OutOfBudget { required: Option<u64> }` (agreed shape) | the call's budget cannot cover its next step or its total; not returned yet |
+| `OutOfBudget { required: Option<u64> }` (agreed shape) | the call's budget cannot cover its next step or its total |
 | `Reserved` | create, patch or delete addresses a reserved key |
 | `InvalidArgument { message, source }` | a builder problem, a name or value over a genesis limit, or a query `str` operand containing `0x00` |
 | `HandleInvalid` | an unknown, consumed or stale branch handle, on any call including `commit` |
@@ -929,7 +929,8 @@ receipt states what they cost. Today `OutOfBudget` is a variant without fields.
 Neither the experiment nor `feature/golem-db-api` builds the following yet. The subsections below
 carry over the previous spec's contracts for them; their Rust signatures are not pinned.
 
-- Metering: real costs, budget enforcement, the cost ledger, the metering admin API.
+- Metering: budget enforcement and charges for `query` and `count`; the admin writes
+  `install_model` and `set_weight`.
 - History and change-sets: historical `get`, `begin(at?)`, `rewind`.
 - `branch_hash`, `roots(at?)`, `params()`.
 - `query` and `count`.
