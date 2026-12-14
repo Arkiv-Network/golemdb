@@ -40,14 +40,14 @@ fn exceeded(db: &Database, op: QueryOp) -> (&'static str, u32) {
 }
 
 #[test]
-fn open_config_query_limits_cap_queries() {
+fn query_limits_cap_a_query_and_a_count() {
     let limits = QueryLimits {
         max_query_depth: 2,
         max_query_limit: 3,
         max_sort_keys: 1,
     };
-    let db = Database::from_store(MemoryStore::new(), &config().with_query_limits(limits)).unwrap();
-    let query = |filter| QueryOp::from_filter(filter, BUDGET);
+    let db = Database::from_store(MemoryStore::new(), &config()).unwrap();
+    let query = |filter| QueryOp::from_filter(filter, BUDGET).query_limits(limits);
 
     assert!(db.query(None, query(nested(2)).limit(3)).result.is_ok());
     let by_age = SortKey::asc("age", marker::I32);
@@ -59,41 +59,31 @@ fn open_config_query_limits_cap_queries() {
 
     assert_eq!(exceeded(&db, query(nested(3))), ("filter depth", 2));
     assert_eq!(exceeded(&db, query(red()).limit(4)), ("query limit", 3));
+    let default = QueryOp::from_filter(red(), BUDGET).limit(4);
+    assert!(db.query(None, default).result.is_ok());
     let two_keys = query(red()).sort([by_age, SortKey::asc("color", marker::Str)]);
     assert_eq!(exceeded(&db, two_keys), ("sort key count", 1));
+
+    let count = |filter| CountOp::filter(filter, BUDGET).query_limits(limits);
+    assert!(db.count(None, count(nested(2))).result.is_ok());
+    assert!(matches!(
+        db.count(None, count(nested(3))).result,
+        Err(ApiError::LimitExceeded {
+            limit: "filter depth",
+            max: 2
+        })
+    ));
 }
 
 #[test]
-fn query_limits_may_change_between_openings() {
-    let store = MemoryStore::new();
-    let query = || QueryOp::from_filter(red(), BUDGET).limit(4);
-    let db = Database::from_store(store.clone(), &config()).unwrap();
-    assert!(db.query(None, query()).result.is_ok());
-    drop(db);
-
+fn a_depth_cap_above_the_ceiling_holds_as_the_ceiling() {
+    let db = Database::from_store(MemoryStore::new(), &config()).unwrap();
     let limits = QueryLimits {
-        max_query_limit: 3,
+        max_query_depth: u32::MAX,
         ..QueryLimits::DEFAULT
     };
-    let reopened = Database::from_store(store, &config().with_query_limits(limits)).unwrap();
-    assert_eq!(exceeded(&reopened, query()), ("query limit", 3));
-}
-
-#[test]
-fn opening_rejects_a_depth_above_the_ceiling_or_a_query_limit_of_zero() {
-    let deep = QueryLimits {
-        max_query_depth: QueryLimits::DEPTH_CEILING + 1,
-        ..QueryLimits::DEFAULT
-    };
-    let empty = QueryLimits {
-        max_query_limit: 0,
-        ..QueryLimits::DEFAULT
-    };
-    for limits in [deep, empty] {
-        let opened = Database::from_store(MemoryStore::new(), &config().with_query_limits(limits));
-        assert!(
-            matches!(opened, Err(OpenError::InvalidConfig(_))),
-            "{limits:?}"
-        );
-    }
+    let query = |depth| QueryOp::from_filter(nested(depth), BUDGET).query_limits(limits);
+    let ceiling = QueryLimits::DEPTH_CEILING;
+    assert!(db.query(None, query(ceiling)).result.is_ok());
+    assert_eq!(exceeded(&db, query(ceiling + 1)), ("filter depth", ceiling));
 }

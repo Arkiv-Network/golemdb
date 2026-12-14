@@ -10,9 +10,9 @@ use super::{Bounds, EqValue, ExistsType, InValues};
 /// the execution plan: nodes are evaluated depth-first, children left to
 /// right, so a condition shared by several branches is written, and read,
 /// once: `(a ∨ b) ∧ c` reads `c` a single time. How deep the tree nests is
-/// capped by the `max_query_depth` of the [`Queries`](crate::Queries) it
-/// runs on: a node more `And` / `Or` / `Not` levels deep fails as
-/// `LimitExceeded` at admission.
+/// capped by the `max_query_depth` of the call's
+/// [`QueryLimits`](crate::QueryLimits): a node more `And` / `Or` / `Not`
+/// levels deep fails as `LimitExceeded` at admission.
 ///
 /// Leaves are typed by their values, the same `CellValue`s records are
 /// written with: a cell of another type under the same name is treated as

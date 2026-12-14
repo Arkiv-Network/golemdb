@@ -109,10 +109,10 @@ pub trait Api {
     /// sort keys, ties and an unsorted query in record ID order, projected as
     /// `get` projects. A page skips the operation's offset, then holds the
     /// next matches in that order, up to the operation's limit, or with no
-    /// limit up to the implementation's page size; `total_matched` counts
+    /// limit up to the operation's `max_query_limit`; `total_matched` counts
     /// every match. An offset past the last match gives an empty page. A
-    /// limit of 0 returns InvalidQuery; one above the page size, or more sort
-    /// keys than the implementation's cap, LimitExceeded, naming the cap.
+    /// limit of 0 returns InvalidQuery; one above `max_query_limit`, or more
+    /// sort keys than `max_sort_keys`, LimitExceeded, naming the cap.
     /// Matching and materialization share one snapshot. `commit` names the
     /// commit to read, `None` the head; explicit non-head commits are not yet
     /// supported.

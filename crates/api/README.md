@@ -678,8 +678,8 @@ are never indexed, so filters never see them. A `Not` anywhere else, standalone,
 every live record: it reads the index's `#is_live` term first, and when that is empty, skips its
 child. Every child of an `And` after its first, and everything under it, reads only the index
 containers in the regions (blocks of 65 536 record IDs) the `And`'s running set occupies, skipping
-the rest of each posting list. A filter nests at most 64 `And` / `Or` / `Not` levels, which
-`OpenConfig::query_limits` can lower; a deeper one returns `ApiError::LimitExceeded`. A query
+the rest of each posting list. A filter nests at most 64 `And` / `Or` / `Not` levels, which a
+call's `QueryLimits` can lower; a deeper one returns `ApiError::LimitExceeded`. A query
 returns at most 100 records by default, the first matches in record ID order; `total_matched`
 and `count` still count every match. `limit(n)` returns at most `n` records: a `limit` of 0 returns
 `ApiError::InvalidQuery`, and one above the page size `ApiError::LimitExceeded`, whose `max` is

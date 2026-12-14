@@ -256,7 +256,7 @@ node (QR4, QR7).
 
 ### Caps
 
-Four caps, each `u32`, set when opening the database (`OpenConfig::query_limits`):
+Four caps, each `u32`, set per call (`QueryOp::query_limits`, `CountOp::query_limits`):
 
 | Cap | Bounds | Proposed value | Code ceiling | Why the budget does not |
 | --- | --- | --- | --- | --- |
@@ -279,17 +279,16 @@ Why these values:
   on reth, whose response limit is 160 MiB by default; with bytes hex-encoded on the wire, a
   logical page of about 80 MiB already reaches it. The ceiling is twice that, since Arkiv nodes
   serve data rather than general-purpose traffic. A request's `max_bytes` asks for smaller pages.
-  **TODO (verify):** reth's current default for `--rpc.max-response-size`. Opening
+  **TODO (verify):** reth's current default for `--rpc.max-response-size`. Admission
   checks that `#maxQueryBytes` is at least the largest possible record on the same byte basis
   (`#maxRecordCells` × the largest cell), so every record fits a page.
 - **`#maxSortKeys`:** queries sort by one or two keys, rarely three; a sort holds up to `N × S`
   values.
 
-They are not genesis parameters: no stored state depends on them, so they may change between
-openings.
+They are not genesis parameters: no stored state depends on them, so each call may set its own.
 
 **Policy within physics.** What depth is safe depends on the implementation, so the code defines a
-hard ceiling for each cap, and opening rejects a cap above it. There is no
+hard ceiling for each cap, and a cap above it holds as the ceiling. There is no
 node-count cap: the size of a tree is paid for by admission's per-node charge and bounded by the
 request-size limit of metering's admission procedure.
 

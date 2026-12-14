@@ -7,7 +7,7 @@ use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot};
 use golemdb_pruning::PruningConfig;
-use golemdb_query::{FetchAndSort, Queries, QueryLimits};
+use golemdb_query::{FetchAndSort, Queries};
 use golemdb_record::{Records, WritePricing};
 use golemdb_storage::Store;
 
@@ -100,7 +100,6 @@ impl Database {
     ) -> OpenResult<Self> {
         let genesis = opened.genesis().clone();
         let info = *opened.info();
-        let query_limits = opened.query_limits();
         let pruning = opened.pruning();
         let (store, pricing_provider) = opened.into_parts();
         let immutable_data = genesis
@@ -124,7 +123,6 @@ impl Database {
                 Keccak256Hasher,
                 immutable_data,
                 pricing,
-                query_limits,
                 pruning,
             )?),
             HashAlgorithm::Blake3 => Arc::new(Inner::new(
@@ -132,7 +130,6 @@ impl Database {
                 Blake3Hasher,
                 immutable_data,
                 pricing,
-                query_limits,
                 pruning,
             )?),
         };
@@ -256,7 +253,6 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
         hasher: H,
         immutable_data: Option<ImmutableDataStorage>,
         pricing: WritePricing,
-        query_limits: QueryLimits,
         pruning: Option<PruningConfig>,
     ) -> OpenResult<Self> {
         let immutable_reader = immutable_data.as_ref().map(ImmutableDataStorage::reader);
@@ -266,7 +262,7 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
         let records = Records::new(branches.clone(), pricing);
         // Every node of a deployment must sort the same way, since the
         // strategy decides what a sorted query reads, and so its cost.
-        let queries = Queries::new(store.clone(), hasher, query_limits, FetchAndSort);
+        let queries = Queries::new(store.clone(), hasher, FetchAndSort);
         Ok(Self {
             store,
             immutable_reader,
@@ -321,12 +317,16 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
             .into()
     }
     fn query(&self, commit: Option<CommitId>, operation: QueryOp) -> Metered<QueryPage> {
-        let (request, budget) = operation.into_parts();
-        self.queries.query_report(commit, request, budget).into()
+        let (request, limits, budget) = operation.into_parts();
+        self.queries
+            .query_report(commit, request, limits, budget)
+            .into()
     }
     fn count(&self, commit: Option<CommitId>, operation: CountOp) -> Metered<u64> {
-        let (filter, budget) = operation.into_parts();
-        self.queries.count_report(commit, filter, budget).into()
+        let (filter, limits, budget) = operation.into_parts();
+        self.queries
+            .count_report(commit, filter, limits, budget)
+            .into()
     }
     fn metering_model(&self, commit_id: Option<CommitId>) -> Result<MeteringModelInfo> {
         let snapshot = self.pricing_snapshot(commit_id)?;

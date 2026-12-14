@@ -452,8 +452,8 @@ fn five_blue_records() -> (MemoryStore, Vec<RecordKey>) {
     (store, keys)
 }
 
-/// The page of blue records `paging` asks for, from queries over `store`
-/// built with `max_query_limit`.
+/// The page of blue records `paging` asks for, queried over `store` with
+/// `max_query_limit`.
 fn blue_page(
     store: &MemoryStore,
     max_query_limit: u32,
@@ -463,7 +463,7 @@ fn blue_page(
         max_query_limit,
         ..QueryLimits::DEFAULT
     };
-    let queries = Queries::new(store.clone(), Keccak256Hasher, limits, FetchAndSort);
+    let queries = Queries::new(store.clone(), Keccak256Hasher, FetchAndSort);
     let request = QueryRequest {
         filter: eq("color", blue()),
         sort: vec![],
@@ -473,12 +473,12 @@ fn blue_page(
         with_total: true,
     };
     queries
-        .query(None, paging(request), Budget::Limited(u64::MAX))
+        .query(None, paging(request), limits, Budget::Limited(u64::MAX))
         .map(keys_and_total)
 }
 
 #[test]
-fn the_page_size_is_set_when_queries_are_built() {
+fn the_page_size_is_set_by_each_query() {
     let (store, keys) = five_blue_records();
     let page = |max_query_limit| blue_page(&store, max_query_limit, |op| op).unwrap();
     // With the largest cap, every match.
@@ -492,10 +492,10 @@ fn the_page_size_is_set_when_queries_are_built() {
         max_query_limit: 1,
         ..QueryLimits::DEFAULT
     };
-    let queries = Queries::new(store, Keccak256Hasher, limits, FetchAndSort);
+    let queries = Queries::new(store, Keccak256Hasher, FetchAndSort);
     assert_eq!(
         queries
-            .count(None, eq("color", blue()), Budget::Limited(u64::MAX))
+            .count(None, eq("color", blue()), limits, Budget::Limited(u64::MAX))
             .unwrap(),
         5
     );

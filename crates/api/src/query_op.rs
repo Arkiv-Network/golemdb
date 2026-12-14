@@ -6,13 +6,14 @@
 
 use golemdb_query::QueryRequest;
 
-use crate::{Budget, CellName, Filter, SortKey};
+use crate::{Budget, CellName, Filter, QueryLimits, SortKey};
 
 /// A filtered, optionally sorted and projected, paged read with an explicit budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct QueryOp {
     request: QueryRequest,
+    limits: QueryLimits,
     budget: Budget,
 }
 
@@ -27,6 +28,7 @@ impl QueryOp {
                 offset: None,
                 with_total: false,
             },
+            limits: QueryLimits::DEFAULT,
             budget,
         }
     }
@@ -50,7 +52,7 @@ impl QueryOp {
 
     /// Return at most `limit` records, the first in query order. The call
     /// rejects a limit of 0, and one above the `max_query_limit` of the
-    /// [`QueryLimits`](crate::QueryLimits) the database was opened with.
+    /// query's [`QueryLimits`].
     pub fn limit(mut self, limit: u64) -> Self {
         self.request.limit = Some(limit);
         self
@@ -70,6 +72,12 @@ impl QueryOp {
         self
     }
 
+    /// Admit the query under `limits` instead of [`QueryLimits::DEFAULT`].
+    pub fn query_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
         self
@@ -85,8 +93,8 @@ impl QueryOp {
         self.budget
     }
 
-    pub(crate) fn into_parts(self) -> (QueryRequest, Budget) {
-        (self.request, self.budget)
+    pub(crate) fn into_parts(self) -> (QueryRequest, QueryLimits, Budget) {
+        (self.request, self.limits, self.budget)
     }
 }
 
@@ -95,13 +103,25 @@ impl QueryOp {
 #[must_use]
 pub struct CountOp {
     filter: Filter,
+    limits: QueryLimits,
     /// Explicit budget, stored but not enforced yet.
     budget: Budget,
 }
 
 impl CountOp {
     pub fn filter(filter: Filter, budget: Budget) -> Self {
-        Self { filter, budget }
+        Self {
+            filter,
+            limits: QueryLimits::DEFAULT,
+            budget,
+        }
+    }
+
+    /// Admit the count under `limits` instead of [`QueryLimits::DEFAULT`];
+    /// only `max_query_depth` applies.
+    pub fn query_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn budget(mut self, budget: Budget) -> Self {
@@ -119,8 +139,8 @@ impl CountOp {
         self.budget
     }
 
-    pub(crate) fn into_parts(self) -> (Filter, Budget) {
-        (self.filter, self.budget)
+    pub(crate) fn into_parts(self) -> (Filter, QueryLimits, Budget) {
+        (self.filter, self.limits, self.budget)
     }
 }
 
@@ -158,6 +178,7 @@ mod tests {
                     offset: None,
                     with_total: false,
                 },
+                limits: QueryLimits::DEFAULT,
                 budget: Budget::Limited(u64::MAX),
             }
         );
@@ -166,12 +187,17 @@ mod tests {
     #[test]
     fn every_step_sets_its_field() {
         let price = SortKey::asc("price", U64);
+        let limits = QueryLimits {
+            max_query_limit: 50,
+            ..QueryLimits::DEFAULT
+        };
         let op = QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX))
             .sort([price.clone()])
             .only(["owner", "status"])
             .limit(50)
             .offset(10)
             .with_total()
+            .query_limits(limits)
             .budget(Budget::Limited(1_000));
         assert_eq!(
             op.into_parts(),
@@ -184,6 +210,7 @@ mod tests {
                     offset: Some(10),
                     with_total: true,
                 },
+                limits,
                 Budget::Limited(1_000),
             )
         );
@@ -223,9 +250,15 @@ mod tests {
         let op = CountOp::filter(color_is_blue(), Budget::Limited(u64::MAX));
         assert_eq!(op.predicate(), &color_is_blue());
         assert_eq!(op.requested_budget(), Budget::Limited(u64::MAX));
+        let limits = QueryLimits {
+            max_query_depth: 1,
+            ..QueryLimits::DEFAULT
+        };
         assert_eq!(
-            op.budget(Budget::Limited(7)).into_parts(),
-            (color_is_blue(), Budget::Limited(7))
+            op.query_limits(limits)
+                .budget(Budget::Limited(7))
+                .into_parts(),
+            (color_is_blue(), limits, Budget::Limited(7))
         );
     }
 }
