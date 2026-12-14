@@ -3,8 +3,8 @@
 The Rust interface GolemDB presents to the layer above it (crate `golemdb-api`): **what a caller
 can say and what comes back.** Its shape was worked out in an experimental implementation on
 branch `matthiaszimmermann/feat/record-ops` (revision `cb323d8`), and the sections up to
-[Errors](#errors) are precise enough to reproduce that experiment: signatures, rules, check order,
-encodings and errors. [Specified, not yet implemented](#specified-not-yet-implemented) covers what
+[Errors](#errors) pin its signatures, rules, check order, encodings and errors, including the
+agreed changes made since. [Specified, not yet implemented](#specified-not-yet-implemented) covers what
 neither implementation builds yet, such as queries, proofs and the metering admin API.
 
 The implementation that counts is `feature/golem-db-api`. It matches this spec in its lower layers
@@ -20,7 +20,6 @@ Related documents:
 - [golemdb-design.md](golemdb-design.md): data model, reserved records, commitment, branches.
   Cited as _design §n_.
 - [golemdb-metering.md](golemdb-metering.md): costs, budgets, receipts. Cited as _metering Dn_.
-  Metering is not implemented: every cost is 0 and budgets are not enforced.
 
 ## Contents
 
@@ -86,7 +85,7 @@ see it, reserved names, internal rows, trusted code, and MDBX itself; each now h
 | `internals` feature: `open_store`, `OpenedStore` | the lower opening layer | Public only on request, so ordinary consumers see one way to open a database. |
 | `RecordKeys`: `CallerAssigned`, `Generated { seed }` | the key mode, in `Genesis::record_keys` | Says who makes the key. `Generated` replaces the spec's `EngineAssigned` and matches what the README already called generated keys. |
 | `RecordOp<op::Create \| Patch \| Get \| Delete>` | one operation on one record | One builder for all four calls; the operation marker decides which methods exist. The markers live in `op` so that generic names like `Get` stay out of the crate root. Replaced `RecordInput`, `PatchInput` and `Projection`. |
-| `attribute(name, value)`, `field(name, value)` | write an indexed or a stored-only cell | The design's two cell kinds: a call site shows which writes touch the index. A patch's `set(name, value)` keeps the stored cell's kind instead, and fails with `CellNotFound` if the cell does not exist ([Agreed changes](#agreed-changes-not-yet-implemented)). |
+| `attribute(name, value)`, `field(name, value)` | write an indexed or a stored-only cell | The design's two cell kinds: a call site shows which writes touch the index. A patch's `set(name, value)` keeps the stored cell's kind instead, and fails with `CellNotFound` if the cell does not exist. |
 | `Metered<T>`, `Receipt`, `Details` | a record call's outcome with its cost, pricing commit and effects | "Metered" says the outcome carries its metering; "receipt" is the term metering uses; "details" are metering D4's receipt details. |
 | `RecordMeta`, `Record::meta()` | the decoded `#meta` counts | Mirrors the cell name `#meta`. |
 | `ApiError::StoreFull` | the store reached its size cap | Names the store, not MDBX: it is a property of one node's store, and it must never become a result other nodes see. |
@@ -294,8 +293,8 @@ Initialization writes, in one store transaction:
 3. **The cell trie** over those cells. `head = (0, StateRoot, IndexRoot)` with
    `IndexRoot = H("")`, the empty root, since no genesis cell is indexed.
 
-`#roots` and `#rootIndex` hold only their identity cells. The two metering records hold only
-their identities and bindings.
+`#roots` and `#rootIndex` hold only their identity cells. The two metering records hold their
+identities and bindings, and model 1 with its weights.
 
 **Genesis identity:**
 
@@ -460,8 +459,8 @@ ASCII, zero-padded to 32 bytes. The implemented catalogue:
 | 2 | `#roots` | one cell per earlier commit: name = `commitNr` (`u64` BE), value = `StateRoot ‖ IndexRoot` (64-byte `bytes` field), written lag-one by each commit |
 | 3 | `#recordKeys` | bindings: name = raw record key, value = record ID (`u64`) |
 | 4 | `#rootIndex` | identity only |
-| 32 | `@meteringModel` | identity only |
-| 33 | `@modelWeight` | identity only |
+| 32 | `@meteringModel` | one cell per model version: its activation commit and code versions (metering D9) |
+| 33 | `@modelWeight` | one `u64` per model version and weight name (metering D9) |
 
 `create`, `patch` and `delete` on a reserved key return `Reserved`. `get` works on reserved
 records like on any other; a full read returns all their cells.
@@ -507,7 +506,7 @@ pub mod op { pub enum Create {} pub enum Patch {} pub enum Get {} pub enum Delet
 | Constructor | Methods | Notes |
 | --- | --- | --- |
 | `RecordOp::create(budget)` | `.key(k)`, `.attribute(n, v)`, `.field(n, v)` | key per key mode |
-| `RecordOp::patch(k, budget)` | `.attribute(n, v)`, `.field(n, v)`, `.remove(n)`; agreed: `.set(n, v)` | `set` keeps the stored kind ([Agreed changes](#agreed-changes-not-yet-implemented)) |
+| `RecordOp::patch(k, budget)` | `.attribute(n, v)`, `.field(n, v)`, `.remove(n)`, `.set(n, v)` | `set` keeps the stored kind |
 | `RecordOp::get(k, budget)` | `.only(names)` | default: all cells |
 | `RecordOp::delete(k, budget)` | – | |
 
@@ -527,7 +526,7 @@ Inspection, for mocks, adapters and policy wrappers that receive an operation:
 ```rust
 pub enum Change<'a> {
     Write(&'a CellValue),   // attribute or field: the kind is the value's
-    Set(&'a CellValue),     // set: keep the stored cell's kind (agreed, see Agreed changes)
+    Set(&'a CellValue),     // set: keep the stored cell's kind
     Remove,
 }
 ```
@@ -564,9 +563,7 @@ Every call checks in three stages, as metering D2 specifies; the first failure i
 | 2. Admission | builder errors, reserved keys, key mode, genesis limits; no record state is read | admission |
 | 3. Record state | the binding, then `#meta`, cells and index terms; caps, once added | state reads |
 
-So a bad operation on a dead branch reports `HandleInvalid` and costs nothing. Both the experiment
-and `feature/golem-db-api` deviate today: they check reserved keys before the handle, and
-`patch` checks the limits after `NotFound` ([Agreed changes](#agreed-changes-not-yet-implemented)).
+So a bad operation on a dead branch reports `HandleInvalid` and costs nothing.
 
 ### `create`
 
@@ -634,8 +631,8 @@ Per named cell, in name order:
 | present, different | `attribute` / `field` | update |
 | present | remove | delete |
 | missing | remove | no-op |
-| present | `set` (agreed) | the new value with the stored cell's kind; a no-op if type and payload are also unchanged, an update otherwise |
-| missing | `set` (agreed) | **`CellNotFound { name }`**; the whole patch fails and nothing is written |
+| present | `set` | the new value with the stored cell's kind; a no-op if type and payload are also unchanged, an update otherwise |
+| missing | `set` | **`CellNotFound { name }`**; the whole patch fails and nothing is written |
 
 An empty patch is valid on an existing record. Removing the last user cell leaves an empty
 record. `#meta` is rewritten only if its counts change. The whole patch is one atomic branch
@@ -664,7 +661,9 @@ pub struct Metered<T> { pub result: Result<T, ApiError>, pub receipt: Receipt }
 // into_result() drops the receipt.
 
 #[non_exhaustive]
-pub struct Receipt { pub cost: u64, pub priced_at: Option<CommitId>, pub details: Details }
+pub struct Receipt {
+    pub cost: u64, pub priced_at: Option<CommitId>, pub details: Details, pub ledger: Ledger,
+}
 
 #[non_exhaustive]
 pub struct Details {
@@ -677,7 +676,8 @@ pub struct Details {
 
 Rust's `?` works only on `Result`, so callers write `.into_result()?` or `.result?`.
 
-**`cost`** is always 0 until metering is implemented.
+**`cost`** is the call's charge as the metering spec defines it; **`ledger`** counts the
+charged units per weight name, and `cost` is their weighted sum.
 
 **`priced_at`** is the commit whose cost schedule prices the call:
 
@@ -707,13 +707,18 @@ System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted:
 
 Sizes are as for `#meta`. Effects, not requests: a no-op counts nothing. Failed calls and
 reads report all zeros. Details are always present; metering R9 allows a transport to make
-them opt-in. "Index terms created" is not reported yet: it needs the index-term reads that
-come with metering (metering D2 step 4).
+them opt-in. "Index terms created" is not reported yet.
 
-**Budget.** `feature/golem-db-api`'s `RecordOp` has no budget yet; it becomes a constructor
-argument ([Explicit budgets](#agreed-changes-not-yet-implemented)), not enforced at first. `OutOfBudget`
-exists and is never returned yet; when it is, the amount spent is the receipt's `cost`, and the
-error carries `required` ([Agreed changes](#agreed-changes-not-yet-implemented)).
+**Budget.** Every metered call carries a budget, and there is no default:
+
+```rust
+pub enum Budget { Limited(u64), Unlimited }
+```
+
+`Unlimited` must be stated, never implied by omission; it is for host-authorized estimation
+(metering D8). Every `RecordOp` takes its budget as a constructor argument, so an operation
+without a budget does not compile, and the call enforces it: a call its budget cannot cover fails
+with `OutOfBudget { required }`, and the amount spent is the receipt's `cost`.
 
 ---
 
@@ -821,10 +826,10 @@ internal failures keep their causes as sources.
 | --- | --- |
 | `NotImplemented { operation }` | an immutable-data call |
 | `NotFound` | the record key is not bound |
-| `CellNotFound { name }` (agreed) | a patch's `set` names a cell the record does not have |
+| `CellNotFound { name }` | a patch's `set` names a cell the record does not have |
 | `AlreadyExists` | a caller-assigned create names a bound key |
 | `KeyModeMismatch` | a create's key does not match the key mode |
-| `OutOfBudget { required: Option<u64> }` (agreed shape) | the call's budget cannot cover its next step or its total; not returned yet |
+| `OutOfBudget { required: Option<u64> }` | the call's budget cannot cover its next step or its total |
 | `Reserved` | create, patch or delete addresses a reserved key |
 | `InvalidArgument { message, source }` | a builder problem, a name or value over a genesis limit, or a query `str` operand containing `0x00` |
 | `HandleInvalid` | an unknown, consumed or stale branch handle, on any call including `commit` |
@@ -835,6 +840,20 @@ internal failures keep their causes as sources.
 | `StoreFull` | the store reached its size cap; the commit wrote nothing. Environmental, not deterministic: it must never become part of a result other nodes see |
 | `Internal { source }` | corrupt state or another lower-layer failure |
 
+**`OutOfBudget { required: Option<u64> }`.** The spent cost is in the receipt, as for every
+outcome; the error adds only what a retry would need (metering D8):
+
+| Outcome | `receipt.cost` | `required` |
+| --- | --- | --- |
+| stopped at a planning checkpoint, before the total is known | completed steps | `None` |
+| planning completed, total above the budget | planning work done | `Some(total)` |
+| cost arithmetic overflows `u64` | completed steps | `None` |
+| a read runs out of budget | work done so far | `None`: reads stop as they go |
+
+`required` holds for the inspected state only: a retry succeeds with it only if nothing changed in
+between. Other failures, such as `InvalidArgument` or `NotFound`, carry no `required`; their
+receipt states what they cost.
+
 ---
 
 ## Agreed changes, not yet implemented
@@ -842,51 +861,9 @@ internal failures keep their causes as sources.
 Decided after the experiment, against the metering spec. Neither the experiment nor
 `feature/golem-db-api` implements them yet.
 
-**Explicit budgets.** Every metered call carries a budget, and there is no default:
-
-```rust
-pub enum Budget { Limited(u64), Unlimited }
-```
-
-`Unlimited` must be stated, never implied by omission; it is for host-authorized estimation
-(metering D8). Every operation takes it as a constructor argument: `RecordOp::get(k, budget)`,
-`QueryOp::filter(f, budget)`, `CountOp::filter(f, budget)`, so an operation without a budget does
-not compile. The budget is part of the request: the immutable-data calls, which have no operation
-type, take it as an argument; an `ImmutableDataOp`, should those calls gain optional parts, would
-take it in its constructor like the others.
-
-**`priced_at` from the head.** A committed read prices against the head's schedule, also when
-it fails ([Receipts](#receipts)). The experiment reports `priced_at = c` when `get(Commit(c))`
-fails with `CommitUnavailable { requested, head }`; the fix is to use `head`, which the error
-already carries. `feature/golem-db-api` has no receipts yet, so it gets this right when they are
-added.
-
-**Bad handles cost 0.** A call on an unknown, consumed, stale or sealed handle is rejected
-before admission and charged nothing (metering D8). Today's receipts already report cost 0.
-
-**No-op means same type, kind and value.** As in both implementations; metering D2 now says the same.
-
-**`set` keeps the stored kind; no `insert`.** A patch's `set(name, value)` writes the new value
-with the kind the stored cell already has, so changing a value never changes whether it is
-indexed. If the record has no such cell, the patch fails with the new error
-`CellNotFound { name }`, distinct from the record-level `NotFound`, and writes nothing. The
-stored kind is known from the cell read that patch planning performs anyway (metering D2
-step 4), so `set` costs no extra read. `create` has only `attribute` and `field`: a new record
-has no stored kind to keep. `feature/golem-db-api` today has `insert` and `set` that keep the
-*value's* kind, which the plain `CellValue` constructors set to field; those are replaced.
-
-**Order of checks.** Handle first, then admission, then record state
-([Order of checks](#order-of-checks), metering D2). Both implementations check reserved keys
-before the handle, and `patch` validates names and values after resolving the key; both move.
-
 **A stale branch is `HandleInvalid` everywhere** (decision D15). Both implementations return
 `Conflict` when `commit` is the first call to detect a stale branch; that call returns
 `HandleInvalid` instead.
-
-**Builder steps never fail.** As described in [`RecordOp`](#recordop): the first invalid step is
-kept and reported by the call, with a receipt, so input errors are charged as admission
-(metering D2). `feature/golem-db-api` today returns `Result<Self>` from every step; that is
-replaced.
 
 **Immutable-data target signatures.** Budgeted, and returning a receipt like the record calls
 (metering D7):
@@ -903,24 +880,14 @@ fn immutable_data_rows_of(&self, segment: &str, commit: CommitId, budget: Budget
     -> Metered<Vec<ImmutableDataRow>>;
 ```
 
+The budget is part of the request: these calls, which have no operation type, take it as an
+argument; an `ImmutableDataOp`, should they gain optional parts, would take it in its constructor
+like `RecordOp`.
+
 Row keys stay, with newest-wins lookup and no uniqueness check (design §11,
 [Row keys](golemdb-design.md#row-keys)). The doc comment on `feature/golem-db-api`'s
 `immutable_data_append` says "unique segment-local key"; it should say that uniqueness is the
 host's job.
-
-**`OutOfBudget { required: Option<u64> }`.** The spent cost is in the receipt, as for every
-outcome; the error adds only what a retry would need (metering D8):
-
-| Outcome | `receipt.cost` | `required` |
-| --- | --- | --- |
-| stopped at a planning checkpoint, before the total is known | completed steps | `None` |
-| planning completed, total above the budget | planning work done | `Some(total)` |
-| cost arithmetic overflows `u64` | completed steps | `None` |
-| a read runs out of budget | work done so far | `None`: reads stop as they go |
-
-`required` holds for the inspected state only: a retry succeeds with it only if nothing changed in
-between. Other failures, such as `InvalidArgument` or `NotFound`, carry no `required`; their
-receipt states what they cost. Today `OutOfBudget` is a variant without fields.
 
 ---
 
@@ -929,7 +896,8 @@ receipt states what they cost. Today `OutOfBudget` is a variant without fields.
 Neither the experiment nor `feature/golem-db-api` builds the following yet. The subsections below
 carry over the previous spec's contracts for them; their Rust signatures are not pinned.
 
-- Metering: real costs, budget enforcement, the cost ledger, the metering admin API.
+- Metering: budget enforcement and charges for `query` and `count`; the admin writes
+  `install_model` and `set_weight`.
 - History and change-sets: historical `get`, `begin(at?)`, `rewind`.
 - `branch_hash`, `roots(at?)`, `params()`.
 - `query` and `count`.
