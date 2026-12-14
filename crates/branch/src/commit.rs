@@ -1,19 +1,19 @@
 use std::{
+    ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     time::Instant,
 };
 
 use golemdb_immutable_data::{ImmutableDataStorageError as DataError, metadata};
 use golemdb_merkle::HashProvider;
-use golemdb_pruning::Pruner;
-use golemdb_storage::{Store, WriteTransaction};
+use golemdb_pruning::{Pruner, Roots};
+use golemdb_storage::{LOG, Store, Table, WriteTransaction, kind, split_log_key};
 
 use crate::{
     BranchError, CommitId, Result, SealedCommit,
     head::{Head, advance_head, read_head, read_head_state},
     immutable::{ImmutableSegments, ImmutableStaging},
     manager::ImmutableWriter,
-    roots::Roots,
 };
 
 /// The writer has serialized with other publishers before this guard runs.
@@ -52,13 +52,14 @@ pub(crate) fn stage(
     if read_head(tx)? != origin {
         return Err(BranchError::Conflict);
     }
+    // Change rows were computed at seal. Replay them with live state; a retry
+    // must not record the same changes a second time.
     for (table, rows) in &sealed.writes {
-        // `rows` is in key order, and this commit's version keys sort last.
-        let versioned = golemdb_cells::tables::VERSIONED.contains(table)
-            || golemdb_index::tables::VERSIONED.contains(table);
+        // `rows` is in key order, and this commit's `Log` keys sort last.
+        let append = *table == LOG;
         for (key, value) in rows {
             match value {
-                Some(value) if versioned => tx.append(*table, key, value)?,
+                Some(value) if append => tx.append(*table, key, value)?,
                 Some(value) => tx.put(*table, key, value)?,
                 None => {
                     tx.delete(*table, key)?;
@@ -66,24 +67,35 @@ pub(crate) fn stage(
             }
         }
     }
-    // Pre-images and history bitmaps were computed at seal. Replay them with
-    // live state; a retry must not record the same changes a second time.
-    let roots = Roots {
+    let mut roots = Roots {
         state: sealed.cells.root,
         index: sealed.index.root,
     };
     if let Some(pruner) = pruner {
         let started = Instant::now();
         let commit = sealed.commit_id.get();
-        let superseded = (sealed.cells.superseded.iter())
-            .chain(&sealed.index.superseded)
-            .map(|(table, key)| (*table, key.as_slice()));
-        pruner.register_tries(tx, commit, superseded)?;
-        pruner.sweep_tries(tx, commit)?;
-        pruner.sweep_history(tx, commit)?;
-        pruner.prune_commit_keyed_rows(tx, crate::ROOTS, commit)?;
+        let log_rows = |kinds: RangeInclusive<u8>| {
+            written(sealed, LOG, |key| {
+                split_log_key(key).is_some_and(|(_, kind, _)| kinds.contains(&kind))
+            })
+        };
+        pruner.prune_history(tx, commit, log_rows(kind::CELL_CHANGE..=kind::ROOTS))?;
+        let cell_graves = written(sealed, golemdb_cells::tables::CELL, golemdb_cells::is_grave);
+        let index_graves = written(
+            sealed,
+            golemdb_index::tables::INDEX,
+            golemdb_index::is_grave,
+        );
+        pruner.sweep_graves(tx, cell_graves, index_graves)?;
+        // Rolling rewrites rows, not hashes: only the locators change.
+        let trie_rows = log_rows(kind::CELL_TRIE..=kind::INDEX_TRIE);
+        let rolled = pruner.prune_tries(tx, commit, roots, trie_rows, hasher)?;
+        roots = rolled.roots;
         tracing::info!(
             commit_id = commit,
+            trie_rows,
+            rolled_rows = rolled.rows,
+            reach_lag = commit - roots.reach(commit),
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "pruning staged"
         );
@@ -91,6 +103,13 @@ pub(crate) fn stage(
     // Publishes `origin + 1`, the commit seal wrote these rows under.
     advance_head(tx, origin, &roots, hasher)?;
     Ok(())
+}
+
+/// The rows `sealed` puts in `table` whose keys `of` selects.
+fn written(sealed: &SealedCommit, table: Table, of: impl Fn(&[u8]) -> bool) -> usize {
+    (sealed.writes.get(&table).into_iter().flatten())
+        .filter(|(key, value)| value.is_some() && of(key))
+        .count()
 }
 
 /// Called with the immutable writer lock held through outcome resolution

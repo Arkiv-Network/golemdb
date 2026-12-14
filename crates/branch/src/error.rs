@@ -26,12 +26,10 @@ pub enum BranchError {
     MissingHead,
     #[error("Superblock/head must be 72 bytes, got {actual}")]
     InvalidHead { actual: usize },
-    #[error("no Roots row for head commit {0}")]
+    #[error("no roots row for head commit {0}")]
     MissingRoots(u64),
-    #[error("Roots row for commit {0} is malformed or does not match the head")]
+    #[error("roots row for commit {0} is malformed or does not match the head")]
     InvalidRoots(u64),
-    #[error("malformed Roots key {0:02x?}")]
-    InvalidRootsKey(Vec<u8>),
     #[error("commit {commit} is not newer than the latest published commit {latest}")]
     CommitNotNewer { commit: u64, latest: u64 },
     #[error("database already has a head; genesis is published once")]
@@ -72,6 +70,18 @@ pub enum OperationError<E> {
     Branch(BranchError),
     #[error(transparent)]
     Operation(E),
+}
+
+impl BranchError {
+    /// An error reading origin cells, with storage and value failures in
+    /// their own variants rather than as cell errors.
+    pub(crate) fn from_cell_read(error: golemdb_cells::CellError) -> Self {
+        match error {
+            golemdb_cells::CellError::Storage(error) => error.into(),
+            golemdb_cells::CellError::Value(error) => error.into(),
+            error => error.into(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, BranchError>;

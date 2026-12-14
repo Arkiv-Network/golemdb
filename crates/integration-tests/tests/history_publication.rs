@@ -7,19 +7,15 @@ use golemdb_cells::{
     CellKey, CellKind, CellNameRef, CellReader, CellType, CellValue, reserved, system,
     tables as cells,
 };
-use golemdb_history::{CommitSet, HistoryError, changeset_key};
 use golemdb_index::{ContainerId, IndexKey, IndexReader, IndexTerm, tables as index};
 use golemdb_merkle::Keccak256Hasher;
-use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix};
+use golemdb_storage::{
+    MemoryStore, ReadTransaction, Store, Table, WriteTransaction, log_key, scan_prefix,
+    split_log_key,
+};
 use golemdb_storage_mdbx::MdbxStore;
 
 const SUPERBLOCK: Table = Table("Superblock");
-const HISTORY: [Table; 4] = [
-    cells::CELL_HISTORY,
-    cells::CELL_CHANGE_SET,
-    index::INDEX_HISTORY,
-    index::INDEX_CHANGE_SET,
-];
 
 fn config() -> OpenConfig {
     OpenConfig::new(Genesis::new(
@@ -53,16 +49,45 @@ fn index_key(s: &str, hi: u64) -> IndexKey {
         container_id: ContainerId::new(hi).unwrap(),
     }
 }
+/// The `Index` and `Cell` graves, then the change rows in `Log`.
 fn history_snapshot(tx: &impl ReadTransaction) -> Vec<Vec<golemdb_storage::Entry>> {
-    HISTORY
-        .into_iter()
-        .map(|table| {
-            scan_prefix(tx, table, vec![])
-                .unwrap()
-                .collect::<golemdb_storage::Result<Vec<_>>>()
-                .unwrap()
+    let rows = |table| {
+        scan_prefix(tx, table, vec![])
+            .unwrap()
+            .collect::<golemdb_storage::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let mut containers = rows(golemdb_index::tables::INDEX);
+    containers.retain(|(key, _)| golemdb_index::is_grave(key));
+    let mut graves = rows(cells::CELL);
+    graves.retain(|(key, _)| golemdb_cells::is_grave(key));
+    let mut log = rows(cells::LOG);
+    use cells::kind::{CELL_CHANGE, INDEX_CHANGE};
+    log.retain(|(key, _)| matches!(split_log_key(key).unwrap().1, CELL_CHANGE | INDEX_CHANGE));
+    vec![containers, graves, log]
+}
+
+/// The commit and kind of each `Log` change row of `item`.
+fn logged(tx: &impl ReadTransaction, item: &[u8]) -> Vec<(u64, u8)> {
+    let log = history_snapshot(tx).pop().unwrap();
+    log.iter()
+        .filter_map(|(key, _)| {
+            let (commit, kind, rest) = split_log_key(key)?;
+            (rest == item).then_some((commit, kind))
         })
         .collect()
+}
+
+/// `row` with its chain node replaced by bytes that do not decode.
+fn corrupt_node(row: &[u8]) -> Vec<u8> {
+    let len = usize::from(*row.last().unwrap());
+    [&row[..row.len() - 1 - len], &[0x80, 1]].concat()
+}
+
+/// An `Index` row with its stamp replaced by one whose commit overflows.
+fn corrupt_stamp(row: &[u8]) -> Vec<u8> {
+    let len = golemdb_history::Link::stamp_len(row).unwrap();
+    [&row[..row.len() - len], &[0x7f], &[0xff; 9]].concat()
 }
 
 fn assert_final(tx: &impl ReadTransaction) {
@@ -122,47 +147,51 @@ fn assert_final(tx: &impl ReadTransaction) {
         assert_eq!(ids(&c0), c);
         assert_eq!(ids(&a1), if target == 0 { vec![] } else { vec![65537] });
     }
+    // Creations log nothing; other changes one row, holding the links and
+    // pre-image. A re-creation continues the chain, with an empty pre-image.
+    use cells::kind::*;
+    use golemdb_history::parse_change;
+    assert!(logged(tx, &a1.encode()).is_empty());
+    let changed = |commit| (commit, CELL_CHANGE);
     assert_eq!(
-        index::HISTORY.read_commits(tx, &a1.encode()).unwrap(),
-        [1].into_iter().collect::<CommitSet>()
+        logged(tx, &key(64).encode()),
+        [changed(2), changed(3), changed(5)]
     );
     assert_eq!(
-        cells::HISTORY.read_commits(tx, &key(64).encode()).unwrap(),
-        [1, 2, 3, 5].into_iter().collect::<CommitSet>()
+        logged(tx, &a0.encode()),
+        [(2, INDEX_CHANGE), (5, INDEX_CHANGE)]
     );
+    let row = tx
+        .get(cells::LOG, &log_key(2, CELL_CHANGE, &key(64).encode()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(parse_change(2, &row).unwrap().1, value("A").into_bytes());
+    // A deletion: the container's row holds its pre-image, and it reads
+    // absent at the deletion's commit.
+    let row = tx
+        .get(cells::LOG, &log_key(2, INDEX_CHANGE, &a0.encode()))
+        .unwrap()
+        .expect("the container's change row");
+    assert!(IndexReader::at(tx, 2).container(&a0).unwrap().is_none());
+    let bytes = parse_change(2, &row).unwrap().1;
     assert_eq!(
-        tx.get(cells::CELL_CHANGE_SET, &changeset_key(2, &key(64).encode()))
-            .unwrap(),
-        Some(value("A").into_bytes())
-    );
-    let old = index::HISTORY.resolve(tx, &a0.encode(), 1).unwrap();
-    let golemdb_history::ValueSource::Preimage(Some(bytes)) = old else {
-        panic!("expected the container's value before deletion")
-    };
-    assert_eq!(
-        golemdb_index::BitmapContainer::decode(a0.container_id, &bytes)
+        golemdb_index::BitmapContainer::decode(a0.container_id, bytes)
             .unwrap()
             .iter()
             .collect::<Vec<_>>(),
         [64, 65]
     );
+    let row = tx
+        .get(cells::LOG, &log_key(5, INDEX_CHANGE, &a0.encode()))
+        .unwrap()
+        .unwrap();
+    assert!(parse_change(5, &row).unwrap().1.is_empty());
     for id in 80..84 {
-        assert!(
-            tx.get(cells::CELL_HISTORY, &key(id).encode())
-                .unwrap()
-                .is_none()
-        );
+        assert!(logged(tx, &key(id).encode()).is_empty());
     }
     for c in 0..5u64 {
         let root_cell = CellKey::new(system::ROOTS.id, CellNameRef::raw(&c.to_be_bytes()));
-        assert_eq!(
-            tx.get(
-                cells::CELL_CHANGE_SET,
-                &changeset_key(c + 1, &root_cell.encode())
-            )
-            .unwrap(),
-            Some(vec![])
-        );
+        assert!(logged(tx, &root_cell.encode()).is_empty());
         assert!(CellReader::at(tx, c).get(&root_cell).unwrap().is_none());
     }
 }
@@ -342,7 +371,7 @@ fn metadata_checks(store: impl Store + Clone + Send + Sync + 'static) {
         assert!(matches!(
             Database::from_store(store.clone(), &cfg),
             Err(OpenError::Pruning(
-                golemdb_pruning::PruningError::InvalidHistoryMetadata(_)
+                golemdb_pruning::PruningError::InvalidMetadata(_)
             ))
         ));
         assert_eq!(
@@ -358,9 +387,34 @@ fn metadata_checks(store: impl Store + Clone + Send + Sync + 'static) {
     tx.put(SUPERBLOCK, b"history_floor", &0u64.to_be_bytes())
         .unwrap();
     tx.commit().unwrap();
+    // The positions of the history and trie rows' deletes are checked as
+    // well: present, eight bytes, and not past the history floor.
+    for position in [&b"history_drop"[..], b"trie_floor"] {
+        for bytes in [None, Some(vec![0; 7]), Some(1u64.to_be_bytes().to_vec())] {
+            let mut tx = store.begin_write().unwrap();
+            match &bytes {
+                Some(b) => tx.put(SUPERBLOCK, position, b).unwrap(),
+                None => {
+                    tx.delete(SUPERBLOCK, position).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            assert!(matches!(
+                Database::from_store(store.clone(), &cfg),
+                Err(OpenError::Pruning(
+                    golemdb_pruning::PruningError::InvalidMetadata(_)
+                ))
+            ));
+        }
+        let mut tx = store.begin_write().unwrap();
+        tx.put(SUPERBLOCK, position, &0u64.to_be_bytes()).unwrap();
+        tx.commit().unwrap();
+    }
     // The existing pruning window is local configuration, not genesis identity.
     for window in [0, 17] {
-        let other = cfg.clone().with_pruning(PruningConfig::new(window));
+        let other = cfg
+            .clone()
+            .with_pruning(PruningConfig::new(window).with_roll_age(window));
         let reopened = Database::from_store(store.clone(), &other).unwrap();
         assert_eq!(reopened.info().genesis_id, original.genesis_id);
         assert_eq!(
@@ -423,22 +477,16 @@ fn history_errors_during_seal_leave_the_branch_open_and_retryable() {
             Ok::<_, ()>(())
         })
         .unwrap();
-    let original = store
-        .begin_read()
-        .unwrap()
-        .get(cells::CELL_HISTORY, &key(64).encode())
-        .unwrap()
-        .unwrap();
+    // A cell row whose chain node does not decode fails the seal.
+    let k = key(64).encode();
     let mut tx = store.begin_write().unwrap();
-    tx.put(cells::CELL_HISTORY, &key(64).encode(), &[0])
-        .unwrap();
+    let original = tx.get(cells::CELL, &k).unwrap().unwrap();
+    tx.put(cells::CELL, &k, &corrupt_node(&original)).unwrap();
     tx.commit().unwrap();
     let before = history_snapshot(&store.begin_read().unwrap());
     assert!(matches!(
         branches.seal(b),
-        Err(BranchError::Cells(golemdb_cells::CellError::History(
-            HistoryError::InvalidCommits { .. }
-        )))
+        Err(BranchError::Cells(golemdb_cells::CellError::Corruption(_)))
     ));
     assert!(!branches.branch_info(b).unwrap().sealed);
     assert_eq!(history_snapshot(&store.begin_read().unwrap()), before);
@@ -449,26 +497,23 @@ fn history_errors_during_seal_leave_the_branch_open_and_retryable() {
         Some(value("A"))
     );
     let mut tx = store.begin_write().unwrap();
-    tx.put(cells::CELL_HISTORY, &key(64).encode(), &original)
-        .unwrap();
+    tx.put(cells::CELL, &k, &original).unwrap();
     tx.commit().unwrap();
-    // Index-history failure happens after cell history has already been staged.
+    // A container stamp that does not decode fails it after the cells' history has been staged.
     let k = index_key("A", 0).encode();
     let mut tx = store.begin_write().unwrap();
-    let original = tx.get(index::INDEX_HISTORY, &k).unwrap().unwrap();
-    tx.put(index::INDEX_HISTORY, &k, &[0]).unwrap();
+    let original = tx.get(index::INDEX, &k).unwrap().unwrap();
+    tx.put(index::INDEX, &k, &corrupt_stamp(&original)).unwrap();
     tx.commit().unwrap();
     let before = history_snapshot(&store.begin_read().unwrap());
     assert!(matches!(
         branches.seal(b),
-        Err(BranchError::Index(golemdb_index::IndexError::History(
-            HistoryError::InvalidCommits { .. }
-        )))
+        Err(BranchError::Index(golemdb_index::IndexError::Corruption(_)))
     ));
     assert!(!branches.branch_info(b).unwrap().sealed);
     assert_eq!(history_snapshot(&store.begin_read().unwrap()), before);
     let mut tx = store.begin_write().unwrap();
-    tx.put(index::INDEX_HISTORY, &k, &original).unwrap();
+    tx.put(index::INDEX, &k, &original).unwrap();
     tx.commit().unwrap();
     branches.commit(b).unwrap();
     assert_eq!(

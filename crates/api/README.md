@@ -135,13 +135,13 @@ An overlay replacement shares the origin row's attempt. Reserved scan charges ca
 therefore differ from a scan of the committed result; user scans skip hidden runs.
 Every failed read retains spent accounting and returns no partial record.
 
-Historical `get` additionally charges `read.cell` for each history point lookup,
-`read.cell_scan` for each live/history cursor advance, and one atomic
-`read.commit_set + encoded_bitmap_bytes * read.byte` package per processed commit set.
-Selected binding lookups use `read.key`; selected ordinary cells use `read.cell`,
-whether their values come from live state or a pre-image. Full historical user records
-prepay returned bytes from `#meta` at the target commit, while traversal remains
-incremental. Metadata counts present cells, not the number of historical candidates.
+Historical `get` additionally charges `read.cell` for each `Log` row a chain walk
+reads and `read.cell_scan` for each live or grave cursor advance. Binding lookups
+(the live row, then the grave when the live one is absent) use `read.key`; selected
+ordinary cells use `read.cell`, whether their values come from live state or a
+change row. Full historical user records prepay returned bytes from `#meta` at the
+target commit, while traversal remains incremental. Metadata counts present cells,
+not the number of historical candidates.
 
 Target selection still precedes admission: invalid handles and unavailable commits
 cost zero. One snapshot supplies the head, historical target validation and all data.
@@ -491,14 +491,31 @@ configuration types own their declarations and implement `Clone`, not `Copy`.
 Genesis stores the host's minimum retention window in `#params.#minRetention`.
 A node can disable pruning or set `OpenConfig::with_pruning(PruningConfig::new(window))`
 to retain at least that many previous commits plus the head. The local window can
-change on reopen. Each publication can prune a batch of old cell pre-images and a
-batch of index-container pre-images. Widening the window or disabling pruning
-afterward allows reads back to the earliest commit still covered by both histories.
+change on reopen. With pruning disabled, retained history has no configured
+cutoff. With pruning enabled, each commit advances the history floor
+towards the head minus the window and deletes the cell and container history
+below it, a bounded batch per commit, so a shrunk window catches up over several
+commits. Each commit also sweeps a bounded run of the graves, deleting those of
+deletions below the floor, and rewrites the trie rows its tries still reach from
+more than a window back, so, once caught up, a commit's trie rows go as one
+range once no retained commit reaches them.
+Commits record cell and container change rows atomically with live state.
+Genesis cells have no creation events: commit zero is the baseline. Pruning
+tracks the available history internally, and opening validates that metadata.
+Enlarging the pruning window or disabling pruning cannot restore data that was
+already removed.
 
-New databases use storage format 2. Older formats are rejected without migration
-or modification; use a new compatible database. The backend must accommodate
-changeset keys with an additional eight-byte commit prefix, including reserved
-and metering cell keys.
+New databases use storage format 3. Cell rows carry their value and last change
+(eight skip levels); container rows carry their container and a stamp of their
+last change. A deleted cell keeps its last change in a grave after every live
+cell in `Cell`; a deleted container keeps its in a grave after every live row
+in `Index`. Change rows, trie branches and each commit's roots row live in
+`Log`, keyed by commit; the history and trie floors, and where each table's
+grave sweep resumes, live in `Superblock`. Older
+formats are rejected without migration or modification; use a new compatible
+database. The backend must accommodate change-row keys with an additional
+nine-byte commit and kind prefix, including reserved and metering cell keys,
+and cell values plus their last change.
 
 `RecordLimits { max_cells, max_indexed_cells }` contains explicit `u64` caps,
 stored at genesis as `#params.#maxRecordCells` and `#params.#maxRecordIndexedCells`.
@@ -664,7 +681,7 @@ identity. `Genesis::immutable_data: None` disables immutable storage and creates
 Close all database clones before reopening the same immutable directory.
 Startup recovers unpublished tails against durable commit metadata.
 
-Retention/pruning, key expiry and digests remain deferred.
+Key expiry and digests remain deferred.
 
 ## Current scope
 

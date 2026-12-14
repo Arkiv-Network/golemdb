@@ -1,6 +1,6 @@
 use golemdb_storage::StorageError;
 
-/// Failures validating pruning metadata, recording superseded rows or pruning.
+/// Failures validating pruning metadata, rolling tries or pruning.
 #[derive(Debug, thiserror::Error)]
 pub enum PruningError {
     #[error("commit {requested} is after current head {head}")]
@@ -11,14 +11,16 @@ pub enum PruningError {
         earliest: u64,
         head: u64,
     },
-    #[error("invalid history pruning metadata: {0}")]
-    InvalidHistoryMetadata(&'static str),
-    #[error(transparent)]
-    History(#[from] golemdb_history::HistoryError),
+    #[error("invalid pruning metadata: {0}")]
+    InvalidMetadata(&'static str),
     #[error(transparent)]
     Storage(#[from] StorageError),
-    #[error("table {0} is not versioned, so it has no superseded rows")]
-    UnversionedTable(&'static str),
+    #[error(transparent)]
+    Cells(#[from] golemdb_cells::CellError),
+    #[error(transparent)]
+    Index(#[from] golemdb_index::IndexError),
+    #[error(transparent)]
+    Merkle(#[from] golemdb_merkle::MerkleError),
 }
 
 /// A result with a [`PruningError`].

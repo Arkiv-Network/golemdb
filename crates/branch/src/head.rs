@@ -1,12 +1,10 @@
 use std::ops::Range;
 
 use golemdb_merkle::{COMMIT_BYTES, HASH_BYTES, Hash, HashProvider};
-use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction};
+use golemdb_pruning::Roots;
+use golemdb_storage::{ReadTransaction, Table, WriteTransaction};
 
-use crate::{
-    BranchError, CommitId, Result,
-    roots::{ROOTS, Roots, put_roots},
-};
+use crate::{BranchError, CommitId, Result, roots::put_roots};
 
 const SUPERBLOCK: Table = Table("Superblock");
 const HEAD_KEY: &[u8] = b"head";
@@ -17,7 +15,7 @@ const INDEX_ROOT: Range<usize> = STATE_ROOT.end..STATE_ROOT.end + HASH_BYTES;
 const HEAD_BYTES: usize = INDEX_ROOT.end;
 
 /// Durable head metadata shared by genesis opening and branch publication.
-/// The roots' locators live in the `Roots` row for `commit_id`.
+/// The roots' locators live in the roots row of `commit_id` in `Log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
     pub commit_id: CommitId,
@@ -76,9 +74,9 @@ pub fn advance_head(
     publish(tx, CommitId::new(commit), roots, hasher)
 }
 
-/// Stage the head for `commit_id` and its `Roots` row; the head's hashes come from `roots`.
-/// Low level, for fixtures and tooling: it does not check the current head, only that
-/// `commit_id` is newer than every commit in `Roots` ([`BranchError::CommitNotNewer`]).
+/// Stage the head for `commit_id` and its roots row; the head's hashes come from `roots`.
+/// Low level, for fixtures and tooling: it does not require the commit after the current
+/// head, only one newer than it, if there is one ([`BranchError::CommitNotNewer`]).
 /// Publishers use [`advance_head`] and [`init_head`].
 pub fn write_head(
     tx: &mut impl WriteTransaction,
@@ -86,23 +84,20 @@ pub fn write_head(
     roots: &Roots,
     hasher: &impl HashProvider,
 ) -> Result<Head> {
-    // `Roots` is appended in commit order, so its last key is the latest commit.
-    if let Some((key, _)) = tx.cursor(ROOTS, &u64::MAX.to_be_bytes())?.prev()? {
-        let Ok(latest) = <[u8; COMMIT_BYTES]>::try_from(key.as_slice()) else {
-            return Err(BranchError::InvalidRootsKey(key));
-        };
-        let latest = u64::from_be_bytes(latest);
-        if commit_id.get() <= latest {
+    match read_head(tx) {
+        Ok(latest) if commit_id <= latest => {
             return Err(BranchError::CommitNotNewer {
                 commit: commit_id.get(),
-                latest,
+                latest: latest.get(),
             });
         }
+        Ok(_) | Err(BranchError::MissingHead) => {}
+        Err(error) => return Err(error),
     }
     publish(tx, commit_id, roots, hasher)
 }
 
-/// The head and its `Roots` row, once the caller has checked `commit_id`.
+/// The head and its roots row, once the caller has checked `commit_id`.
 fn publish(
     tx: &mut impl WriteTransaction,
     commit_id: CommitId,

@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 
 use crate::{
     CELL_TRIE_PATH_BYTES, CellChange, CellError, CellKey, CellNameRef, CellType, CellValue,
-    CellValueChange, CellValueParseError, CellValueRef, Cells, tables,
+    CellValueChange, CellValueParseError, CellValueRef, Cells, RECORD_ID_END, tables,
 };
 use golemdb_merkle::{
     BRANCH_SLOTS, BranchNodeCompact, HashProvider, Keccak256Hasher, LeafRef, RootRef, Trie,
 };
-use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix};
+use golemdb_storage::{
+    MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix, split_log_key,
+};
 use proptest::prelude::*;
 
 const HASH: Keccak256Hasher = Keccak256Hasher;
@@ -38,6 +40,12 @@ fn rows(tx: &impl ReadTransaction, table: Table) -> Vec<golemdb_storage::Entry> 
         .unwrap()
         .collect::<golemdb_storage::Result<_>>()
         .unwrap()
+}
+/// The cell trie's branch rows, without the change rows sharing `Log`.
+fn trie_rows(tx: &impl ReadTransaction) -> Vec<golemdb_storage::Entry> {
+    let mut rows = rows(tx, tables::LOG);
+    rows.retain(|(key, _)| split_log_key(key).unwrap().1 == tables::kind::CELL_TRIE);
+    rows
 }
 fn leaf(key: &CellKey, value: &CellValue) -> LeafRef<CELL_TRIE_PATH_BYTES> {
     // Independently spell out the spec's key, path and leaf preimages.
@@ -69,18 +77,22 @@ fn transitions_and_tagged_commitments(db: &impl Store) {
     );
     assert_eq!(
         rows(&tx, tables::CELL),
-        vec![(key(42, b"status").encode(), b"\x02ready".to_vec())]
+        vec![(
+            key(42, b"status").encode(),
+            crate::row::created(b"\x02ready", 0)
+        )]
     );
-    assert!(rows(&tx, tables::CELL_TRIE.table()).is_empty());
+    assert!(trie_rows(&tx).is_empty());
     cells.validate_root(&tx, first.root).unwrap();
     // The same payload under a different kind/type has a different commitment.
+    // Each change of a cell is a later commit.
     let attr: CellValue = CellValueRef::new(CellType::Str, b"ready", true)
         .unwrap()
         .into();
     let changed = cells
         .apply(
             &mut tx,
-            0,
+            1,
             first.root,
             [CellChange::Put {
                 key: key(42, b"status"),
@@ -99,7 +111,7 @@ fn transitions_and_tagged_commitments(db: &impl Store) {
     let retyped = cells
         .apply(
             &mut tx,
-            0,
+            2,
             changed.root,
             [CellChange::Put {
                 key: key(42, b"status"),
@@ -113,27 +125,35 @@ fn transitions_and_tagged_commitments(db: &impl Store) {
         RootRef::Leaf(leaf(&key(42, b"status"), &bytes))
     );
     let branch = cells
-        .apply(&mut tx, 0, retyped.root, [put(43, b"status", b"ready")])
+        .apply(&mut tx, 3, retyped.root, [put(43, b"status", b"ready")])
         .unwrap()
         .root;
     assert!(matches!(branch, RootRef::Branch(_)));
     cells.validate_root(&tx, branch).unwrap();
     let collapsed = cells
-        .apply(&mut tx, 0, branch, [delete(43, b"status")])
+        .apply(&mut tx, 3, branch, [delete(42, b"status")])
         .unwrap()
         .root;
-    assert_eq!(collapsed, retyped.root);
+    assert_eq!(
+        collapsed,
+        RootRef::Leaf(leaf(&key(43, b"status"), &value(b"ready")))
+    );
     // The collapsed branch's row was written by this same commit, so it is
     // deleted; a singleton is recovered from the flat table.
     cells.validate_root(&tx, collapsed).unwrap();
     let empty = cells
-        .apply(&mut tx, 0, collapsed, [delete(42, b"status")])
+        .apply(&mut tx, 4, collapsed, [delete(43, b"status")])
         .unwrap()
         .root;
     assert_eq!(empty, RootRef::Empty);
-    assert!(rows(&tx, tables::CELL).is_empty());
-    // Every write here is commit 0, so no superseded branch row remains.
-    assert!(rows(&tx, tables::CELL_TRIE.table()).is_empty());
+    // Only graves remain.
+    assert!(
+        rows(&tx, tables::CELL)
+            .iter()
+            .all(|(key, _)| crate::is_grave(key))
+    );
+    // The only branch row was written and collapsed by commit 3.
+    assert!(trie_rows(&tx).is_empty());
     cells.validate_root(&tx, empty).unwrap();
     tx.commit().unwrap();
 }
@@ -151,7 +171,7 @@ fn record_scans_preserve_raw_names_and_own_results(db: &impl Store) {
         b"price",
         b"\xff",
     ];
-    let records = [0, 42, 43, u64::MAX];
+    let records = [0, 42, 43, RECORD_ID_END - 1];
     let changes = records.into_iter().flat_map(|id| {
         names
             .into_iter()
@@ -193,11 +213,11 @@ fn batches_report_original_and_final_values_and_skip_noops(db: &impl Store) {
             [put(42, b"a", b"old"), put(42, b"b", b"same")],
         )
         .unwrap();
-    let branch_rows = rows(&tx, tables::CELL_TRIE.table());
+    let branch_rows = trie_rows(&tx);
     let noops = cells
         .apply(
             &mut tx,
-            0,
+            1,
             first.root,
             [
                 put(42, b"a", b"intermediate"),
@@ -211,11 +231,11 @@ fn batches_report_original_and_final_values_and_skip_noops(db: &impl Store) {
         .unwrap();
     assert_eq!(noops.root, first.root);
     assert!(noops.changed_cells.is_empty());
-    assert_eq!(rows(&tx, tables::CELL_TRIE.table()), branch_rows);
+    assert_eq!(trie_rows(&tx), branch_rows);
     let changed = cells
         .apply(
             &mut tx,
-            0,
+            1,
             first.root,
             [
                 put(43, b"a", b"inserted"),
@@ -251,7 +271,7 @@ fn batches_report_original_and_final_values_and_skip_noops(db: &impl Store) {
         cells.get(&tx, &key(42, b"a")).unwrap(),
         Some(value(b"final"))
     );
-    let empty_batch = cells.apply(&mut tx, 0, changed.root, []).unwrap();
+    let empty_batch = cells.apply(&mut tx, 2, changed.root, []).unwrap();
     assert_eq!(empty_batch.root, changed.root);
     assert!(empty_batch.changed_cells.is_empty());
 }
@@ -271,7 +291,7 @@ fn snapshots_abort_and_old_branches(db: &impl Store) {
     tx.put(HEAD, b"root", &root.hash(&HASH)).unwrap();
     tx.commit().unwrap();
     let snapshot = db.begin_read().unwrap();
-    let old_branches = rows(&snapshot, tables::CELL_TRIE.table());
+    let old_branches = trie_rows(&snapshot);
     // Later batches are later commits; earlier commits' rows are never rewritten.
     let mut tx = db.begin_write().unwrap();
     let next = cells
@@ -302,7 +322,7 @@ fn snapshots_abort_and_old_branches(db: &impl Store) {
         // Drop is also an abort.
     }
     let read = db.begin_read().unwrap();
-    assert_eq!(rows(&read, tables::CELL_TRIE.table()), old_branches);
+    assert_eq!(trie_rows(&read), old_branches);
     assert_eq!(
         read.get(HEAD, b"root").unwrap(),
         Some(root.hash(&HASH).to_vec())
@@ -367,7 +387,7 @@ fn root_mismatches_and_corrupt_rows_are_errors(db: &impl Store) {
     tx.put(
         tables::CELL,
         &key(42, b"a").encode(),
-        value(b"other").encoded_bytes(),
+        &crate::row::created(value(b"other").encoded_bytes(), 0),
     )
     .unwrap();
     assert!(matches!(
@@ -400,7 +420,11 @@ fn root_mismatches_and_corrupt_rows_are_errors(db: &impl Store) {
         let encoded = key(42, name).encode();
         match row {
             Some(bytes) => tx
-                .put(tables::CELL, &encoded, value(bytes).encoded_bytes())
+                .put(
+                    tables::CELL,
+                    &encoded,
+                    &crate::row::created(value(bytes).encoded_bytes(), 0),
+                )
                 .unwrap(),
             None => assert!(tx.delete(tables::CELL, &encoded).unwrap()),
         }
@@ -430,7 +454,12 @@ fn root_mismatches_and_corrupt_rows_are_errors(db: &impl Store) {
     ));
     tx.abort();
     let mut tx = db.begin_write().unwrap();
-    tx.put(tables::CELL, &key(42, b"a").encode(), &[0]).unwrap();
+    tx.put(
+        tables::CELL,
+        &key(42, b"a").encode(),
+        &crate::row::created(&[0], 0),
+    )
+    .unwrap();
     assert!(matches!(
         cells.get(&tx, &key(42, b"a")),
         Err(CellError::Value(CellValueParseError::AbsentTag))
@@ -450,7 +479,12 @@ fn root_mismatches_and_corrupt_rows_are_errors(db: &impl Store) {
 fn malformed_singleton_key_is_rejected(db: &impl Store) {
     let cells = Cells::new(&HASH);
     let mut tx = db.begin_write().unwrap();
-    tx.put(tables::CELL, b"short", b"\x02value").unwrap();
+    tx.put(
+        tables::CELL,
+        b"short",
+        &crate::row::created(b"\x02value", 0),
+    )
+    .unwrap();
     assert!(matches!(
         cells.validate_root(&tx, RootRef::Leaf(LeafRef::new([7; _], [7; 32]))),
         Err(CellError::Key(_))
@@ -541,8 +575,12 @@ fn routes_written_at(
             continue;
         }
         let row = tx.get(tables::CELL_TRIE.table(), &trie.node_key(commit, &route));
-        let node =
-            BranchNodeCompact::<CELL_TRIE_PATH_BYTES>::decode(&row.unwrap().unwrap()).unwrap();
+        let node = BranchNodeCompact::<CELL_TRIE_PATH_BYTES>::decode(
+            &row.unwrap().unwrap(),
+            commit,
+            &route,
+        )
+        .unwrap();
         let below = [&route[..], &node.unpack_prefix()].concat();
         for slot in 0..BRANCH_SLOTS as u8 {
             if let Some(child) = node.child(slot) {
@@ -582,7 +620,7 @@ suite!(
 
 /// Record IDs that diverge at the first, a middle and the last nibble, so the
 /// proptest splits and collapses branches at several record-ID depths.
-const RECORDS: [u64; 4] = [1, 2, 1 << 32, u64::MAX];
+const RECORDS: [u64; 4] = [1, 2, 1 << 32, RECORD_ID_END - 1];
 /// Several cells per record, so each record's own subtree grows and collapses too.
 const NAMES: [&[u8]; 3] = [b"a", b"b", b"c"];
 
@@ -600,7 +638,7 @@ proptest! {
         let mut tx = db.begin_write().unwrap();
         let mut root = RootRef::Empty;
         let mut model = BTreeMap::new();
-        for batch in operations.chunks(8) {
+        for (commit, batch) in (0..).zip(operations.chunks(8)) {
             let before = model.clone();
             let changes: Vec<_> = batch.iter().map(|&(record, name, byte, remove)| {
                 let key = key(RECORDS[record], NAMES[name]);
@@ -613,7 +651,7 @@ proptest! {
                     CellChange::Put { key, value }
                 }
             }).collect();
-            let update = cells.apply(&mut tx, 0, root, changes).unwrap();
+            let update = cells.apply(&mut tx, commit, root, changes).unwrap();
             root = update.root;
             let mut expected_changes = BTreeMap::new();
             for key in before.keys().chain(model.keys()) {
@@ -622,7 +660,7 @@ proptest! {
                 }
             }
             prop_assert_eq!(update.changed_cells, expected_changes.into_values().collect::<Vec<_>>());
-            let got: BTreeMap<_, _> = rows(&tx, tables::CELL).into_iter().map(|(k,v)| (CellKey::decode(&k).unwrap(), CellValue::parse(v).unwrap())).collect();
+            let got: BTreeMap<_, _> = rows(&tx, tables::CELL).into_iter().filter(|(k, _)| !crate::is_grave(k)).map(|(k,v)| (CellKey::decode(&k).unwrap(), CellValue::parse(crate::row::value(&v).unwrap().to_vec()).unwrap())).collect();
             prop_assert_eq!(&got, &model);
             cells.validate_root(&tx, root).unwrap();
             // Rebuild in the opposite order in a separate store. Same final
@@ -633,7 +671,7 @@ proptest! {
             for (key, value) in model.iter().rev() {
                 fresh_root = cells.apply(&mut fresh_tx, 0, fresh_root, [CellChange::Put { key: key.clone(), value: value.clone() }]).unwrap().root;
             }
-            prop_assert_eq!(root, fresh_root);
+            prop_assert_eq!(root.hash(&HASH), fresh_root.hash(&HASH));
         }
     }
 }
