@@ -602,11 +602,14 @@ pub enum ReadTarget { Head, Branch(BranchId), Commit(CommitId) }
 - `Branch(id)`: work in progress, including every successful uncommitted mutation. A sealed
   branch stays readable and shows exactly the sealed state, except that `#roots` does not show
   the new root until commit.
-- `Commit(c)`: only the current head is supported. Any other commit is
-  `CommitUnavailable { requested, head }`.
+- `Commit(c)`: the record as of commit `c`. Commits from the earliest retained one, which the
+  pruning window sets, through the head are readable. A later commit is
+  `CommitInFuture { requested, head }`; an earlier one is
+  `CommitOutsideHistory { requested, earliest, head }`.
 
-Order of checks: the target first, at no cost (an invalid branch handle → `HandleInvalid`; an
-unavailable commit → `CommitUnavailable`); then the binding (`NotFound`); then the cells.
+Order of checks: the target first, at no cost (an invalid branch handle → `HandleInvalid`; a
+later commit → `CommitInFuture`, an earlier one → `CommitOutsideHistory`); then the binding
+(`NotFound`); then the cells.
 
 A full read returns every cell, `#key`, `#meta` and `#is_live` included. With `.only(names)`, missing
 cells are omitted, and an empty list returns no cells but still checks that the record exists.
@@ -831,7 +834,10 @@ internal failures keep their causes as sources.
 | `Conflict` | reserved for an optimistic-concurrency mismatch, should record versioning be added ([Open items](#open-items)); not raised today |
 | `Sealed` | a record write, checkpoint or rollback on a sealed branch; the handle stays valid |
 | `NoFrameToRollback` | rollback with every frame already rolled back |
-| `CommitUnavailable { requested, head }` | `get` on a commit other than the head |
+| `CommitUnavailable { requested, head }` | `query` or `count` on a commit other than the head |
+| `CommitInFuture { requested, head }` | `get` on a commit after the head |
+| `CommitOutsideHistory { requested, earliest, head }` | `get` on a commit before the earliest retained one |
+| `InvalidHistoryMetadata { reason }` | `get` on a commit, when the history metadata is missing or corrupt |
 | `StoreFull` | the store reached its size cap; the commit wrote nothing. Environmental, not deterministic: it must never become part of a result other nodes see |
 | `Internal { source }` | corrupt state or another lower-layer failure |
 
@@ -930,7 +936,7 @@ Neither the experiment nor `feature/golem-db-api` builds the following yet. The 
 carry over the previous spec's contracts for them; their Rust signatures are not pinned.
 
 - Metering: real costs, budget enforcement, the cost ledger, the metering admin API.
-- History and change-sets: historical `get`, `begin(at?)`, `rewind`.
+- History and change-sets: `begin(at?)`, `rewind`.
 - `branch_hash`, `roots(at?)`, `params()`.
 - `query` and `count`.
 - Proofs, including `id_of` / `key_of`.
