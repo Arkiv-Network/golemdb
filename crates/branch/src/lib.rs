@@ -12,7 +12,8 @@
 //! Seal applies the final cell diff and derived index postings to buffered
 //! storage, computes both roots, and freezes the branch without durable writes.
 //!
-//! Genesis initialization, history, and database rewind are not implemented yet.
+//! Genesis initialization and database rewind are not done here; history is,
+//! as seal writes each change's row with the live state it changes.
 //! Record validation, bindings, and allocation belong to record operations;
 //! their cell writes participate in the same undo journal as ordinary cells.
 //!
@@ -194,11 +195,12 @@ mod seal;
 mod types;
 
 pub use error::{BranchError, OperationError, Result};
+pub use golemdb_pruning::Roots;
 pub use head::{Head, advance_head, init_head, read_head, read_head_state, write_head};
 pub use manager::Branches;
 pub use overlay::{CellRead, CellWrite};
 pub use record_scan::{CellLocation, RecordScan};
-pub use roots::{ROOTS, Roots, head_roots, read_roots};
+pub use roots::{head_roots, read_roots};
 pub use scan::CellScan;
 pub use seal::SealedCommit;
 pub use types::{BranchId, BranchInfo, CommitId};

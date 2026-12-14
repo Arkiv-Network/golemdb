@@ -34,13 +34,14 @@ impl CellLocation {
     pub(crate) fn read(origin: &impl ReadTransaction, key: &CellKey) -> Result<Self> {
         let encoded = key.encode();
         let mut cursor = origin.cursor(tables::CELL, &encoded)?;
+        // At most two rows. The graves follow every origin cell: a grave next
+        // is no origin cell.
         let position = if cursor.next()?.is_some_and(|(found, _)| found == encoded) {
-            OriginPosition::Present {
-                next: cursor
-                    .next()?
-                    .map(|(key, _)| CellKey::decode(&key))
-                    .transpose()?,
-            }
+            let next = (cursor.next()?)
+                .filter(|(key, _)| !golemdb_cells::is_grave(key))
+                .map(|(key, _)| CellKey::decode(&key))
+                .transpose()?;
+            OriginPosition::Present { next }
         } else {
             OriginPosition::Absent
         };
@@ -207,7 +208,11 @@ impl<'a, R: ReadTransaction> RecordScan<'a, R> {
                 };
             }
         }
-        self.pending = row.filter(|(key, _)| key.starts_with(&self.record.to_be_bytes()));
+        self.pending = (row.filter(|(key, _)| key.starts_with(&self.record.to_be_bytes())))
+            .map(|(key, row)| {
+                Ok::<_, BranchError>((key, golemdb_cells::row::value(&row)?.to_vec()))
+            })
+            .transpose()?;
         self.origin_done = self.pending.is_none();
         Ok(())
     }

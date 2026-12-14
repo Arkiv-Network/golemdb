@@ -342,7 +342,7 @@ fn host_weight_keys_must_fit_backend_even_though_user_caps_do_not_apply() {
     let dir = tempfile::tempdir().unwrap();
     let store = golemdb_storage_mdbx::MdbxStore::open(dir.path()).unwrap();
     // A live weight key contains record ID + model version + name. The second
-    // case fits live storage exactly but cannot fit its changeset commit prefix.
+    // case fits live storage exactly but cannot fit its change row's prefix.
     for name_len in [store.max_key_size() + 5, store.max_key_size() - 16] {
         let mut cfg = config(HashAlgorithm::Keccak256);
         let name = format!("host.{}", "x".repeat(name_len - 5));

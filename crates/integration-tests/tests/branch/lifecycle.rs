@@ -21,8 +21,12 @@ fn publish(db: &impl Store, commit: u64, text: &str) {
     row.extend_from_slice(&[0x22; 32]);
     let mut tx = db.begin_write().unwrap();
     tx.put(SUPERBLOCK, b"head", &row).unwrap();
-    tx.put(tables::CELL, &key().encode(), value(text).encoded_bytes())
-        .unwrap();
+    tx.put(
+        tables::CELL,
+        &key().encode(),
+        &golemdb_cells::row::created(value(text).encoded_bytes(), 0),
+    )
+    .unwrap();
     tx.commit().unwrap();
 }
 
@@ -121,7 +125,8 @@ fn lifecycle(db: impl Store + Clone) {
         db.begin_read()
             .unwrap()
             .get(tables::CELL, &key().encode())
-            .unwrap(),
+            .unwrap()
+            .map(|row| golemdb_cells::row::value(&row).unwrap().to_vec()),
         Some(value("origin").into_bytes())
     );
     branches.discard(edited).unwrap();

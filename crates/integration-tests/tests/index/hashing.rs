@@ -31,7 +31,7 @@ fn round_trip(hasher: impl HashProvider) -> Hash {
     let root = index
         .apply(
             &mut tx,
-            0,
+            1,
             root,
             [PostingChange::Remove {
                 term: terms[0].clone(),
@@ -68,7 +68,7 @@ fn round_trip(hasher: impl HashProvider) -> Hash {
     let update = index
         .apply(
             &mut tx,
-            0,
+            2,
             root,
             terms.iter().flat_map(|term| {
                 ids.map(|record_id| PostingChange::Remove {

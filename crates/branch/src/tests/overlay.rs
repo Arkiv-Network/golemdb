@@ -1,7 +1,9 @@
 use std::{cell::Cell, collections::BTreeMap, panic::AssertUnwindSafe};
 
 use crate::{BranchError, overlay::CellOverlay};
-use golemdb_cells::{CellChange, CellKey, CellNameRef, CellType, CellValue, CellValueRef, tables};
+use golemdb_cells::{
+    CellChange, CellKey, CellNameRef, CellType, CellValue, CellValueRef, RECORD_ID_END, tables,
+};
 use golemdb_storage::{
     Entry, MemoryStore, ReadCursor, ReadTransaction, StorageError, Store, Table, WriteTransaction,
 };
@@ -20,8 +22,12 @@ fn seed(rows: &[(CellKey, CellValue)]) -> MemoryStore {
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
     for (key, value) in rows {
-        tx.put(tables::CELL, &key.encode(), value.encoded_bytes())
-            .unwrap();
+        tx.put(
+            tables::CELL,
+            &key.encode(),
+            &golemdb_cells::row::created(value.encoded_bytes(), 0),
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
     db
@@ -62,7 +68,8 @@ fn reads_merge_cells_without_writing_storage_or_sharing_overlays() {
         db.begin_read()
             .unwrap()
             .get(tables::CELL, &name.encode())
-            .unwrap(),
+            .unwrap()
+            .map(|row| golemdb_cells::row::value(&row).unwrap().to_vec()),
         Some(value(b"Alice").into_bytes())
     );
     overlay.rollback().unwrap();
@@ -78,7 +85,7 @@ fn scans_merge_in_order_hide_tombstones_and_stay_within_record() {
         (key(64, b"c"), value(b"remove")),
         (key(64, b"e"), value(b"keep")),
         (key(65, b"a"), value(b"next record")),
-        (key(u64::MAX, b"a"), value(b"last")),
+        (key(RECORD_ID_END - 1, b"a"), value(b"last")),
     ]);
     let origin = db.begin_read().unwrap();
     let mut overlay = CellOverlay::new();
@@ -89,7 +96,7 @@ fn scans_merge_in_order_hide_tombstones_and_stay_within_record() {
             cells.delete(key(64, b"c"));
             cells.delete(key(64, b"d"));
             cells.put(key(64, b"f"), value(b"append"));
-            cells.put(key(u64::MAX, b"\0\xff"), value(b"raw"));
+            cells.put(key(RECORD_ID_END - 1, b"\0\xff"), value(b"raw"));
             assert_eq!(
                 cells
                     .scan_prefix(&64u64.to_be_bytes())?
@@ -106,13 +113,13 @@ fn scans_merge_in_order_hide_tombstones_and_stay_within_record() {
         .unwrap();
     assert_eq!(
         overlay
-            .scan_prefix(&origin, &u64::MAX.to_be_bytes())
+            .scan_prefix(&origin, &(RECORD_ID_END - 1).to_be_bytes())
             .unwrap()
             .collect::<crate::Result<Vec<_>>>()
             .unwrap(),
         vec![
-            (key(u64::MAX, b"\0\xff"), value(b"raw")),
-            (key(u64::MAX, b"a"), value(b"last")),
+            (key(RECORD_ID_END - 1, b"\0\xff"), value(b"raw")),
+            (key(RECORD_ID_END - 1, b"a"), value(b"last")),
         ]
     );
     let mut empty = overlay.scan_prefix(&origin, &66u64.to_be_bytes()).unwrap();
@@ -408,11 +415,16 @@ fn changes_are_final_ordered_values_and_preserve_tag_and_reserved_cells() {
 fn scans_report_bad_visible_values_once_but_skip_shadowed_values() {
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
-    tx.put(tables::CELL, &key(64, b"a").encode(), &[0]).unwrap();
+    tx.put(
+        tables::CELL,
+        &key(64, b"a").encode(),
+        &golemdb_cells::row::created(&[0], 0),
+    )
+    .unwrap();
     tx.put(
         tables::CELL,
         &key(64, b"b").encode(),
-        value(b"valid").encoded_bytes(),
+        &golemdb_cells::row::created(value(b"valid").encoded_bytes(), 0),
     )
     .unwrap();
     tx.commit().unwrap();

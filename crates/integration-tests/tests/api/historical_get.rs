@@ -1,11 +1,14 @@
 //! Public historical reads: identity, retention, current prices and upfront budgets.
 use golemdb_api::*;
 use golemdb_branch::Branches;
-use golemdb_cells::{CellKey, CellNameRef, system, tables};
-use golemdb_history::changeset_key;
+use golemdb_cells::{
+    CellKey, CellNameRef, system,
+    tables::{self, kind},
+};
+use golemdb_history::parse_change;
 use golemdb_merkle::Keccak256Hasher;
 use golemdb_record::CommittedRead;
-use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction};
+use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, log_key};
 use golemdb_storage_mdbx::MdbxStore;
 
 const KEY: RecordKey = RecordKey([0x42; 32]);
@@ -48,6 +51,17 @@ fn get(db: &Database, target: u64) -> Metered<Record> {
         ReadTarget::Commit(CommitId::new(target)),
         RecordOp::get(KEY, UNLIMITED),
     )
+}
+
+/// Replace the pre-image in `cell`'s change row at `commit`, keeping its links.
+fn set_preimage(store: &MemoryStore, commit: u64, cell: CellKey, preimage: &[u8]) {
+    let key = log_key(commit, kind::CELL_CHANGE, &cell.encode());
+    let mut tx = store.begin_write().unwrap();
+    let row = tx.get(tables::LOG, &key).unwrap().unwrap();
+    let links = row.len() - parse_change(commit, &row).unwrap().1.len();
+    tx.put(tables::LOG, &key, &[&row[..links], preimage].concat())
+        .unwrap();
+    tx.commit().unwrap();
 }
 
 fn creation(db: &Database) -> CommitId {
@@ -178,32 +192,10 @@ fn pricing_contract<S: Store + Clone + Send + Sync + 'static>(store: S) {
     );
     db.patch(b, patch).result.unwrap();
     let head = db.commit(b).unwrap();
-    let tx = store.begin_read().unwrap();
-    let bitmap_bytes = |id, name: &[u8]| {
-        tx.get(
-            tables::CELL_HISTORY,
-            &CellKey::new(id, CellNameRef::raw(name)).encode(),
-        )
-        .unwrap()
-        .unwrap()
-        .len() as u64
-    };
-    let binding_bytes = bitmap_bytes(system::RECORD_KEYS.id, &KEY.0);
-    let a_bytes = bitmap_bytes(64, b"a");
-    // Admission (including the projection), base, binding discovery/selection,
-    // cell discovery/selection, then 8-byte ID + name + tagged u64.
-    let charges = [
-        2,
-        6,
-        3,
-        11,
-        17 + binding_bytes * 2,
-        7,
-        11,
-        17 + a_bytes * 2,
-        11,
-        18 * 2,
-    ];
+    // Admission (including the projection), base, the binding's live row (unchanged
+    // since T), the cell's live row and the one change row after T, then 8-byte
+    // ID + name + tagged u64.
+    let charges = [2, 6, 3, 7, 11, 11, 18 * 2];
     let total: u64 = charges.iter().sum();
     for budget in 0..=total {
         let result = db.get(
@@ -230,13 +222,10 @@ fn pricing_contract<S: Store + Clone + Send + Sync + 'static>(store: S) {
                 result.result.unwrap().cells[b"a".as_slice()].as_u64(),
                 Some(7)
             );
-            assert_eq!(result.receipt.ledger.count("read.cell"), 3);
+            assert_eq!(result.receipt.ledger.count("read.cell"), 2);
             assert_eq!(result.receipt.ledger.count("read.key"), 1);
-            assert_eq!(result.receipt.ledger.count("read.commit_set"), 2);
-            assert_eq!(
-                result.receipt.ledger.count("read.byte"),
-                binding_bytes + a_bytes + 18
-            );
+            assert_eq!(result.receipt.ledger.count("read.commit_set"), 0);
+            assert_eq!(result.receipt.ledger.count("read.byte"), 18);
         } else {
             assert!(matches!(
                 result.result,
@@ -245,22 +234,16 @@ fn pricing_contract<S: Store + Clone + Send + Sync + 'static>(store: S) {
         }
     }
     let full = get(&db, 1);
-    let user_and_system_bitmap_bytes: u64 =
-        [b"#key".as_slice(), b"#meta", b"a", b"b", b"c", b"d", b"e"]
-            .into_iter()
-            .map(|name| bitmap_bytes(64, name))
-            .sum();
-    // Only a exists at T, but both scanners traverse five names and an end probe.
+    // Only a exists at T, but the live cursor steps over five names and an end
+    // probe, and the dead cursor probes once. `#key` is unchanged since T; `#meta`
+    // and a each read one change row; b to e were created after T and read none.
     let cells = &full.result.as_ref().unwrap().cells;
     assert_eq!(cells.len(), 4);
     assert_eq!(cells[b"#is_live".as_slice()], CellValue::live());
-    assert_eq!(full.receipt.ledger.count("read.cell_scan"), 12);
-    assert_eq!(full.receipt.ledger.count("read.cell"), 10);
-    assert_eq!(full.receipt.ledger.count("read.commit_set"), 8);
-    assert_eq!(
-        full.receipt.ledger.count("read.byte"),
-        18 + 109 + binding_bytes + user_and_system_bitmap_bytes
-    );
+    assert_eq!(full.receipt.ledger.count("read.cell_scan"), 7);
+    assert_eq!(full.receipt.ledger.count("read.cell"), 4);
+    assert_eq!(full.receipt.ledger.count("read.commit_set"), 0);
+    assert_eq!(full.receipt.ledger.count("read.byte"), 18 + 109);
     let weights = db.model_weights(None, None).unwrap();
     assert_eq!(
         full.receipt.cost,
@@ -455,7 +438,7 @@ fn historical_metadata_mismatch_and_missing_preimage_are_errors_not_partial_reco
     .result
     .unwrap();
     db.commit(b).unwrap();
-    let key = changeset_key(2, &CellKey::new(64, CellNameRef::raw(b"#meta")).encode());
+    let meta_key = CellKey::new(64, CellNameRef::raw(b"#meta"));
     for meta in [
         RecordMeta::default(),
         RecordMeta {
@@ -474,17 +457,18 @@ fn historical_metadata_mismatch_and_missing_preimage_are_errors_not_partial_reco
             ..Default::default()
         },
     ] {
-        let mut tx = store.begin_write().unwrap();
-        tx.put(tables::CELL_CHANGE_SET, &key, meta.encode().encoded_bytes())
-            .unwrap();
-        tx.commit().unwrap();
+        set_preimage(&store, 2, meta_key.clone(), meta.encode().encoded_bytes());
         let result = get(&db, 1);
         assert!(matches!(result.result, Err(ApiError::Internal { .. })));
         assert!(result.receipt.cost > 0);
         assert_eq!(result.receipt.priced_at, Some(CommitId::new(2)));
     }
     let mut tx = store.begin_write().unwrap();
-    tx.delete(tables::CELL_CHANGE_SET, &key).unwrap();
+    tx.delete(
+        tables::LOG,
+        &log_key(2, kind::CELL_CHANGE, &meta_key.encode()),
+    )
+    .unwrap();
     tx.commit().unwrap();
     assert!(matches!(get(&db, 1).result, Err(ApiError::Internal { .. })));
 }
@@ -499,8 +483,9 @@ fn explicit_head_uses_live_prices_without_a_commit_set_weight() {
     let explicit = get(&db, head.get());
     assert_eq!(live.result.unwrap(), explicit.result.unwrap());
     assert_eq!(live.receipt, explicit.receipt);
+    // Chains have no commit sets: history needs no such weight either.
     let history = get(&db, 0);
-    assert!(matches!(history.result, Err(ApiError::OutOfBudget { .. })));
+    assert!(matches!(history.result, Err(ApiError::NotFound)));
     assert_eq!(history.receipt.ledger.count("read.commit_set"), 0);
 }
 
@@ -514,35 +499,23 @@ fn historical_bindings_and_returned_identity_are_validated() {
         .result
         .unwrap();
     db.commit(b).unwrap();
-    let binding = changeset_key(
+    let binding = CellKey::new(system::RECORD_KEYS.id, CellNameRef::raw(&KEY.0));
+    let identity = CellKey::new(64, CellNameRef::raw(b"#key"));
+    set_preimage(
+        &store,
         2,
-        &CellKey::new(system::RECORD_KEYS.id, CellNameRef::raw(&KEY.0)).encode(),
-    );
-    let identity = changeset_key(2, &CellKey::new(64, CellNameRef::raw(b"#key")).encode());
-    let mut tx = store.begin_write().unwrap();
-    tx.put(
-        tables::CELL_CHANGE_SET,
-        &binding,
+        binding.clone(),
         CellValue::from_u64(0).encoded_bytes(),
-    )
-    .unwrap();
-    tx.commit().unwrap();
+    );
     assert!(matches!(get(&db, 1).result, Err(ApiError::Internal { .. })));
 
-    let mut tx = store.begin_write().unwrap();
-    tx.put(
-        tables::CELL_CHANGE_SET,
-        &binding,
-        CellValue::from_u64(64).encoded_bytes(),
-    )
-    .unwrap();
-    tx.put(
-        tables::CELL_CHANGE_SET,
-        &identity,
+    set_preimage(&store, 2, binding, CellValue::from_u64(64).encoded_bytes());
+    set_preimage(
+        &store,
+        2,
+        identity,
         CellValue::from_bytes32([9; 32]).encoded_bytes(),
-    )
-    .unwrap();
-    tx.commit().unwrap();
+    );
     assert!(matches!(get(&db, 1).result, Err(ApiError::Internal { .. })));
     // Preserve projection semantics: an existence-only read resolves the binding,
     // and never performs an uncharged identity audit.

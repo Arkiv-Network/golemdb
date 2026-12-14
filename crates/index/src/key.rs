@@ -1,8 +1,19 @@
+//! `Index` keys. Live containers are rows `term ‖ hi48`, in term order. After
+//! every live row, the graves hold a row `GRAVE ‖ term ‖ hi48` per container a
+//! term no longer holds, with the node of the container's deletion, until
+//! pruning sweeps it (see [`crate::tables::INDEX`]). The graves of a range of
+//! terms are the same range behind [`GRAVE`].
+
 use std::ops::Bound;
 
 use golemdb_cells::Width;
 
 use crate::{ContainerId, IndexError, IndexTerm, TermError, TermRange, term_range::past};
+
+/// The first byte of every grave's key; `[GRAVE]` starts the graves. No live
+/// key starts with it: a term starts with its name, which starts with an
+/// ASCII letter, `$` or `#`; raw-name cells are never indexed.
+pub(crate) const GRAVE: u8 = 0xFF;
 
 /// The widest fixed-width attribute value: 256-bit numbers and 32-byte fixed
 /// bytes.
@@ -53,12 +64,13 @@ pub(crate) fn encode(term: &IndexTerm, container_id: ContainerId) -> Vec<u8> {
 }
 
 /// Where a scan of `Index` keys starts and stops: bounds on terms, converted
-/// to bounds on the keys of their containers.
+/// to bounds on the live keys of their containers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScanBounds {
     /// The first key the scan may read; empty when unbounded below.
     pub(crate) start_key: Vec<u8>,
-    /// The bound every key read must stay within: `Excluded` or `Unbounded`.
+    /// The bound every key read must stay within: `Excluded`, at most the
+    /// graves' start.
     pub(crate) upper: Bound<Vec<u8>>,
 }
 
@@ -74,7 +86,7 @@ impl ScanBounds {
         let upper = match upper {
             Bound::Included(term) => past(term.to_vec()),
             Bound::Excluded(term) => Bound::Excluded(term.to_vec()),
-            Bound::Unbounded => Bound::Unbounded,
+            Bound::Unbounded => Bound::Excluded(vec![GRAVE]),
         };
         Self { start_key, upper }
     }
@@ -84,6 +96,16 @@ impl ScanBounds {
         Self {
             start_key: term.as_bytes().to_vec(),
             upper: past(term.as_bytes().to_vec()),
+        }
+    }
+
+    /// The graves of the same terms: the same bounds behind [`GRAVE`]. An
+    /// upper bound at the graves' start becomes `GRAVE ‖ GRAVE`, past every
+    /// grave's key.
+    pub(crate) fn graves(&self) -> Self {
+        Self {
+            start_key: grave_key(&self.start_key),
+            upper: self.upper.as_ref().map(|end| grave_key(end)),
         }
     }
 }
@@ -102,6 +124,21 @@ pub(crate) fn after(term: &[u8]) -> Vec<u8> {
 /// length is a corrupt key.
 pub(crate) fn container_id(hi48: &[u8]) -> crate::Result<ContainerId> {
     ContainerId::from_slice(hi48).ok_or(IndexError::Corruption("malformed Index key"))
+}
+
+/// The key of the grave of the container whose live key is `live`.
+pub fn grave_key(live: &[u8]) -> Vec<u8> {
+    [&[GRAVE], live].concat()
+}
+
+/// The live key of the container whose grave's key is `grave`.
+pub(crate) fn live_key(grave: &[u8]) -> &[u8] {
+    &grave[1..]
+}
+
+/// Whether an `Index` key is a grave's.
+pub fn is_grave(key: &[u8]) -> bool {
+    key.first() == Some(&GRAVE)
 }
 
 #[cfg(test)]
@@ -160,10 +197,13 @@ mod tests {
             .unwrap()
             .expect("bounds that admit values");
             let bounds = ScanBounds::from_term_range(&range);
+            let graves = bounds.graves();
             for n in 0..10 {
                 let inside = (lower, upper).contains(&n);
                 for key in keys(&a(n)) {
                     assert_eq!(reads(&bounds, &key), inside, "{lower:?}..{upper:?}: {n}");
+                    assert_eq!(reads(&graves, &grave_key(&key)), inside, "grave {n}");
+                    assert!(!reads(&bounds, &grave_key(&key)) && !reads(&graves, &key));
                 }
             }
             // A term of another type or name is never read.
@@ -173,6 +213,7 @@ mod tests {
             ] {
                 for key in keys(&neighbour) {
                     assert!(!reads(&bounds, &key), "{lower:?}..{upper:?}: {neighbour:?}");
+                    assert!(!reads(&graves, &grave_key(&key)), "grave {neighbour:?}");
                 }
             }
         }
@@ -185,6 +226,26 @@ mod tests {
             for key in keys(&a(n)) {
                 assert_eq!(reads(&bounds, &key), n == 5, "{n}");
             }
+        }
+    }
+
+    /// Every live key sorts before the graves, whatever its name or value: a
+    /// scan of all terms reads every live key and no grave, and its graves'
+    /// side every grave and no live key.
+    #[test]
+    fn the_graves_follow_every_live_key() {
+        let all = ScanBounds::from_term_range(&TermRange::all());
+        let graves = all.graves();
+        let terms = [
+            IndexTerm::live(),
+            term("$a", CellType::Uint(Width::W4), u32::MAX),
+            IndexTerm::from_str_name("z", CellValue::from_u256_be([0xFF; 32]).as_view()).unwrap(),
+        ];
+        for key in terms.iter().flat_map(keys) {
+            assert!(reads(&all, &key) && !reads(&graves, &key), "{key:?}");
+            assert!(reads(&graves, &grave_key(&key)) && !reads(&all, &grave_key(&key)));
+            assert!(is_grave(&grave_key(&key)) && !is_grave(&key));
+            assert_eq!(live_key(&grave_key(&key)), key);
         }
     }
 }

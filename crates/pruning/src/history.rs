@@ -1,52 +1,15 @@
-//! Cell and container history cleanup and its persisted lower bound.
+//! Cell and container history pruning, with the commits' roots rows. A new
+//! database has complete history from commit zero. The history floor moves to
+//! its target at once, and reads before it are refused; the rows before it go
+//! after it, in key order, a bounded run per commit, and are never read again.
+//! Changing the pruning window never lowers the floor.
 
-use golemdb_storage::{ReadTransaction, Table, WriteTransaction};
+use golemdb_storage::{ReadTransaction, WriteTransaction, kind};
 
-use crate::{Batch, PruningConfig, PruningError, Result};
-
-const SUPERBLOCK: Table = Table("Superblock");
-const HISTORY_FLOOR: &[u8] = b"history_floor";
-
-/// Establish complete history from genesis, in the genesis transaction.
-/// Never call this to repair missing metadata or backfill an existing database.
-pub(crate) fn initialize(tx: &mut impl WriteTransaction) -> Result<()> {
-    Ok(tx.insert(SUPERBLOCK, HISTORY_FLOOR, &0u64.to_be_bytes())?)
-}
-
-/// Validate persisted history pruning state against this snapshot's head.
-/// This checks metadata, not the contents of every history row.
-pub(crate) fn validate(tx: &impl ReadTransaction, head: u64, min_retention: u64) -> Result<()> {
-    if read_floor(tx, head)? > head.saturating_sub(min_retention) {
-        return Err(PruningError::InvalidHistoryMetadata(
-            "history floor violates genesis minimum retention",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn sweep(
-    tx: &mut impl WriteTransaction,
-    head: u64,
-    cutoff: u64,
-    batch: Batch,
-) -> Result<()> {
-    let mut highest = None;
-    for tables in [
-        golemdb_cells::tables::HISTORY,
-        golemdb_index::tables::HISTORY,
-    ] {
-        let removed = tables.prune_batch(tx, cutoff, batch.max, |rows, oldest| {
-            batch.ready(rows, oldest, cutoff)
-        })?;
-        highest = highest.max(removed);
-    }
-    if let Some(highest) = highest
-        && highest > read_floor(tx, head)?
-    {
-        tx.put(SUPERBLOCK, HISTORY_FLOOR, &highest.to_be_bytes())?;
-    }
-    Ok(())
-}
+use crate::{
+    PruningConfig, PruningError, Result,
+    floor::{self, HISTORY_DROP, HISTORY_FLOOR, SUPERBLOCK},
+};
 
 pub(crate) fn validate_target(
     tx: &impl ReadTransaction,
@@ -57,7 +20,10 @@ pub(crate) fn validate_target(
     if requested > head {
         return Err(PruningError::CommitInFuture { requested, head });
     }
-    let floor = read_floor(tx, head)?;
+    let floor = floor(tx)?;
+    if floor > head {
+        return Err(PruningError::InvalidMetadata("history floor exceeds head"));
+    }
     let earliest = config.map_or(floor, |config| {
         head.saturating_sub(config.window()).max(floor)
     });
@@ -71,35 +37,34 @@ pub(crate) fn validate_target(
     Ok(())
 }
 
-fn read_floor(tx: &impl ReadTransaction, head: u64) -> Result<u64> {
-    let bytes = tx
-        .get(SUPERBLOCK, HISTORY_FLOOR)?
-        .ok_or(PruningError::InvalidHistoryMetadata(
-            "missing history floor",
-        ))?;
-    let floor = u64::from_be_bytes(
-        bytes
-            .try_into()
-            .map_err(|_| PruningError::InvalidHistoryMetadata("malformed history floor"))?,
-    );
-    if floor > head {
-        return Err(PruningError::InvalidHistoryMetadata(
-            "history floor exceeds head",
-        ));
+/// Raise the history floor to `to` unless it is past it, then delete the
+/// change and roots rows of commits before the floor, visiting up to `budget`
+/// rows from where the last run stopped (see [`floor::drop_below`]). Chain
+/// walks for targets at or after the floor never reach what is left.
+pub(crate) fn prune(tx: &mut impl WriteTransaction, to: u64, budget: usize) -> Result<()> {
+    let floor = floor(tx)?;
+    if to > floor {
+        tx.put(SUPERBLOCK, HISTORY_FLOOR, &to.to_be_bytes())?;
     }
-    Ok(floor)
+    let kinds = kind::CELL_CHANGE..=kind::ROOTS;
+    floor::drop_below(tx, HISTORY_DROP, floor.max(to), kinds, budget)
+}
+
+/// The earliest commit whose history is complete.
+pub(crate) fn floor(tx: &impl ReadTransaction) -> Result<u64> {
+    floor::read(tx, HISTORY_FLOOR)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golemdb_storage::{MemoryStore, StorageError, Store};
+    use golemdb_storage::{LOG, MemoryStore, Store, log_key, scan_prefix, split_log_key};
 
     #[test]
     fn supported_targets_respect_window_and_previous_cleanup() {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().unwrap();
-        initialize(&mut tx).unwrap();
+        floor::initialize(&mut tx).unwrap();
         for (head, floor, window, earliest) in [
             (0, 0, None, 0),
             (0, 0, Some(0), 0),
@@ -141,132 +106,141 @@ mod tests {
             }
             assert!(matches!(
                 validate_target(&tx, 10, 0, None),
-                Err(PruningError::InvalidHistoryMetadata(_))
+                Err(PruningError::InvalidMetadata(_))
             ));
         }
     }
 
+    /// Commits 1–4 each write a row of every kind. Pruning to 3 moves the
+    /// floor there and drops the change and roots rows of commits 1 and 2,
+    /// and keeps every trie row and everything from commit 3 on.
     #[test]
-    fn history_metadata_is_checked_and_never_reinitialized() {
+    fn pruning_drops_history_below_the_floor() {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().unwrap();
-        assert!(matches!(
-            validate(&tx, 0, 0),
-            Err(PruningError::InvalidHistoryMetadata(_))
-        ));
-        initialize(&mut tx).unwrap();
-        validate(&tx, 0, 0).unwrap();
-        assert_eq!(
-            tx.get(SUPERBLOCK, HISTORY_FLOOR).unwrap(),
-            Some(0u64.to_be_bytes().to_vec())
-        );
-        tx.put(SUPERBLOCK, HISTORY_FLOOR, &5u64.to_be_bytes())
-            .unwrap();
-        validate(&tx, 5, 0).unwrap();
-        assert!(matches!(
-            validate(&tx, 4, 0),
-            Err(PruningError::InvalidHistoryMetadata(_))
-        ));
-        assert!(matches!(
-            initialize(&mut tx),
-            Err(PruningError::Storage(StorageError::AlreadyExists))
-        ));
-        assert_eq!(
-            tx.get(SUPERBLOCK, HISTORY_FLOOR).unwrap(),
-            Some(5u64.to_be_bytes().to_vec())
-        );
-        tx.put(SUPERBLOCK, HISTORY_FLOOR, &[0; 7]).unwrap();
-        assert!(matches!(
-            validate(&tx, 5, 0),
-            Err(PruningError::InvalidHistoryMetadata(_))
-        ));
-    }
-}
-
-#[cfg(test)]
-mod sweep_tests {
-    use super::*;
-    use golemdb_cells::tables::HISTORY as CELLS;
-    use golemdb_history::{HistoryError, changeset_key};
-    use golemdb_index::tables::HISTORY as INDEX;
-    use golemdb_storage::{MemoryStore, Store};
-
-    #[test]
-    fn tables_drain_independently_and_floor_tracks_only_actual_removals() {
-        let store = MemoryStore::new();
-        let mut tx = store.begin_write().unwrap();
-        initialize(&mut tx).unwrap();
-        // Split the cell changes at commit 5 across batches.
-        for (commit, key) in [
-            (1, b"a"),
-            (2, b"a"),
-            (5, b"a"),
-            (5, b"b"),
-            (5, b"c"),
-            (9, b"a"),
-        ] {
-            CELLS.record(&mut tx, key, commit, None).unwrap();
+        floor::initialize(&mut tx).unwrap();
+        for commit in 1..=4 {
+            for kind in 0..=kind::INDEX_TRIE {
+                tx.put(LOG, &log_key(commit, kind, b"x"), b"row").unwrap();
+            }
         }
-        INDEX.record(&mut tx, b"i", 3, None).unwrap();
-        let batch = Batch {
-            min: 3,
-            max: 3,
-            max_wait: 4,
-        };
-        sweep(&mut tx, 10, 4, batch).unwrap();
-        assert_eq!(read_floor(&tx, 10).unwrap(), 0);
-        sweep(&mut tx, 10, 5, batch).unwrap();
-        assert_eq!(read_floor(&tx, 10).unwrap(), 5);
-        assert_eq!(
-            CELLS.read_commits(&tx, b"a").unwrap(),
-            [9].into_iter().collect()
-        );
-        assert!(
-            tx.get(CELLS.changeset, &changeset_key(5, b"b"))
-                .unwrap()
-                .is_some()
-        );
-        assert!(tx.get(INDEX.history, b"i").unwrap().is_some());
-        sweep(&mut tx, 11, 7, batch).unwrap(); // Index is old enough, cells still wait.
-        assert_eq!(read_floor(&tx, 11).unwrap(), 5);
-        assert!(tx.get(INDEX.history, b"i").unwrap().is_none());
-        sweep(&mut tx, 12, 9, batch).unwrap();
-        assert_eq!(read_floor(&tx, 12).unwrap(), 9);
-        assert!(tx.get(CELLS.history, b"b").unwrap().is_none());
-        sweep(&mut tx, 100, 100, batch).unwrap();
-        assert_eq!(read_floor(&tx, 100).unwrap(), 9);
+        prune(&mut tx, 3, usize::MAX).unwrap();
+        assert_eq!(floor(&tx).unwrap(), 3);
+        for row in scan_prefix(&tx, LOG, vec![]).unwrap() {
+            let (commit, kind, _) = split_log_key(&row.unwrap().0).unwrap();
+            assert!(commit >= 3 || kind >= kind::HISTORY_END);
+        }
+        let kept = scan_prefix(&tx, LOG, vec![]).unwrap().count();
+        assert_eq!(kept, 2 * 2 + 2 * 5);
     }
 
+    /// The floor moves to its target at once and never back, while each call
+    /// deletes at most its budget of the rows before it, from where the last
+    /// stopped, splitting a commit if need be.
     #[test]
-    fn malformed_keys_and_bitmaps_abort_the_batch() {
-        let db = MemoryStore::new();
-        let mut tx = db.begin_write().unwrap();
-        initialize(&mut tx).unwrap();
-        INDEX.record(&mut tx, b"i", 1, None).unwrap();
-        tx.commit().unwrap();
-        let batch = Batch {
-            min: 1,
-            max: 10,
-            max_wait: 0,
+    fn the_floor_moves_at_once_and_its_rows_trail() {
+        let store = MemoryStore::new();
+        let mut tx = store.begin_write().unwrap();
+        floor::initialize(&mut tx).unwrap();
+        for commit in 1..=4 {
+            for item in [&b"x"[..], b"y"] {
+                tx.put(LOG, &log_key(commit, kind::INDEX_CHANGE, item), b"row")
+                    .unwrap();
+            }
+        }
+        let history = |tx: &<MemoryStore as Store>::Write<'_>| {
+            let rows = scan_prefix(tx, LOG, vec![])
+                .unwrap()
+                .map(|row| row.unwrap().0);
+            rows.map(|key| split_log_key(&key).unwrap().0)
+                .collect::<Vec<_>>()
         };
-        let mut tx = db.begin_write().unwrap();
-        tx.put(INDEX.changeset, &[0; 7], b"").unwrap();
-        assert!(matches!(
-            sweep(&mut tx, 2, 2, batch),
-            Err(PruningError::History(
-                HistoryError::InvalidChangesetKey { .. }
-            ))
-        ));
-        tx.abort();
-        let mut tx = db.begin_write().unwrap();
-        tx.put(INDEX.history, b"i", b"malformed").unwrap();
-        assert!(matches!(
-            sweep(&mut tx, 2, 2, batch),
-            Err(PruningError::History(HistoryError::InvalidCommits { .. }))
-        ));
-        tx.abort();
-        let mut tx = db.begin_write().unwrap();
-        sweep(&mut tx, 2, 2, batch).unwrap();
-        assert_eq!(read_floor(&tx, 2).unwrap(), 1);
+        prune(&mut tx, 4, 3).unwrap();
+        assert_eq!(floor(&tx).unwrap(), 4);
+        assert_eq!(history(&tx), [2, 3, 3, 4, 4]);
+        // A lower target leaves the floor, and the rows still go.
+        prune(&mut tx, 2, 3).unwrap();
+        assert_eq!(floor(&tx).unwrap(), 4);
+        assert_eq!(history(&tx), [4, 4]);
+        prune(&mut tx, 5, usize::MAX).unwrap();
+        assert_eq!(floor(&tx).unwrap(), 5);
+        assert!(history(&tx).is_empty());
+    }
+
+    /// One commit changing many cells, then light commits under a small
+    /// window: the floor moves with the head, and the huge commit's change
+    /// rows go over several commits, in key order, each commit deleting at
+    /// most its budget. Reads at every commit from the floor on stay right
+    /// throughout.
+    #[test]
+    fn a_huge_commit_is_deleted_in_pieces() {
+        use golemdb_cells::{CellChange, CellKey, CellNameRef, CellReader, CellValue, Cells};
+        use golemdb_merkle::{Keccak256Hasher, RootRef};
+
+        use crate::{Pruner, budget};
+
+        const CELLS: u64 = 3_000;
+        const HUGE: u64 = 2;
+        const WINDOW: u64 = 2;
+        let store = MemoryStore::new();
+        let mut tx = store.begin_write().unwrap();
+        floor::initialize(&mut tx).unwrap();
+        tx.commit().unwrap();
+        let cells = Cells::new(&Keccak256Hasher);
+        let pruner = Pruner::new(PruningConfig::new(WINDOW).with_roll_age(WINDOW));
+        let key = |i: u64| CellKey::new(64, CellNameRef::raw(&i.to_be_bytes()));
+        // Commit 1 writes every cell, `HUGE` every cell again, and each later
+        // commit cell 0 alone, each with its commit.
+        let value = |i: u64, at: u64| {
+            (at > 0).then(|| CellValue::from_u64(if i == 0 { at } else { at.min(HUGE) }))
+        };
+        let history = |tx: &<MemoryStore as Store>::Write<'_>| -> Vec<Vec<u8>> {
+            let rows = scan_prefix(tx, LOG, vec![]).unwrap();
+            (rows.map(|row| row.unwrap().0))
+                .filter(|key| split_log_key(key).unwrap().1 < kind::HISTORY_END)
+                .collect()
+        };
+        let of = |rows: &[Vec<u8>], commit: u64| -> Vec<Vec<u8>> {
+            (rows.iter())
+                .filter(|key| split_log_key(key).unwrap().0 == commit)
+                .cloned()
+                .collect()
+        };
+        let (mut root, mut huge, mut pieces) = (RootRef::Empty, Vec::new(), 0);
+        for commit in 1..=12 {
+            let mut tx = store.begin_write().unwrap();
+            let changed = if commit <= HUGE { CELLS } else { 1 };
+            let changes = (0..changed).map(|i| CellChange::Put {
+                key: key(i),
+                value: CellValue::from_u64(commit),
+            });
+            root = cells.apply(&mut tx, commit, root, changes).unwrap().root;
+            let before = history(&tx);
+            let written = of(&before, commit).len();
+            pruner.prune_history(&mut tx, commit, written).unwrap();
+            let after = history(&tx);
+            let floor = floor(&tx).unwrap();
+            assert_eq!(floor, commit.saturating_sub(WINDOW));
+            let deleted = before.len() - after.len();
+            assert!(deleted <= budget(written), "{deleted} rows at {commit}");
+            if commit == HUGE {
+                huge = of(&after, HUGE);
+                assert_eq!(huge.len(), CELLS as usize);
+            }
+            let left = of(&after, HUGE);
+            assert!(huge.ends_with(&left), "out of key order at {commit}");
+            pieces += usize::from(left.len() < of(&before, HUGE).len());
+            tx.commit().unwrap();
+            let tx = store.begin_read().unwrap();
+            for at in floor..=commit {
+                let reader = CellReader::at(&tx, at);
+                for i in 0..CELLS {
+                    assert_eq!(reader.get(&key(i)).unwrap(), value(i, at), "{i} at {at}");
+                }
+            }
+        }
+        let tx = store.begin_write().unwrap();
+        assert!(of(&history(&tx), HUGE).is_empty());
+        assert!(pieces >= 3, "deleted in {pieces} commits");
     }
 }

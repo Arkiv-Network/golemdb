@@ -1,13 +1,15 @@
 use std::{cell::RefCell, collections::BTreeMap};
 
 use golemdb_cells::{
-    CellChange, CellError, CellKey, CellKind, CellNameRef, CellReader, CellValue, Cells, history,
-    tables,
+    CellChange, CellError, CellKey, CellKind, CellNameRef, CellReader, CellValue, Cells,
+    RECORD_ID_END, grave_key, row,
+    tables::{self, kind},
 };
-use golemdb_history::{HistoryError, changeset_key};
+use golemdb_history::{HistoryError, parse_change};
 use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_storage::{
     MemoryStore, ReadCursor, ReadTransaction, StorageError, Store, Table, WriteTransaction,
+    log_key, split_log_key,
 };
 use golemdb_storage_mdbx::MdbxStore;
 use proptest::prelude::*;
@@ -51,9 +53,6 @@ fn publish(
     let update = Cells::new(&Keccak256Hasher)
         .apply(&mut tx, commit, *root, changes)
         .unwrap();
-    if commit != 0 {
-        history::record_changes(&mut tx, commit, &update.changed_cells).unwrap();
-    }
     *root = update.root;
     tx.commit().unwrap();
 }
@@ -69,7 +68,18 @@ fn expected(state: &State, id: u64, users: bool) -> Vec<(CellKey, CellValue)> {
 fn check(tx: &impl ReadTransaction, snapshots: &[State], earliest: usize) {
     for (target, state) in snapshots.iter().enumerate().skip(earliest) {
         let reader = CellReader::at(tx, target as u64);
-        for id in [0, 1, 3, 4, 63, 64, 65, 66, u64::MAX - 1, u64::MAX] {
+        for id in [
+            0,
+            1,
+            3,
+            4,
+            63,
+            64,
+            65,
+            66,
+            RECORD_ID_END - 2,
+            RECORD_ID_END - 1,
+        ] {
             assert_eq!(
                 reader
                     .scan_record(id)
@@ -147,8 +157,8 @@ fn timeline(store: &impl Store) -> Vec<State> {
             put(3, b"\0\xff", CellValue::from_u64(1)),
             put(3, b"\xff", CellValue::from_u64(2)),
             put(63, b"neighbor", CellValue::from_u64(3)),
-            put(u64::MAX, b"\xff", CellValue::from_u64(4)),
-            put(u64::MAX, b"", CellValue::from_u64(5)),
+            put(RECORD_ID_END - 1, b"\xff", CellValue::from_u64(4)),
+            put(RECORD_ID_END - 1, b"", CellValue::from_u64(5)),
         ],
     );
     snapshots.push(state.clone());
@@ -167,7 +177,7 @@ fn timeline(store: &impl Store) -> Vec<State> {
             put(64, b"new", CellValue::from_str("future")),
             put(64, b"changed", CellValue::from_str("second")),
             delete(3, b"\0\xff"),
-            delete(u64::MAX, b"\xff"),
+            delete(RECORD_ID_END - 1, b"\xff"),
         ],
     );
     snapshots.push(state.clone());
@@ -182,7 +192,7 @@ fn timeline(store: &impl Store) -> Vec<State> {
             delete(64, b"temporary"),
             put(64, b"changed", CellValue::from_str("genesis")),
             put(3, b"\0\xff", CellValue::from_bool(true)),
-            delete(u64::MAX, b""),
+            delete(RECORD_ID_END - 1, b""),
         ],
     );
     snapshots.push(state.clone());
@@ -221,7 +231,7 @@ proptest! {
         let mut state = State::new();
         let mut root = RootRef::Empty;
         let mut snapshots = vec![state.clone()];
-        let ids = [0, 64, 65, u64::MAX];
+        let ids = [0, 64, 65, RECORD_ID_END - 1];
         let names = [b"a".as_slice(), b"ab", b"#key", b"$user", b"\0\xff"];
         for (step, (id, name, value)) in ops.into_iter().enumerate() {
             let change = match value {
@@ -297,7 +307,6 @@ impl<R: ReadTransaction> ReadTransaction for Observed<R> {
         inspect: impl FnOnce(Option<&[u8]>) -> T,
     ) -> golemdb_storage::Result<T> {
         self.accesses.borrow_mut().push(Access::Value(table));
-        assert_ne!(table, tables::CELL_HISTORY, "reuse the scanned commit set");
         if matches!(self.fail, Some(Fail::Value(t)) if t == table) {
             return Err(StorageError::Full);
         }
@@ -322,28 +331,33 @@ fn observed<R>(inner: R, fail: Option<Fail>) -> Observed<R> {
     }
 }
 
+/// Publish each commit's changes in turn from an empty store.
+fn published(commits: impl IntoIterator<Item = (u64, Vec<CellChange>)>) -> MemoryStore {
+    let store = MemoryStore::new();
+    let mut root = RootRef::Empty;
+    let mut state = State::new();
+    for (commit, changes) in commits {
+        publish(&store, &mut root, &mut state, commit, changes);
+    }
+    store
+}
+
 #[test]
 fn deleted_cells_are_scanned_without_live_point_lookups() {
-    let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
     let before = CellValue::from_u64(1);
     // The live cursor is ahead of "age" and exhausted when we reach "zip".
     let deleted = [key(64, b"age"), key(64, b"zip")];
-    for key in &deleted {
-        tables::HISTORY
-            .record(&mut tx, &key.encode(), 8, Some(before.encoded_bytes()))
-            .unwrap();
-    }
-    let color = key(64, b"color").encode();
-    tx.put(
-        tables::CELL,
-        &color,
-        CellValue::from_str("blue").encoded_bytes(),
-    )
-    .unwrap();
-    tables::HISTORY.record(&mut tx, &color, 9, None).unwrap();
-    tx.commit().unwrap();
-
+    let store = published([
+        (
+            1,
+            vec![
+                put(64, b"age", before.clone()),
+                put(64, b"zip", before.clone()),
+            ],
+        ),
+        (8, vec![delete(64, b"age"), delete(64, b"zip")]),
+        (9, vec![put(64, b"color", CellValue::from_str("blue"))]),
+    ]);
     let tx = observed(store.begin_read().unwrap(), Some(Fail::Value(tables::CELL)));
     let scan_at = |target| {
         CellReader::at(&tx, target)
@@ -358,27 +372,23 @@ fn deleted_cells_are_scanned_without_live_point_lookups() {
 
 #[test]
 fn absent_candidates_are_lazy_budgetable_and_do_not_copy_live_payloads() {
-    let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
-    for n in 0..1000 {
-        let key = key(64, format!("cell{n:04}").as_bytes()).encode();
-        tx.put(
-            tables::CELL,
-            &key,
-            CellValue::from_str("created later").encoded_bytes(),
-        )
-        .unwrap();
-        tables::HISTORY.record(&mut tx, &key, 1, None).unwrap();
-    }
-    tx.commit().unwrap();
+    let store = published([
+        (0, vec![]),
+        (
+            1,
+            (0..1000)
+                .map(|n| {
+                    let name = format!("cell{n:04}");
+                    put(64, name.as_bytes(), CellValue::from_str("created later"))
+                })
+                .collect(),
+        ),
+    ]);
     let tx = observed(store.begin_read().unwrap(), None);
     let mut scan = CellReader::at(&tx, 0).scan_record(64).unwrap();
     assert_eq!(
         tx.accesses.take(),
-        [
-            Access::Open(tables::CELL),
-            Access::Open(tables::CELL_HISTORY)
-        ]
+        [Access::Open(tables::CELL), Access::Open(tables::CELL)]
     );
     let mut attempts = 0;
     let result: Result<Option<()>, Box<dyn std::error::Error>> = scan.next_with(
@@ -398,29 +408,10 @@ fn absent_candidates_are_lazy_budgetable_and_do_not_copy_live_payloads() {
     );
     assert_eq!(result.unwrap_err().to_string(), "budget exhausted");
     assert_eq!(attempts, 4);
+    // Two live rows and the empty dead region; creations are absent before
+    // their commit without reading a change row.
     let accesses = tx.accesses.take();
-    assert_eq!(
-        accesses
-            .iter()
-            .filter(|a| **a == Access::Next(tables::CELL))
-            .count(),
-        3
-    );
-    assert_eq!(
-        accesses
-            .iter()
-            .filter(|a| **a == Access::Next(tables::CELL_HISTORY))
-            .count(),
-        3
-    );
-    assert_eq!(
-        accesses
-            .iter()
-            .filter(|a| **a == Access::Value(tables::CELL_CHANGE_SET))
-            .count(),
-        3
-    );
-    assert!(!accesses.contains(&Access::Value(tables::CELL)));
+    assert_eq!(accesses, [const { Access::Next(tables::CELL) }; 3]);
     assert!(scan.next().is_none());
     assert!(scan.next().is_none());
     assert!(tx.accesses.take().is_empty());
@@ -428,15 +419,16 @@ fn absent_candidates_are_lazy_budgetable_and_do_not_copy_live_payloads() {
 
 #[test]
 fn hooks_can_refuse_before_any_row_or_before_copying_a_selected_payload() {
-    let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
-    let k = key(64, b"large").encode();
-    let value = CellValue::from_bytes(&[9; 100_000]);
-    tx.put(tables::CELL, &k, value.encoded_bytes()).unwrap();
-    tables::HISTORY
-        .record(&mut tx, &k, 1, Some(value.encoded_bytes()))
-        .unwrap();
-    tx.commit().unwrap();
+    let store = published([
+        (
+            0,
+            vec![put(64, b"large", CellValue::from_bytes(&[9; 100_000]))],
+        ),
+        (
+            1,
+            vec![put(64, b"large", CellValue::from_bytes(&[8; 100_000]))],
+        ),
+    ]);
     for target in [None, Some(0), Some(1)] {
         let tx = observed(store.begin_read().unwrap(), None);
         let reader = target.map_or_else(|| CellReader::new(&tx), |t| CellReader::at(&tx, t));
@@ -484,7 +476,9 @@ fn hooks_can_refuse_before_any_row_or_before_copying_a_selected_payload() {
             );
             assert_eq!(result.unwrap(), expected);
         }
-        assert_eq!(attempts, if target.is_none() { 2 } else { 6 }); // Includes terminal probes.
+        // Includes terminal probes. Historically: both sides' first rows,
+        // then the live row in place (at 1) or its change row (at 0).
+        assert_eq!(attempts, if target.is_none() { 2 } else { 4 });
         tx.accesses.take();
         let result: golemdb_cells::Result<Option<()>> = scan.next_with(
             &mut (),
@@ -498,18 +492,22 @@ fn hooks_can_refuse_before_any_row_or_before_copying_a_selected_payload() {
 }
 
 #[test]
-fn user_scans_skip_identity_and_metadata_in_both_tables() {
+fn user_scans_skip_identity_and_metadata_in_live_and_dead_rows() {
     let store = MemoryStore::new();
     let mut tx = store.begin_write().unwrap();
     for name in [b"#key".as_slice(), b"#meta"] {
         let k = key(64, name).encode();
         tx.put(tables::CELL, &k, b"invalid").unwrap();
-        tx.put(tables::CELL_HISTORY, &k, b"invalid").unwrap();
+        tx.put(tables::CELL, &grave_key(&k), b"invalid").unwrap();
     }
     let user = key(64, b"$user");
     let value = CellValue::from_u64(7);
-    tx.put(tables::CELL, &user.encode(), value.encoded_bytes())
-        .unwrap();
+    tx.put(
+        tables::CELL,
+        &user.encode(),
+        &row::created(value.encoded_bytes(), 0),
+    )
+    .unwrap();
     tx.commit().unwrap();
     let tx = store.begin_read().unwrap();
     for reader in [CellReader::new(&tx), CellReader::at(&tx, 0)] {
@@ -527,19 +525,13 @@ fn user_scans_skip_identity_and_metadata_in_both_tables() {
 
 #[test]
 fn storage_errors_from_either_cursor_or_selected_value_are_terminal() {
-    let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
-    let k = key(64, b"a").encode();
-    tx.put(tables::CELL, &k, CellValue::from_u64(2).encoded_bytes())
-        .unwrap();
-    tables::HISTORY
-        .record(&mut tx, &k, 1, Some(CellValue::from_u64(1).encoded_bytes()))
-        .unwrap();
-    tx.commit().unwrap();
+    let store = published([
+        (0, vec![put(64, b"a", CellValue::from_u64(1))]),
+        (1, vec![put(64, b"a", CellValue::from_u64(2))]),
+    ]);
     for (target, fail) in [
         (0, Fail::Cursor(tables::CELL)),
-        (0, Fail::Cursor(tables::CELL_HISTORY)),
-        (0, Fail::Value(tables::CELL_CHANGE_SET)),
+        (0, Fail::Value(tables::LOG)),
         (1, Fail::Value(tables::CELL)),
     ] {
         let tx = observed(store.begin_read().unwrap(), Some(fail));
@@ -560,26 +552,25 @@ fn storage_errors_from_either_cursor_or_selected_value_are_terminal() {
 
 #[test]
 fn selected_corruption_fails_lazily_and_shadowed_live_bytes_are_not_decoded() {
-    let store = MemoryStore::new();
     let k = key(64, b"b").encode();
-    let cs = changeset_key(1, &k);
+    let change = log_key(1, kind::CELL_CHANGE, &k);
+    let store = published([
+        (
+            0,
+            vec![
+                put(64, b"a", CellValue::from_u64(1)),
+                put(64, b"b", CellValue::from_u64(2)),
+                put(64, b"c", CellValue::from_u64(3)),
+            ],
+        ),
+        (1, vec![put(64, b"b", CellValue::from_u64(4))]),
+    ]);
+    // The live row's value is not read at 0: only its node.
     let mut tx = store.begin_write().unwrap();
-    tx.put(
-        tables::CELL,
-        &key(64, b"a").encode(),
-        CellValue::from_u64(1).encoded_bytes(),
-    )
-    .unwrap();
-    tx.put(tables::CELL, &k, b"broken live").unwrap();
-    tables::HISTORY
-        .record(&mut tx, &k, 1, Some(CellValue::from_u64(2).encoded_bytes()))
+    let live = tx.get(tables::CELL, &k).unwrap().unwrap();
+    let node = row::split(&live).unwrap().1;
+    tx.put(tables::CELL, &k, &row::join(b"broken live", &node))
         .unwrap();
-    tx.put(
-        tables::CELL,
-        &key(64, b"c").encode(),
-        CellValue::from_u64(3).encoded_bytes(),
-    )
-    .unwrap();
     tx.commit().unwrap();
     let tx = store.begin_read().unwrap();
     let actual = CellReader::at(&tx, 0)
@@ -589,16 +580,22 @@ fn selected_corruption_fails_lazily_and_shadowed_live_bytes_are_not_decoded() {
         .unwrap();
     assert_eq!(actual.len(), 3);
     assert_eq!(actual[1].1, CellValue::from_u64(2));
+    let logged = tx.get(tables::LOG, &change).unwrap().unwrap();
+    let preimage = parse_change(1, &logged).unwrap().1.len();
     drop(tx);
     for defect in 0..4 {
         let mut tx = store.begin_write().unwrap();
         match defect {
             0 => {
-                tx.delete(tables::CELL_CHANGE_SET, &cs).unwrap();
+                tx.delete(tables::LOG, &change).unwrap();
             }
-            1 => tx.put(tables::CELL_CHANGE_SET, &cs, &[0]).unwrap(),
-            2 => tx.put(tables::CELL_HISTORY, &k, &[0]).unwrap(),
-            3 => tx.put(tables::CELL, &k, b"").unwrap(),
+            1 => {
+                let links = &logged[..logged.len() - preimage];
+                tx.put(tables::LOG, &change, &[links, &[0]].concat())
+                    .unwrap();
+            }
+            2 => tx.put(tables::CELL, &k, b"").unwrap(),
+            3 => tx.put(tables::CELL, &k, &row::join(b"", &node)).unwrap(),
             _ => unreachable!(),
         }
         let mut scan = CellReader::at(&tx, if defect == 3 { 1 } else { 0 })
@@ -606,9 +603,9 @@ fn selected_corruption_fails_lazily_and_shadowed_live_bytes_are_not_decoded() {
             .unwrap();
         assert_eq!(scan.next().unwrap().unwrap().0, key(64, b"a"));
         match (defect, scan.next()) {
-            (0, Some(Err(CellError::History(HistoryError::MissingPreimage { .. }))))
+            (0, Some(Err(CellError::History(HistoryError::MissingChange { .. }))))
             | (1 | 3, Some(Err(CellError::Value(_))))
-            | (2, Some(Err(CellError::History(HistoryError::InvalidCommits { .. })))) => (),
+            | (2, Some(Err(CellError::Corruption(_)))) => (),
             (_, other) => panic!("wrong error for defect {defect}: {other:?}"),
         }
         assert!(scan.next().is_none());
@@ -621,14 +618,25 @@ fn check_partial_cleanup(store: &impl Store) {
     let snapshots = timeline(store);
     let old = store.begin_read().unwrap();
     let mut earliest = 0;
+    // Test-only cleanup of the change rows through commit 2, three at a time in
+    // key order, as pruning drops history below its floor.
     loop {
         let mut tx = store.begin_write().unwrap();
-        let highest = tables::HISTORY
-            .prune_batch(&mut tx, 2, 3, |_, _| true)
-            .unwrap();
+        let batch: Vec<_> = golemdb_storage::scan_prefix(&tx, tables::LOG, vec![])
+            .unwrap()
+            .map(|row| row.unwrap().0)
+            .filter(|key| {
+                let (commit, row_kind, _) = split_log_key(key).unwrap();
+                commit <= 2 && row_kind == kind::CELL_CHANGE
+            })
+            .take(3)
+            .collect();
+        let Some(last) = batch.last() else { break };
+        earliest = split_log_key(last).unwrap().0 as usize;
+        for key in &batch {
+            tx.delete(tables::LOG, key).unwrap();
+        }
         tx.commit().unwrap();
-        let Some(highest) = highest else { break };
-        earliest = highest as usize;
         check(&store.begin_read().unwrap(), &snapshots, earliest);
     }
     assert_eq!(earliest, 2);

@@ -1,16 +1,16 @@
-use golemdb_history::{HistoryError, ReadOperation, ValueSource};
+use golemdb_history::{HistoryError, ReadOperation};
 use golemdb_merkle::{HashProvider, RootRef};
 use golemdb_storage::{ReadCursor, ReadTransaction};
 
 use super::Index;
 use crate::{
     Bitmap, BitmapContainer, ContainerScan, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Regions,
-    Result, TermRange, TermScan, TermsWithin, confined, tables,
+    Result, TermRange, TermScan, TermsWithin, confined, history, row, tables,
 };
 
 /// Committed container reads from one caller-owned snapshot, without a hash
 /// provider. These flat reads validate codecs but do not authenticate a root.
-/// Historical scans discover both live and deleted containers and resolve them
+/// Historical scans discover both live containers and graves and resolve them
 /// independently before assembling each term's postings.
 pub struct IndexReader<'tx, R: ReadTransaction> {
     tx: &'tx R,
@@ -56,9 +56,11 @@ impl<'tx, R: ReadTransaction> IndexReader<'tx, R> {
     }
 
     /// Inspect borrowed bytes before domain parsing/copying. `before` authorizes
-    /// each lookup and commit-set package; a callback returning `Ok(())` permits
-    /// internal reads without charging. Empty pre-images mean absence; missing
-    /// selected changesets fail and empty live rows remain visible to validation.
+    /// each lookup: the live row, a deleted container's grave, and each change
+    /// row a historical read follows; a callback returning `Ok(())` permits
+    /// internal reads without charging. An empty pre-image means absence; a
+    /// missing selected change row fails, and an empty live container reaches
+    /// `inspect`, for decoding to refuse.
     pub fn with_encoded_container_with_callbacks<C, T, E>(
         &self,
         key: &IndexKey,
@@ -70,34 +72,20 @@ impl<'tx, R: ReadTransaction> IndexReader<'tx, R> {
         E: From<crate::IndexError> + From<HistoryError>,
     {
         let encoded = key.encode();
-        let key = encoded.as_slice();
         let Some(target) = self.target else {
             before(context, ReadOperation::Lookup(tables::INDEX))?;
             return self
                 .tx
-                .with_value(tables::INDEX, key, |raw| inspect(context, raw))
+                .with_value(tables::INDEX, &encoded, |raw| {
+                    inspect(context, raw.map(row::value).transpose()?)
+                })
                 .map_err(crate::IndexError::from)?;
         };
-        tables::HISTORY.with_resolved_with_callbacks(
-            self.tx,
-            key,
-            target,
-            &mut (context, &mut before),
-            |(context, before), work| before(context, work),
-            |(context, before), source| match source {
-                ValueSource::Preimage(bytes) => inspect(context, bytes),
-                ValueSource::Live => {
-                    before(context, ReadOperation::Lookup(tables::INDEX))?;
-                    self.tx
-                        .with_value(tables::INDEX, key, |raw| inspect(context, raw))
-                        .map_err(crate::IndexError::from)?
-                }
-            },
-        )
+        history::with_encoded_container(self.tx, &encoded, target, context, before, inspect)
     }
 
-    /// Present containers of exactly one term, in `hi48` order. Also discovers
-    /// containers deleted since the target. No rows are fetched at construction.
+    /// Present containers of exactly one term, in `hi48` order. At a target,
+    /// also discovers the term's graves. No rows are fetched at construction.
     pub fn containers_for_term(&self, term: &IndexTerm) -> Result<ContainerScan<'tx, R>> {
         ContainerScan::for_term(self.tx, self.target, term)
     }
@@ -143,7 +131,7 @@ impl<'tx, R: ReadTransaction> IndexReader<'tx, R> {
     /// over, and the read then seeks to the next wanted region. So it seeks
     /// at most once per wanted region and passes over at most one key per
     /// wanted region, however many containers the term has. At a historical
-    /// target the keys are the live and history tables' merged, and a table
+    /// target the keys are the term's live rows and graves merged, and a side
     /// whose next key already lies past a seek is not sought.
     pub fn postings_within(&self, term: &IndexTerm, regions: &Regions) -> Result<Bitmap> {
         confined::postings_within(self.tx, self.target, term, regions)
@@ -167,9 +155,10 @@ impl<'tx, R: ReadTransaction> IndexReader<'tx, R> {
     }
 }
 
-/// Whether `term` has postings: one seek to its first container row, decoding
-/// only its key without copying the container, and without traversing the
-/// trie. A row under `term` whose key is not an `Index` key is an error.
+/// Whether `term` has postings: one seek to its first row, decoding only its
+/// key without copying the container, and without traversing the trie.
+/// Graves sort after every live row, so a row under `term` is live. A row under
+/// `term` whose key is not an `Index` key is an error.
 pub fn term_exists(tx: &impl ReadTransaction, term: &IndexTerm) -> Result<bool> {
     let term = term.as_bytes();
     tx.cursor(tables::INDEX, term)?.with_next(|row| match row {
@@ -179,7 +168,7 @@ pub fn term_exists(tx: &impl ReadTransaction, term: &IndexTerm) -> Result<bool> 
 }
 
 impl<H: HashProvider> Index<'_, H> {
-    /// Validate a stored root, such as one read from `Roots`. Empty/singleton
+    /// Validate a stored root, such as one read from a roots row. Empty/singleton
     /// roots are checked against the container table from this snapshot. This
     /// does not audit all descendants of a branch root.
     pub fn validate_root(
