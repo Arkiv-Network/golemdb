@@ -261,6 +261,17 @@ fn query(c: &mut Criterion) {
     union.query("nested", Filter::And(vec![either, is("skewed", "small-1")]));
     union.finish();
 
+    let mut not = Group::new(c, &fixture, "not");
+    let not_q0 = || Filter::Not(Box::new(q0()));
+    // skewed = 'big' AND NOT quarter = 'q0': eq/and_big_quarter's reads
+    let big_not_q0 = Filter::And(vec![is("skewed", "big"), not_q0()]);
+    not.query("and_not", big_not_q0);
+    // NOT quarter = 'q0': all live records less q0
+    not.query("standalone", not_q0());
+    // COUNT(NOT quarter = 'q0')
+    not.count("standalone_count", not_q0());
+    not.finish();
+
     let by_number = |op: QueryOp| op.sort([SortKey::asc("number", marker::U64)]);
     let mut sort = Group::new(c, &fixture, "sort");
     // quarter = 'q0' ORDER BY number
