@@ -54,7 +54,8 @@ impl Genesis {
     }
 
     pub fn from_yaml(yaml: &str) -> OpenResult<Self> {
-        let genesis: Self = serde_saphyr::from_str(yaml).map_err(OpenError::Yaml)?;
+        let genesis: Self =
+            serde_saphyr::from_str(yaml).map_err(|error| OpenError::Yaml(error.into()))?;
         genesis.validate_immutable_data()?;
         Ok(genesis)
     }

@@ -341,9 +341,7 @@ fn metadata_checks(store: impl Store + Clone + Send + Sync + 'static) {
         tx.commit().unwrap();
         assert!(matches!(
             Database::from_store(store.clone(), &cfg),
-            Err(OpenError::Pruning(
-                golemdb_pruning::PruningError::InvalidHistoryMetadata(_)
-            ))
+            Err(OpenError::CorruptState(_))
         ));
         assert_eq!(
             store

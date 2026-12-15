@@ -185,7 +185,7 @@ fn invalid_initial_model_is_rejected_before_genesis_publication() {
         let store = MemoryStore::new();
         assert!(matches!(
             Database::from_store(store.clone(), &bad),
-            Err(OpenError::Metering(_))
+            Err(OpenError::InvalidConfig(_))
         ));
         assert!(store.begin_write().unwrap().is_empty().unwrap());
     }
@@ -247,15 +247,7 @@ fn reopening_loads_committed_weights_instead_of_replacing_them_with_genesis() {
 
 #[test]
 fn reopening_refuses_malformed_or_unsupported_active_models() {
-    for value in [
-        CellValue::from_bytes(&[0; 23]),
-        CellValue::from_bytes(
-            &[0u64.to_be_bytes(), 99u64.to_be_bytes(), 0u64.to_be_bytes()].concat(),
-        ),
-        CellValue::from_bytes(
-            &[0u64.to_be_bytes(), 2u64.to_be_bytes(), 99u64.to_be_bytes()].concat(),
-        ),
-    ] {
+    let reopen = |value| {
         let cfg = config(HashAlgorithm::Keccak256);
         let store = MemoryStore::new();
         drop(Database::from_store(store.clone(), &cfg).unwrap());
@@ -264,11 +256,24 @@ fn reopening_refuses_malformed_or_unsupported_active_models() {
             CellNameRef::raw(&1u64.to_be_bytes()),
         );
         mutate(store.clone(), Keccak256Hasher, key, value);
-        assert!(matches!(
-            Database::from_store(store, &cfg),
-            Err(OpenError::Metering(_))
-        ));
-    }
+        Database::from_store(store, &cfg)
+    };
+    assert!(matches!(
+        reopen(CellValue::from_bytes(&[0; 23])),
+        Err(OpenError::CorruptState(_))
+    ));
+    assert!(matches!(
+        reopen(CellValue::from_bytes(
+            &[0u64.to_be_bytes(), 99u64.to_be_bytes(), 0u64.to_be_bytes()].concat(),
+        )),
+        Err(OpenError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        reopen(CellValue::from_bytes(
+            &[0u64.to_be_bytes(), 2u64.to_be_bytes(), 99u64.to_be_bytes()].concat(),
+        )),
+        Err(OpenError::InvalidConfig(_))
+    ));
 }
 
 #[test]

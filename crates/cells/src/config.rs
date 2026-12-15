@@ -44,6 +44,7 @@ impl CellLimits {
     }
 }
 
+/// A `str` or `bytes` value over its configured size limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellLimitError {
     pub ty: CellType,

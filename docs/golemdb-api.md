@@ -338,7 +338,7 @@ Failures are `CorruptState`. This is startup validation, not an audit of every u
 | `GenesisMismatch` | the supplied genesis differs from the stored one |
 | `CorruptState(&str)` | incomplete or inconsistent stored state |
 | `UnsupportedFormat(u32)`, `UnsupportedHash(u16)`, `UnsupportedRoaring(u16)` | unknown format identifiers |
-| `Storage`, `Cells`, `Branch`, `Index` | lower-layer failures, as sources |
+| `Internal` | lower-layer failures, as sources |
 
 ---
 
