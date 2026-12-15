@@ -47,7 +47,7 @@ fn query_limits_cap_a_query_and_a_count() {
         max_sort_keys: 1,
     };
     let db = Database::from_store(MemoryStore::new(), &config()).unwrap();
-    let query = |filter| QueryOp::from_filter(filter, BUDGET).query_limits(limits);
+    let query = |filter| QueryOp::from_filter(filter, limits, BUDGET);
 
     assert!(db.query(None, query(nested(2)).limit(3)).result.is_ok());
     let by_age = SortKey::asc("age", marker::I32);
@@ -59,12 +59,12 @@ fn query_limits_cap_a_query_and_a_count() {
 
     assert_eq!(exceeded(&db, query(nested(3))), ("filter depth", 2));
     assert_eq!(exceeded(&db, query(red()).limit(4)), ("query limit", 3));
-    let default = QueryOp::from_filter(red(), BUDGET).limit(4);
-    assert!(db.query(None, default).result.is_ok());
+    let looser = QueryOp::from_filter(red(), crate::LIMITS, BUDGET).limit(4);
+    assert!(db.query(None, looser).result.is_ok());
     let two_keys = query(red()).sort([by_age, SortKey::asc("color", marker::Str)]);
     assert_eq!(exceeded(&db, two_keys), ("sort key count", 1));
 
-    let count = |filter| CountOp::filter(filter, BUDGET).query_limits(limits);
+    let count = |filter| CountOp::filter(filter, limits, BUDGET);
     assert!(db.count(None, count(nested(2))).result.is_ok());
     assert!(matches!(
         db.count(None, count(nested(3))).result,
@@ -80,9 +80,9 @@ fn a_depth_cap_above_the_ceiling_holds_as_the_ceiling() {
     let db = Database::from_store(MemoryStore::new(), &config()).unwrap();
     let limits = QueryLimits {
         max_query_depth: u32::MAX,
-        ..QueryLimits::DEFAULT
+        ..crate::LIMITS
     };
-    let query = |depth| QueryOp::from_filter(nested(depth), BUDGET).query_limits(limits);
+    let query = |depth| QueryOp::from_filter(nested(depth), limits, BUDGET);
     let ceiling = QueryLimits::DEPTH_CEILING;
     assert!(db.query(None, query(ceiling)).result.is_ok());
     assert_eq!(exceeded(&db, query(ceiling + 1)), ("filter depth", ceiling));

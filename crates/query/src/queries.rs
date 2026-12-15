@@ -202,23 +202,10 @@ impl QueryLimits {
     /// to fit it.
     pub const DEPTH_CEILING: u32 = 64;
 
-    /// The limits used when none are given.
-    pub const DEFAULT: Self = Self {
-        max_query_depth: Self::DEPTH_CEILING,
-        max_query_limit: 100,
-        max_sort_keys: 4,
-    };
-
     /// The depth cap admission applies: `max_query_depth`, held to
     /// [`Self::DEPTH_CEILING`].
     fn max_depth(self) -> u32 {
         self.max_query_depth.min(Self::DEPTH_CEILING)
-    }
-}
-
-impl Default for QueryLimits {
-    fn default() -> Self {
-        Self::DEFAULT
     }
 }
 

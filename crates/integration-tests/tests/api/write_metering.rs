@@ -370,10 +370,13 @@ fn queries_remain_unmetered_while_get_uses_shared_read_weights() {
         };
         let query = db.query(
             None,
-            QueryOp::from_filter(filter.clone(), Budget::Limited(0)),
+            QueryOp::from_filter(filter.clone(), crate::LIMITS, Budget::Limited(0)),
         );
         assert_eq!(query.result.unwrap().records.len(), 1);
-        let count = db.count(None, CountOp::filter(filter, Budget::Limited(0)));
+        let count = db.count(
+            None,
+            CountOp::filter(filter, crate::LIMITS, Budget::Limited(0)),
+        );
         assert_eq!(count.result.unwrap(), 1);
         for receipt in [query.receipt, count.receipt] {
             assert_eq!(receipt.priced_at, Some(head));

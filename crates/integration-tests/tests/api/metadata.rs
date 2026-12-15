@@ -114,6 +114,7 @@ fn metadata_tracks_receipts_kind_changes_removals_rollback_and_query_projections
                     field: CellNameRef::raw(b"color").into(),
                     value: EqValue::of(marker::Str, "red"),
                 },
+                crate::LIMITS,
                 BUDGET,
             )
         };

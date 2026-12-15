@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use golemdb_api::{
     Api, Bounds, Budget, CellNameRef, CellValue, CountOp, Database, EqValue, Filter, InValues,
-    QueryOp,
+    QueryLimits, QueryOp,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -17,6 +17,12 @@ use crate::config::{self, Query, Rank, Scenario};
 use crate::generate::{Generator, scramble};
 use crate::quantile;
 use crate::workloads::csv;
+
+const LIMITS: QueryLimits = QueryLimits {
+    max_query_depth: QueryLimits::DEPTH_CEILING,
+    max_query_limit: 100,
+    max_sort_keys: 4,
+};
 
 pub const LOG: &str = "queries.csv";
 pub const HEADER: &str = "commit,records,query,matches,returned,runs,first_ms,p50_ms,p99_ms,max_ms";
@@ -126,9 +132,13 @@ enum Op {
 fn op(query: &Query, generator: &Generator, rng: &mut ChaCha8Rng) -> Result<Op> {
     let filter = build(&query.filter, generator, rng)?;
     if query.count {
-        return Ok(Op::Count(CountOp::filter(filter, Budget::Unlimited)));
+        return Ok(Op::Count(CountOp::filter(
+            filter,
+            LIMITS,
+            Budget::Unlimited,
+        )));
     }
-    let mut op = QueryOp::from_filter(filter, Budget::Unlimited).with_total();
+    let mut op = QueryOp::from_filter(filter, LIMITS, Budget::Unlimited).with_total();
     if let Some(limit) = query.limit {
         op = op.limit(limit);
     }

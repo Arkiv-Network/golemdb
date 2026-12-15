@@ -14,7 +14,7 @@ use golemdb_merkle::Keccak256Hasher;
 use golemdb_query::{FetchAndSort, Queries, QueryError, QueryLimits, QueryRequest};
 use golemdb_record::RecordError;
 use golemdb_storage::MemoryStore;
-use support::{TestDb, eq, key, range, record};
+use support::{LIMITS, TestDb, eq, key, range, record};
 
 fn blue() -> CellValue {
     CellValue::from_str("blue")
@@ -67,7 +67,11 @@ fn records_are_returned_as_get_returns_them() {
         .db
         .query(
             None,
-            QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX)),
+            QueryOp::from_filter(
+                eq("color", blue()),
+                LIMITS,
+                golemdb_api::Budget::Limited(u64::MAX),
+            ),
         )
         .into_result()
         .unwrap();
@@ -96,8 +100,12 @@ fn records_come_in_creation_order() {
 #[test]
 fn projection_selects_cells_as_get_does() {
     let test = colors();
-    let op = QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX))
-        .only(["size", "note", "missing"]);
+    let op = QueryOp::from_filter(
+        eq("color", blue()),
+        LIMITS,
+        golemdb_api::Budget::Limited(u64::MAX),
+    )
+    .only(["size", "note", "missing"]);
     let page = test.db.query(None, op).into_result().unwrap();
     let get = |n| {
         let op = RecordOp::get(key(n), golemdb_api::Budget::Limited(u64::MAX))
@@ -106,8 +114,12 @@ fn projection_selects_cells_as_get_does() {
     };
     assert_eq!(page.records, [get(1), get(3)]);
 
-    let empty = QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX))
-        .only(Vec::<&str>::new());
+    let empty = QueryOp::from_filter(
+        eq("color", blue()),
+        LIMITS,
+        golemdb_api::Budget::Limited(u64::MAX),
+    )
+    .only(Vec::<&str>::new());
     let page = test.db.query(None, empty).into_result().unwrap();
     assert!(page.records.iter().all(|record| record.cells.is_empty()));
     assert_eq!(page.records.len(), 2);
@@ -120,13 +132,18 @@ fn total_matched_only_when_asked() {
     assert_eq!(
         query(QueryOp::from_filter(
             eq("color", blue()),
+            LIMITS,
             golemdb_api::Budget::Limited(u64::MAX)
         ))
         .total_matched,
         None
     );
-    let op = QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX))
-        .with_total();
+    let op = QueryOp::from_filter(
+        eq("color", blue()),
+        LIMITS,
+        golemdb_api::Budget::Limited(u64::MAX),
+    )
+    .with_total();
     assert_eq!(query(op).total_matched, Some(2));
 }
 
@@ -139,7 +156,11 @@ fn pages_report_the_commit_they_read() {
         .db
         .query(
             None,
-            QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX)),
+            QueryOp::from_filter(
+                eq("color", blue()),
+                LIMITS,
+                golemdb_api::Budget::Limited(u64::MAX),
+            ),
         )
         .into_result()
         .unwrap();
@@ -151,14 +172,22 @@ fn pages_report_the_commit_they_read() {
 fn the_head_commit_can_be_named() {
     let test = colors();
     let head = test.db.head().unwrap();
-    let op = QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX));
+    let op = QueryOp::from_filter(
+        eq("color", blue()),
+        LIMITS,
+        golemdb_api::Budget::Limited(u64::MAX),
+    );
     let page = test.db.query(Some(head), op).into_result().unwrap();
     assert_eq!(page.evaluated_at, head);
     let count = test
         .db
         .count(
             Some(head),
-            CountOp::filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX)),
+            CountOp::filter(
+                eq("color", blue()),
+                LIMITS,
+                golemdb_api::Budget::Limited(u64::MAX),
+            ),
         )
         .into_result()
         .unwrap();
@@ -174,7 +203,11 @@ fn other_commits_are_unavailable() {
         .db
         .query(
             Some(older),
-            QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX)),
+            QueryOp::from_filter(
+                eq("color", blue()),
+                LIMITS,
+                golemdb_api::Budget::Limited(u64::MAX),
+            ),
         )
         .into_result();
     assert!(matches!(
@@ -202,12 +235,20 @@ fn pending_branch_work_is_invisible() {
 #[test]
 fn the_budget_is_accepted_but_not_enforced_yet() {
     let test = colors();
-    let op = QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX))
-        .budget(Budget::Limited(0));
+    let op = QueryOp::from_filter(
+        eq("color", blue()),
+        LIMITS,
+        golemdb_api::Budget::Limited(u64::MAX),
+    )
+    .budget(Budget::Limited(0));
     let page = test.db.query(None, op).into_result().unwrap();
     assert_eq!(page.records.len(), 2);
-    let op = CountOp::filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX))
-        .budget(Budget::Limited(0));
+    let op = CountOp::filter(
+        eq("color", blue()),
+        LIMITS,
+        golemdb_api::Budget::Limited(u64::MAX),
+    )
+    .budget(Budget::Limited(0));
     assert_eq!(test.db.count(None, op).into_result().unwrap(), 2);
 }
 
@@ -237,7 +278,7 @@ fn snapshot_selection_precedes_admission() {
         .db
         .query(
             older,
-            QueryOp::from_filter(invalid(), golemdb_api::Budget::Limited(u64::MAX)),
+            QueryOp::from_filter(invalid(), LIMITS, golemdb_api::Budget::Limited(u64::MAX)),
         )
         .into_result();
     assert!(matches!(query, Err(ApiError::CommitUnavailable { .. })));
@@ -245,14 +286,14 @@ fn snapshot_selection_precedes_admission() {
         .db
         .count(
             older,
-            CountOp::filter(invalid(), golemdb_api::Budget::Limited(u64::MAX)),
+            CountOp::filter(invalid(), LIMITS, golemdb_api::Budget::Limited(u64::MAX)),
         )
         .into_result();
     assert!(matches!(count, Err(ApiError::CommitUnavailable { .. })));
 }
 
-/// The page size of `Database`'s default query limits.
-const MAX_QUERY_LIMIT: u32 = QueryLimits::DEFAULT.max_query_limit;
+/// The page size of the tests' query limits.
+const MAX_QUERY_LIMIT: u32 = LIMITS.max_query_limit;
 
 #[test]
 fn a_page_holds_the_first_matches_up_to_the_page_size() {
@@ -273,7 +314,7 @@ fn a_page_holds_the_first_matches_up_to_the_page_size() {
         )
     };
     let page = |max: u32| {
-        let op = QueryOp::from_filter(at_most(max), Budget::Limited(u64::MAX)).with_total();
+        let op = QueryOp::from_filter(at_most(max), LIMITS, Budget::Limited(u64::MAX)).with_total();
         keys_and_total(test.db.query(None, op).into_result().unwrap())
     };
     // The keys of `n` from `high` down to `low`.
@@ -299,7 +340,7 @@ fn a_limit_returns_the_first_matches_up_to_it() {
     let test = colors();
     test.create([record(key(4), &[("color", blue())])]);
     let page = |limit| {
-        let op = QueryOp::from_filter(eq("color", blue()), Budget::Limited(u64::MAX))
+        let op = QueryOp::from_filter(eq("color", blue()), LIMITS, Budget::Limited(u64::MAX))
             .limit(limit)
             .with_total();
         keys_and_total(test.db.query(None, op).into_result().unwrap())
@@ -315,7 +356,7 @@ fn a_limit_returns_the_first_matches_up_to_it() {
 #[test]
 fn a_limit_above_the_page_size_fails_stating_the_page_size() {
     let test = colors();
-    let op = QueryOp::from_filter(eq("color", blue()), Budget::Limited(u64::MAX))
+    let op = QueryOp::from_filter(eq("color", blue()), LIMITS, Budget::Limited(u64::MAX))
         .limit(u64::from(MAX_QUERY_LIMIT) + 1);
     let error = test
         .db
@@ -341,7 +382,7 @@ fn a_limit_above_the_page_size_fails_stating_the_page_size() {
 #[test]
 fn a_limit_of_zero_is_an_invalid_query() {
     let test = colors();
-    let op = QueryOp::from_filter(eq("color", blue()), Budget::Limited(u64::MAX)).limit(0);
+    let op = QueryOp::from_filter(eq("color", blue()), LIMITS, Budget::Limited(u64::MAX)).limit(0);
     let error = test
         .db
         .query(None, op)
@@ -360,7 +401,8 @@ fn the_limit_is_checked_before_the_filter() {
     let query = |op| test.db.query(None, op).into_result();
     let over = u64::from(MAX_QUERY_LIMIT) + 1;
     // A bad limit is reported before a bad filter.
-    let bad_filter = || QueryOp::from_filter(eq("not valid", blue()), Budget::Limited(u64::MAX));
+    let bad_filter =
+        || QueryOp::from_filter(eq("not valid", blue()), LIMITS, Budget::Limited(u64::MAX));
     assert!(matches!(
         query(bad_filter().limit(over)),
         Err(ApiError::LimitExceeded { .. })
@@ -377,7 +419,7 @@ fn an_offset_skips_the_first_matches() {
     let test = colors();
     test.create([record(key(4), &[("color", blue())])]);
     let page = |offset| {
-        let op = QueryOp::from_filter(eq("color", blue()), Budget::Limited(u64::MAX))
+        let op = QueryOp::from_filter(eq("color", blue()), LIMITS, Budget::Limited(u64::MAX))
             .offset(offset)
             .with_total();
         keys_and_total(test.db.query(None, op).into_result().unwrap())
@@ -404,8 +446,8 @@ fn offsets_page_through_every_match() {
     );
     let in_query_order: Vec<_> = (0..total).rev().map(key).collect();
     let page = |offset, limit: Option<u64>| {
-        let op =
-            QueryOp::from_filter(eq("color", blue()), Budget::Limited(u64::MAX)).offset(offset);
+        let op = QueryOp::from_filter(eq("color", blue()), LIMITS, Budget::Limited(u64::MAX))
+            .offset(offset);
         let op = match limit {
             Some(limit) => op.limit(limit),
             None => op,
@@ -461,7 +503,7 @@ fn blue_page(
 ) -> golemdb_query::Result<(Vec<RecordKey>, Option<u64>)> {
     let limits = QueryLimits {
         max_query_limit,
-        ..QueryLimits::DEFAULT
+        ..LIMITS
     };
     let queries = Queries::new(store.clone(), Keccak256Hasher, FetchAndSort);
     let request = QueryRequest {
@@ -490,7 +532,7 @@ fn the_page_size_is_set_by_each_query() {
     // A count returns no records: the page size plays no part.
     let limits = QueryLimits {
         max_query_limit: 1,
-        ..QueryLimits::DEFAULT
+        ..LIMITS
     };
     let queries = Queries::new(store, Keccak256Hasher, FetchAndSort);
     assert_eq!(
@@ -615,7 +657,11 @@ fn materialization_requires_identity_but_does_not_validate_metadata() {
         let result = db
             .query(
                 None,
-                QueryOp::from_filter(eq("color", blue()), golemdb_api::Budget::Limited(u64::MAX)),
+                QueryOp::from_filter(
+                    eq("color", blue()),
+                    LIMITS,
+                    golemdb_api::Budget::Limited(u64::MAX),
+                ),
             )
             .into_result();
         if missing == reserved::KEY {

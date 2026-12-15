@@ -13,12 +13,17 @@ use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group};
 use golemdb_api::{
     Api, Bounds, CellName, CellNameRef, CellValue, CountOp, Database, EqValue, Filter, InValues,
-    Metered, QueryOp, ReadTarget, RecordOp, SortKey, marker, op,
+    Metered, QueryLimits, QueryOp, ReadTarget, RecordOp, SortKey, marker, op,
 };
 use tempfile::TempDir;
 
 use common::{BUDGET, bench_dir, config, key};
 
+const LIMITS: QueryLimits = QueryLimits {
+    max_query_depth: QueryLimits::DEPTH_CEILING,
+    max_query_limit: 100,
+    max_sort_keys: 4,
+};
 const RECORDS: u64 = 100_000;
 const PER_COMMIT: u64 = 1_000;
 const _: () = assert!(RECORDS.is_multiple_of(PER_COMMIT));
@@ -93,12 +98,12 @@ impl<'a> Group<'a> {
     }
 
     fn query_with(&mut self, name: &str, filter: Filter, page: impl FnOnce(QueryOp) -> QueryOp) {
-        let op = page(QueryOp::from_filter(filter.clone(), BUDGET));
+        let op = page(QueryOp::from_filter(filter.clone(), LIMITS, BUDGET));
         self.bench(name, filter, op, |db, op| db.query(None, op));
     }
 
     fn count(&mut self, name: &str, filter: Filter) {
-        let op = CountOp::filter(filter.clone(), BUDGET);
+        let op = CountOp::filter(filter.clone(), LIMITS, BUDGET);
         self.bench(name, filter, op, |db, op| db.count(None, op));
     }
 
@@ -116,7 +121,7 @@ impl<'a> Group<'a> {
         self.group.bench_function(name, |b| {
             let db = &fixture.get_or_init(Fixture::load).db;
             matches.get_or_insert_with(|| {
-                let count = CountOp::filter(filter.clone(), BUDGET);
+                let count = CountOp::filter(filter.clone(), LIMITS, BUDGET);
                 db.count(None, count).into_result().unwrap()
             });
             b.iter_batched(
