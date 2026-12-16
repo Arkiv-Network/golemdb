@@ -97,7 +97,7 @@ amplification even when it hardly moves the times.
 | `index/term` | String term construction, strict decoding and routing hash at 16/256/1024 value bytes |
 | `index/<algorithm>/memory` and `index/<algorithm>/mdbx` | Materialization, four-term prefix scans, and posting batches at 64/256 containers per term |
 | `index/<algorithm>/mdbx/transaction_begin_apply_durable_commit` | One posting change including writer acquisition and durable commit |
-| `write/100k/{seal,commit}/{create,patch,delete,mixed}` | Sealing or committing a 200-operation batch through the public `Api`, on MDBX with 100,000 records |
+| `write/100k/{seal,commit}/{create,patch,delete,mixed}` | Sealing or committing a 200-operation batch through the public `Api`, on MDBX from 100,000 records |
 | `query/100k/range` | `number > X` over the top 1%, 10% and 99% of its values, about five scattered records each; `unique > X` over the top 10% and 99%, values in record ID order |
 | `query/100k/eq` | `unique = X`, one match; `quarter = 'q0'`, one term holding 25% of records, with the default page, a page 80% of the way in, and `count`; `skewed = 'big' AND quarter = 'q0'`, two large terms |
 | `query/100k/and` | An empty `quarter = 'q9'` before the 99% `unique` range, which evaluation then skips |
@@ -107,11 +107,14 @@ amplification even when it hardly moves the times.
 | `query/100k/scan` | `Prefix` matching 11 terms, about 18% of records; `Exists` of any type over 4 terms |
 | `query/100k/get` | `get` by key, a different record each call, and of keys no record has |
 
-Write cases run on a database preloaded with 100,000 records, then 200 commits
-of 70 creates, 60 patches and 70 deletes, so they measure a database with a
-history rather than a freshly loaded one. Each case's batch is 200 creates, 200
-patches or 200 deletes, or 70 creates, 60 patches and 70 deletes, so a regression
-shows which operation it affects. The record shape is described in
+Every benchmark database is opened with a 100-commit window. Write cases run
+on a database preloaded with 100,000 records, then 200 commits of 70 creates,
+60 patches and 70 deletes, so they measure a database with a pruned history
+rather than a freshly loaded one. A seal case times one seal on that database;
+a commit case reports the mean of 100 commits, so pruning done every few
+commits is included. Each case's batch is 200 creates, 200 patches or 200
+deletes, or 70 creates, 60 patches and 70 deletes, so a regression shows which
+operation it affects. The record shape is described in
 `criterion/write/workload.rs`. To add a case, add a line to `BATCHES` in
 `criterion/write/main.rs`.
 
@@ -163,12 +166,13 @@ only in its time.
   out. Planning and executing the batch,
   and for commit cases sealing it, happen outside timing. The preloaded database
   is built once per run. `seal` cases run on it and discard each batch, so it
-  never changes. Each timed commit runs on a fresh copy of the preloaded
-  database.
+  never changes. Each run of timed commits starts on a fresh copy of the
+  preloaded database.
 - Write cases use 3 s of warm-up and 10 s of measurement per case, which
   `--warm-up-time` and `--measurement-time` override. Criterion plans
-  iterations from wall time, including each commit's untimed reset, so 10 s of
-  measurement runs fewer commits than seals.
+  iterations from wall time, untimed work included, so 10 s of measurement runs
+  fewer commits than seals. A commit sample is at least one run of 100 commits,
+  so commit cases run past it.
 - Query cases time only the `query`, `count` or `get` call; building and
   cloning the request happen outside timing. They use Criterion's defaults of
   3 s of warm-up, 5 s of measurement and 100 samples, and treat changes under

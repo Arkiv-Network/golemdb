@@ -6,7 +6,8 @@ use std::{env, fs};
 
 use criterion::Criterion;
 use golemdb_api::{
-    Budget, CellLimits, Genesis, HashAlgorithm, OpenConfig, PricingConfig, RecordKey, RecordLimits,
+    Budget, CellLimits, Genesis, HashAlgorithm, OpenConfig, PricingConfig, PruningConfig,
+    RecordKey, RecordLimits,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -17,7 +18,10 @@ pub const BUDGET: Budget = Budget::Unlimited;
 /// On a real disk, unlike `/tmp`, which is often RAM-backed and hides writes.
 const TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
-/// Keccak-256 with limits that fit every benchmark.
+/// Commits kept readable in every benchmark database.
+pub const RETENTION: PruningConfig = PruningConfig::new(100);
+
+/// Keccak-256 with limits that fit every benchmark, pruning to [`RETENTION`].
 pub fn config() -> OpenConfig {
     let cells = CellLimits {
         max_cell_name_len: 32,
@@ -37,6 +41,7 @@ pub fn config() -> OpenConfig {
         no_immutable_data,
         PricingConfig::zero(),
     ))
+    .with_pruning(RETENTION)
 }
 
 /// A temporary directory under [`TMP`].

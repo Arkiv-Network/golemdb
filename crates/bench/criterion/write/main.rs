@@ -1,5 +1,5 @@
 //! Times `seal` and `commit` of record batches on an MDBX database with
-//! 100,000 records.
+//! 100,000 records, pruning as it commits.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -17,15 +17,15 @@ use golemdb_storage::{Store, StoreStats};
 use golemdb_storage_mdbx::{MdbxOptions, MdbxStore};
 use tempfile::TempDir;
 
-use common::{bench_dir, config};
+use common::{RETENTION, bench_dir, config};
 use workload::{Batch, Workload};
 
 const RECORDS: u64 = 100_000;
 const PRELOAD_BATCH: u64 = 5_000;
 const _: () = assert!(RECORDS.is_multiple_of(PRELOAD_BATCH));
-/// Commits after preloading, so cases run on a database with a history rather
-/// than a freshly loaded one.
-const HISTORY: u64 = 200;
+/// Mixed commits after preloading, so cases run on a churned database with a
+/// pruned history rather than a freshly loaded one.
+const CHURN: u64 = 2 * RETENTION.window();
 
 const DATA: &str = "mdbx.dat";
 const MIB: f64 = 1024.0 * 1024.0;
@@ -39,6 +39,13 @@ const BATCHES: [(&str, Batch); 4] = [
     ("delete", Batch { creates: 0, patches: 0, deletes: 200 }),
     ("mixed", MIXED),
 ];
+
+/// Commits a commit sample averages over, so pruning done every few commits is
+/// included.
+const RUN: u32 = 100;
+// A run prunes only the snapshot's history, so every case prunes the same and
+// cases differ only by their batch.
+const _: () = assert!(RUN as u64 <= RETENTION.window());
 
 /// Seal cases run on the preloaded database, since sealing writes nothing;
 /// commit cases run on a copy reset to it.
@@ -60,7 +67,7 @@ impl Snapshot {
                 deletes: 0,
             });
         }
-        for _ in 0..HISTORY {
+        for _ in 0..CHURN {
             fixture.commit(MIXED);
         }
         // Not `fs::copy`, which can clone: a clone makes the timed commits
@@ -117,21 +124,32 @@ impl Fixture {
         elapsed
     }
 
-    fn time_commit(self, batch: Batch) -> Duration {
-        let branch = self.apply(batch);
-        self.db.seal(branch).unwrap();
-        let start = Instant::now();
-        self.db.commit(branch).unwrap();
-        start.elapsed()
+    /// The mean time of [`RUN`] commits of `batch`.
+    fn time_commits(mut self, batch: Batch) -> Duration {
+        let total: Duration = (0..RUN)
+            .map(|_| {
+                let branch = self.apply(batch);
+                self.db.seal(branch).unwrap();
+                let start = Instant::now();
+                self.db.commit(branch).unwrap();
+                let elapsed = start.elapsed();
+                self.workload = self.workload.after(batch);
+                elapsed
+            })
+            .sum();
+        total / RUN
     }
 
+    /// Storage work per commit, over [`RUN`] commits of `batch`.
     fn commit_storage(mut self, batch: Batch) -> Storage {
         let before = self.stats();
-        self.commit(batch);
+        for _ in 0..RUN {
+            self.commit(batch);
+        }
         let after = self.stats();
         Storage {
-            written: after.session_bytes_written - before.session_bytes_written,
-            syncs: after.session_syncs - before.session_syncs,
+            written: (after.session_bytes_written - before.session_bytes_written) / u64::from(RUN),
+            syncs: (after.session_syncs - before.session_syncs) as f64 / f64::from(RUN),
             db_size: after.db_size,
         }
     }
@@ -170,7 +188,7 @@ fn write(c: &mut Criterion) {
             storage.get_or_insert_with(|| snapshot.fresh_copy().commit_storage(batch));
             b.iter_custom(|iters| {
                 (0..iters)
-                    .map(|_| snapshot.fresh_copy().time_commit(batch))
+                    .map(|_| snapshot.fresh_copy().time_commits(batch))
                     .sum()
             })
         });
@@ -178,16 +196,16 @@ fn write(c: &mut Criterion) {
             println!("commit/{name}: {storage}\n");
             let name = format!("{prefix}/commit/{name}");
             common::record(&format!("{name} written"), storage.written as f64, "bytes");
-            common::record(&format!("{name} syncs"), storage.syncs as f64, "syncs");
+            common::record(&format!("{name} syncs"), storage.syncs, "syncs");
         }
     }
     group.finish();
 }
 
-/// Storage work of one commit, and the database size after it.
+/// Storage work per commit, and the database size after the last.
 struct Storage {
     written: u64,
-    syncs: u64,
+    syncs: f64,
     db_size: u64,
 }
 
@@ -237,8 +255,9 @@ fn restore(from: &Path, to: &Path) {
 
 criterion_group! {
     name = benches;
-    // Criterion plans iterations from wall time, including each commit's
-    // untimed reset, so 10 s of measurement runs fewer commits than seals.
+    // Criterion plans iterations from wall time, untimed work included, so 10 s
+    // of measurement runs fewer commits than seals. A commit sample is at least
+    // one run of 100 commits, so commit cases run past it.
     config = Criterion::default()
         .sample_size(10)
         .noise_threshold(0.10) // Runs of identical code can differ by ~10%.
