@@ -246,6 +246,7 @@ fn validate_float(bytes: &mut [u8], width: FloatWidth) -> Result<(), TermError> 
     Ok(())
 }
 
+/// Why a cell name or value cannot become an index term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermError {
     InvalidName,

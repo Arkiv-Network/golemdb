@@ -422,9 +422,10 @@ fn failed_immutable_initialization_releases_directory_for_retry() {
     db.commit(branch).unwrap();
     assert!(matches!(
         Database::from_store(store.clone(), &config),
-        Err(OpenError::ImmutableData(
-            ImmutableDataStorageError::Invalid(_)
-        ))
+        Err(OpenError::Internal { source }) if matches!(
+            source.downcast_ref::<ImmutableDataStorageError>(),
+            Some(ImmutableDataStorageError::Invalid(_))
+        )
     ));
     drop(db);
 
@@ -435,9 +436,10 @@ fn failed_immutable_initialization_releases_directory_for_retry() {
     std::fs::remove_file(&offsets).unwrap();
     assert!(matches!(
         Database::from_store(store.clone(), &config),
-        Err(OpenError::Branch(
-            golemdb_branch::BranchError::ImmutableData(_)
-        ))
+        Err(OpenError::Internal { source }) if matches!(
+            source.downcast_ref::<ImmutableDataStorageError>(),
+            Some(ImmutableDataStorageError::Io(_))
+        )
     ));
     std::fs::write(offsets, saved).unwrap();
     let db = Database::from_store(store, &config).unwrap();

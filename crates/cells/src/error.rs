@@ -4,6 +4,7 @@ use core::fmt;
 
 use crate::types::CellType;
 
+/// Why bytes are not a valid cell value, or a value cannot take a kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellValueParseError {
     /// No metadata byte.

@@ -75,9 +75,10 @@ pub use types::SealInfo;
 
 pub use golemdb_branch::{BranchId, BranchInfo, CommitId};
 pub use golemdb_cells::{
-    CellKind, CellName, CellNameRef, CellType, CellValue, FloatWidth, NotNan32, NotNan64, Width,
-    marker,
+    CellKind, CellLimitError, CellName, CellNameError, CellNameRef, CellType, CellValue,
+    CellValueParseError, FloatWidth, NotNan32, NotNan64, Width, marker,
 };
+pub use golemdb_index::TermError;
 pub use golemdb_query::{
     Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryPage, SortKey, ValuesError,
 };

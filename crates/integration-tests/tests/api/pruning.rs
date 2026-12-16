@@ -251,9 +251,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     cfg.pruning = None;
     assert!(matches!(
         Database::from_store(store, &cfg),
-        Err(OpenError::Pruning(
-            golemdb_pruning::PruningError::InvalidHistoryMetadata(_)
-        ))
+        Err(OpenError::CorruptState(_))
     ));
 }
 
