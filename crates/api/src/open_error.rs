@@ -100,6 +100,7 @@ impl From<ImmutableDataStorageError> for OpenError {
             | ImmutableDataStorageError::Invalid(_)
             | ImmutableDataStorageError::AlreadyExists
             | ImmutableDataStorageError::NotFound
+            | ImmutableDataStorageError::Pruned
             | ImmutableDataStorageError::CommitUnavailable { .. }
             | ImmutableDataStorageError::Overflow) => Self::internal(error),
         }

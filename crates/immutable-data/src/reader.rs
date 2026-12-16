@@ -4,12 +4,15 @@ use crate::{
     storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
-use std::sync::Arc;
+use std::{ops::RangeInclusive, sync::Arc};
 
 /// Committed reads independent of the append writer. Supply one published KV
 /// snapshot and its commit number for each call; this crate never reads head.
 /// Values own their bytes and no file mappings escape a call. Clones keep the
-/// directory owned until the last writer/reader is dropped. Retention is deferred.
+/// directory owned until the last writer/reader is dropped. Rows of commits
+/// before the caller's `earliest` are pruned: reads of them return `Pruned`, and
+/// a key bound to one returns `NotFound`. `earliest` must be at least the floor
+/// given to recovery, whose deleted files would otherwise read as corrupt.
 #[derive(Clone)]
 pub struct ImmutableDataReader {
     pub(crate) catalogue: Arc<Catalogue>,
@@ -20,19 +23,20 @@ impl ImmutableDataReader {
         Ok(&self.catalogue.segment(segment)?.schema)
     }
 
-    /// Read a row visible in `tx` at `published_commit`. These must describe the
-    /// same published snapshot, not an uncommitted writer or separately read head.
+    /// Read a row visible in `tx`, whose published commit ends `visible_commits`.
+    /// These must describe the same published snapshot, not an uncommitted writer
+    /// or separately read head. Rows of commits before its start are pruned.
     pub fn get(
         &self,
         tx: &impl ReadTransaction,
-        published_commit: u64,
+        visible_commits: RangeInclusive<u64>,
         segment: &str,
         address: ImmutableDataAddress,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<ImmutableDataRow> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        let latest_batch = metadata::last_range_at(tx, segment.id, published_commit)?;
+        let latest_batch = metadata::last_range_at(tx, segment.id, *visible_commits.end())?;
         let end = latest_batch.as_ref().map_or(0, |(_, range)| range.end);
         let ordinal = match address {
             ImmutableDataAddress::Ordinal(ordinal) => {
@@ -50,6 +54,16 @@ impl ImmutableDataReader {
                 ordinal
             }
         };
+        let first_kept = match visible_commits.start().checked_sub(1) {
+            Some(before) => metadata::end_ordinal_at(tx, segment.id, before)?,
+            None => 0,
+        };
+        if ordinal < first_kept {
+            return Err(match address {
+                ImmutableDataAddress::Ordinal(_) => Error::Pruned,
+                ImmutableDataAddress::Key(_) => Error::NotFound,
+            });
+        }
         let shard_start_commit = metadata::shard_start_for_ordinal(
             tx,
             segment.id,
@@ -73,22 +87,26 @@ impl ImmutableDataReader {
     }
 
     /// Read a commit's nonempty batch, or an empty vector when it appended no
-    /// rows. `published_commit` must come from the same published snapshot `tx`.
+    /// rows. `visible_commits` must end at the published commit of the snapshot
+    /// `tx`. Commits before its start are pruned.
     pub fn rows_of(
         &self,
         tx: &impl ReadTransaction,
-        published_commit: u64,
+        visible_commits: RangeInclusive<u64>,
         segment: &str,
         commit: u64,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<Vec<ImmutableDataRow>> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        if commit > published_commit {
+        if commit > *visible_commits.end() {
             return Err(Error::CommitUnavailable {
                 requested: commit,
-                published: published_commit,
+                published: *visible_commits.end(),
             });
+        }
+        if commit < *visible_commits.start() {
+            return Err(Error::Pruned);
         }
         let Some(range) = metadata::commit_range(tx, segment.id, commit)? else {
             return Ok(vec![]);

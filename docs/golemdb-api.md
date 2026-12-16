@@ -842,6 +842,7 @@ internal failures keep their causes as sources.
 | `CommitInFuture { requested, head }` | `get` on a commit after the head |
 | `CommitOutsideHistory { requested, earliest, head }` | `get` on a commit before the earliest retained one |
 | `InvalidHistoryMetadata { reason }` | `get` on a commit, when the history metadata is missing or corrupt |
+| `Pruned` | an immutable-data row or commit is before the earliest retained commit; a pruned key gives `NotFound` |
 | `StoreFull` | the store reached its size cap; the commit wrote nothing. Environmental, not deterministic: it must never become part of a result other nodes see |
 | `Internal { source }` | corrupt state or another lower-layer failure |
 
@@ -1187,7 +1188,6 @@ Model installation and activation remain deferred; their intended lifecycle is s
 | --- | --- |
 | `InvalidQuery` | a predicate the type's index class does not support, or a cursor whose fingerprint does not match |
 | `LimitExceeded` | a filter nests deeper than its depth cap |
-| `Pruned` | an immutable-data ordinal existed but is beyond the retention window; a pruned key gives `NotFound` |
 
 ### Open items
 
