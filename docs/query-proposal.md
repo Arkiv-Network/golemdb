@@ -48,7 +48,8 @@ they fix the read operations, their order and their charge checkpoints.
 fn query(&self, commit: Option<CommitId>, op: QueryOp) -> Result<QueryPage>;
 fn count(&self, commit: Option<CommitId>, op: CountOp) -> Result<u64>;
 
-QueryOp::filter(f, limits, budget)                       // the filter tree, the limits and the budget; all required
+QueryOp::filter(f, budget)                               // the filter tree and the budget; both required
+    .with_limits(limits)                                 // caps; optional, else the database's
     .sort([SortKey::asc("price", marker::U64)])          // optional
     .only(["owner", "status"])                           // projection, as for get
     .limit(50)                                           // records per page; optional
@@ -56,7 +57,7 @@ QueryOp::filter(f, limits, budget)                       // the filter tree, the
     .after(cursor) | .offset(n)                          // at most one
     .with_total()                                        // ask for total_matched
 
-CountOp::filter(f, limits, budget)                       // all required (QR1)
+CountOp::filter(f, budget)                               // both required (QR1)
 
 pub enum Budget { Limited(u64), Unlimited }
 
@@ -82,9 +83,9 @@ It follows the rest of the API:
   `ImmutableDataOp` would follow the same pattern.
 - **The same receipt as the record calls,** once the API returns `Metered<T>` (QR2): `cost`,
   `priced_at` (the head at admission, QR9) and `details`, which are zero for reads.
-- **The same builder entry point for both:** `QueryOp::filter(f, limits, budget)` and
-  `CountOp::filter(f, limits, budget)`. Filter, limits and budget are required, so they are given
-  at construction and are never steps. The code's `QueryOp::from_filter` is to be renamed.
+- **The same builder entry point for both:** `QueryOp::filter(f, budget)` and
+  `CountOp::filter(f, budget)`. Filter and budget are required, so they are given at construction
+  and are never steps. The code's `QueryOp::from_filter` is to be renamed.
 - **A committed state as target:** `commit` is `None` for the head (live paging) or `Some(c)` for
   a named commit (pinned). Queries read committed state only, so no branch can be named. For now
   only the head can be read; a commit other than the head returns `CommitUnavailable`, and
@@ -256,8 +257,8 @@ node (QR4, QR7).
 
 ### Caps
 
-Four caps, each `u32`, passed with each call (`QueryOp::from_filter(filter, limits, budget)`,
-`CountOp::filter(filter, limits, budget)`):
+Four caps, each a `u32` or none, set when opening the database (`OpenConfig::with_query_limits`)
+and replaceable per call (`with_limits`):
 
 | Cap | Bounds | Proposed value | Code ceiling | Why the budget does not |
 | --- | --- | --- | --- | --- |

@@ -13,7 +13,7 @@ use golemdb_api::{
 use golemdb_cells::{CellType, CellValue};
 use golemdb_index::TermError;
 use proptest::prelude::*;
-use support::{LIMITS, TestDb, eq, key, native_cmp, small_value, small_values_of_one_type};
+use support::{TestDb, eq, key, native_cmp, small_value, small_values_of_one_type};
 
 const BUDGET: Budget = Budget::Limited(u64::MAX);
 
@@ -40,7 +40,7 @@ fn try_sorted(
     filter: Filter,
     sort: impl IntoIterator<Item = SortKey>,
 ) -> Result<Vec<RecordKey>, ApiError> {
-    let op = QueryOp::from_filter(filter, LIMITS, BUDGET).sort(sort);
+    let op = QueryOp::from_filter(filter, BUDGET).sort(sort);
     test.db.query(None, op).into_result().map(keys)
 }
 
@@ -57,7 +57,7 @@ fn page(
     offset: u64,
     limit: u64,
 ) -> QueryPage {
-    let op = QueryOp::from_filter(everything(), LIMITS, BUDGET)
+    let op = QueryOp::from_filter(everything(), BUDGET)
         .sort(sort)
         .offset(offset)
         .limit(limit)

@@ -6,19 +6,12 @@
 
 use golemdb_api::{
     Api, ApiError, Bounds, CellLimits, CountOp, Database, EqValue, ExistsType, Filter, Genesis,
-    HashAlgorithm, InValues, QueryLimits, QueryOp, RecordKey, RecordOp, op,
+    HashAlgorithm, InValues, QueryOp, RecordKey, RecordOp, op,
 };
 use std::{cmp::Ordering, ops::Bound};
 
 use golemdb_cells::{CellNameRef, CellType, CellValue, FloatWidth, Width};
 use proptest::prelude::*;
-
-/// The limits every query of these tests runs under.
-pub const LIMITS: QueryLimits = QueryLimits {
-    max_query_depth: QueryLimits::DEPTH_CEILING,
-    max_query_limit: 100,
-    max_sort_keys: 4,
-};
 
 pub struct TestDb {
     pub db: Database,
@@ -82,7 +75,7 @@ impl TestDb {
             .db
             .query(
                 None,
-                QueryOp::from_filter(filter, LIMITS, golemdb_api::Budget::Limited(u64::MAX)),
+                QueryOp::from_filter(filter, golemdb_api::Budget::Limited(u64::MAX)),
             )
             .into_result()?;
         Ok(page.records.into_iter().map(|record| record.key).collect())
@@ -92,7 +85,7 @@ impl TestDb {
         self.db
             .count(
                 None,
-                CountOp::filter(filter, LIMITS, golemdb_api::Budget::Limited(u64::MAX)),
+                CountOp::filter(filter, golemdb_api::Budget::Limited(u64::MAX)),
             )
             .into_result()
     }

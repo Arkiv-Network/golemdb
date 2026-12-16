@@ -18,7 +18,7 @@
 //! ```
 //! use golemdb_api::{
 //!     Api, CellLimits, CellNameRef, CellValue, Database, EqValue, Filter, Genesis,
-//!     HashAlgorithm, QueryLimits, QueryOp, ReadTarget, RecordKey, RecordOp, marker::Str,
+//!     HashAlgorithm, QueryOp, ReadTarget, RecordKey, RecordOp, marker::Str,
 //! };
 //!
 //! let limits = CellLimits { max_cell_name_len: 32, max_str_len: 64, max_bytes_len: 64 };
@@ -43,8 +43,7 @@
 //!     field: CellNameRef::parse_user(b"color", 32)?.into(),
 //!     value: EqValue::of(Str, "blue"),
 //! };
-//! let query_limits = QueryLimits { max_query_depth: 8, max_query_limit: 100, max_sort_keys: 2 };
-//! let page = db.query(None, QueryOp::from_filter(filter, query_limits, golemdb_api::Budget::Limited(u64::MAX))).into_result()?;
+//! let page = db.query(None, QueryOp::from_filter(filter, golemdb_api::Budget::Limited(u64::MAX))).into_result()?;
 //! assert_eq!(page.records, [db.get(ReadTarget::Head, RecordOp::get(key, golemdb_api::Budget::Limited(u64::MAX))).into_result()?]);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```

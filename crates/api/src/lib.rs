@@ -110,7 +110,8 @@ pub trait Api {
     /// sort keys, ties and an unsorted query in record ID order, projected as
     /// `get` projects. A page skips the operation's offset, then holds the
     /// next matches in that order, up to the operation's limit, or with no
-    /// limit up to the operation's `max_query_limit`; `total_matched` counts
+    /// limit up to the `max_query_limit` of its query limits, the operation's
+    /// own or else the database's; `total_matched` counts
     /// every match. An offset past the last match gives an empty page. A
     /// limit of 0 returns InvalidQuery; one above `max_query_limit`, or more
     /// sort keys than `max_sort_keys`, LimitExceeded, naming the cap.

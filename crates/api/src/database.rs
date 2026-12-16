@@ -7,7 +7,7 @@ use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot};
 use golemdb_pruning::PruningConfig;
-use golemdb_query::{FetchAndSort, Queries};
+use golemdb_query::{FetchAndSort, Queries, QueryLimits};
 use golemdb_record::{Records, WritePricing};
 use golemdb_storage::Store;
 
@@ -100,6 +100,7 @@ impl Database {
     ) -> OpenResult<Self> {
         let genesis = opened.genesis().clone();
         let info = *opened.info();
+        let query_limits = opened.query_limits();
         let pruning = opened.pruning();
         let (store, pricing_provider) = opened.into_parts();
         let immutable_data = genesis
@@ -123,6 +124,7 @@ impl Database {
                 Keccak256Hasher,
                 immutable_data,
                 pricing,
+                query_limits,
                 pruning,
             )?),
             HashAlgorithm::Blake3 => Arc::new(Inner::new(
@@ -130,6 +132,7 @@ impl Database {
                 Blake3Hasher,
                 immutable_data,
                 pricing,
+                query_limits,
                 pruning,
             )?),
         };
@@ -244,6 +247,8 @@ struct Inner<S, H> {
     branches: Branches<S, H>,
     records: Records<S, H>,
     queries: Queries<S, H>,
+    /// Applied to a query or count that sets no limits of its own.
+    query_limits: QueryLimits,
     pricing: Arc<PricingProvider>,
 }
 
@@ -253,6 +258,7 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
         hasher: H,
         immutable_data: Option<ImmutableDataStorage>,
         pricing: WritePricing,
+        query_limits: QueryLimits,
         pruning: Option<PruningConfig>,
     ) -> OpenResult<Self> {
         let immutable_reader = immutable_data.as_ref().map(ImmutableDataStorage::reader);
@@ -269,6 +275,7 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
             branches,
             records,
             queries,
+            query_limits,
             pricing: pricing_provider,
         })
     }
@@ -318,12 +325,14 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
     }
     fn query(&self, commit: Option<CommitId>, operation: QueryOp) -> Metered<QueryPage> {
         let (request, limits, budget) = operation.into_parts();
+        let limits = limits.unwrap_or(self.query_limits);
         self.queries
             .query_report(commit, request, limits, budget)
             .into()
     }
     fn count(&self, commit: Option<CommitId>, operation: CountOp) -> Metered<u64> {
         let (filter, limits, budget) = operation.into_parts();
+        let limits = limits.unwrap_or(self.query_limits);
         self.queries
             .count_report(commit, filter, limits, budget)
             .into()

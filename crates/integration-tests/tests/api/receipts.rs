@@ -393,49 +393,37 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
         let branch = db.begin().unwrap();
         db.create(branch, create()).result.unwrap();
         let head = db.commit(branch).unwrap();
-        let query = db.query(
-            None,
-            QueryOp::from_filter(filter("color"), crate::LIMITS, BUDGET),
-        );
+        let query = db.query(None, QueryOp::from_filter(filter("color"), BUDGET));
         unchanged(&query, Some(head));
         assert!(query.receipt.ledger.is_empty());
         let page = query.result.unwrap();
         assert_eq!(page.records.len(), 1);
         assert_eq!(page.evaluated_at, head);
         assert_eq!(query.receipt.evaluated_at, Some(page.evaluated_at));
-        let count = db.count(
-            None,
-            CountOp::filter(filter("color"), crate::LIMITS, BUDGET),
-        );
+        let count = db.count(None, CountOp::filter(filter("color"), BUDGET));
         unchanged(&count, Some(head));
         assert!(count.receipt.ledger.is_empty());
         assert_eq!(count.receipt.evaluated_at, Some(head));
         assert_eq!(count.result.unwrap(), 1);
-        let invalid = db.query(
-            None,
-            QueryOp::from_filter(filter("bad name"), crate::LIMITS, BUDGET),
-        );
+        let invalid = db.query(None, QueryOp::from_filter(filter("bad name"), BUDGET));
         unchanged(&invalid, Some(head));
         assert_eq!(invalid.receipt.evaluated_at, Some(head));
         assert!(matches!(
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
         ));
-        let invalid = db.count(
-            None,
-            CountOp::filter(filter("bad name"), crate::LIMITS, BUDGET),
-        );
+        let invalid = db.count(None, CountOp::filter(filter("bad name"), BUDGET));
         unchanged(&invalid, Some(head));
         assert_eq!(invalid.receipt.evaluated_at, Some(head));
         assert!(matches!(
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
         ));
-        // More sort keys than the cap of four.
+        // More sort keys than the default cap of four.
         let by_age_five_times = vec![SortKey::asc("age", marker::I32); 5];
         let over_cap = db.query(
             None,
-            QueryOp::from_filter(filter("color"), crate::LIMITS, BUDGET).sort(by_age_five_times),
+            QueryOp::from_filter(filter("color"), BUDGET).sort(by_age_five_times),
         );
         unchanged(&over_cap, Some(head));
         assert!(matches!(
@@ -454,7 +442,7 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
             }
             let query = db.query(
                 Some(requested),
-                QueryOp::from_filter(filter("color"), crate::LIMITS, BUDGET),
+                QueryOp::from_filter(filter("color"), BUDGET),
             );
             unchanged(&query, Some(head));
             assert_eq!(query.receipt.evaluated_at, None);
@@ -462,10 +450,7 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
                 query.result,
                 Err(ApiError::CommitUnavailable { .. })
             ));
-            let count = db.count(
-                Some(requested),
-                CountOp::filter(filter("color"), crate::LIMITS, BUDGET),
-            );
+            let count = db.count(Some(requested), CountOp::filter(filter("color"), BUDGET));
             unchanged(&count, Some(head));
             assert_eq!(count.receipt.evaluated_at, None);
             assert!(matches!(
@@ -490,11 +475,8 @@ fn boolean_admission_failures_retain_the_selected_head() {
             too_deep,
             invalid_under_not,
         ] {
-            let query = db.query(
-                None,
-                QueryOp::from_filter(filter.clone(), crate::LIMITS, BUDGET),
-            );
-            let count = db.count(None, CountOp::filter(filter, crate::LIMITS, BUDGET));
+            let query = db.query(None, QueryOp::from_filter(filter.clone(), BUDGET));
+            let count = db.count(None, CountOp::filter(filter, BUDGET));
             unchanged(&query, Some(head));
             unchanged(&count, Some(head));
             for error in [query.result.unwrap_err(), count.result.unwrap_err()] {
@@ -518,13 +500,13 @@ fn limit_failures_retain_the_selected_head() {
         let query = |limit| {
             db.query(
                 None,
-                QueryOp::from_filter(filter("color"), crate::LIMITS, BUDGET).limit(limit),
+                QueryOp::from_filter(filter("color"), BUDGET).limit(limit),
             )
         };
         let zero = query(0);
         unchanged(&zero, Some(head));
         assert!(matches!(zero.result, Err(ApiError::InvalidQuery { .. })));
-        // The limits cap a query's limit at its page size, 100.
+        // The default limits cap a query's limit at its page size, 100.
         let over = query(101);
         unchanged(&over, Some(head));
         assert!(matches!(
@@ -634,15 +616,9 @@ fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
                     )
                     .map(|_| 1),
                 "query" => reader
-                    .query(
-                        None,
-                        QueryOp::from_filter(filter("color"), crate::LIMITS, BUDGET),
-                    )
+                    .query(None, QueryOp::from_filter(filter("color"), BUDGET))
                     .map(|p| p.records.len() as u64),
-                _ => reader.count(
-                    None,
-                    CountOp::filter(filter("color"), crate::LIMITS, BUDGET),
-                ),
+                _ => reader.count(None, CountOp::filter(filter("color"), BUDGET)),
             };
             completed_tx.send(outcome).expect("receive read outcome");
         });
@@ -673,16 +649,10 @@ fn inability_to_select_a_snapshot_has_no_pricing_commit() {
         db.get(ReadTarget::Head, RecordOp::get(KEY, BUDGET))
             .map(|_| ()),
         db.create(branch, create()).map(|_| ()),
-        db.query(
-            None,
-            QueryOp::from_filter(filter("color"), crate::LIMITS, BUDGET),
-        )
-        .map(|_| ()),
-        db.count(
-            None,
-            CountOp::filter(filter("color"), crate::LIMITS, BUDGET),
-        )
-        .map(|_| ()),
+        db.query(None, QueryOp::from_filter(filter("color"), BUDGET))
+            .map(|_| ()),
+        db.count(None, CountOp::filter(filter("color"), BUDGET))
+            .map(|_| ()),
     ];
     for call in calls {
         unchanged(&call, None);

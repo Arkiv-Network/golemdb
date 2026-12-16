@@ -5,6 +5,7 @@ use golemdb_cells::CellReader;
 use golemdb_merkle::{Blake3Hasher, HashAlgorithm, Keccak256Hasher};
 use golemdb_metering::PricingProvider;
 use golemdb_pruning::PruningConfig;
+use golemdb_query::QueryLimits;
 use golemdb_storage::{Store, WriteTransaction};
 
 use crate::{CommitId, Genesis, OpenConfig, OpenResult};
@@ -38,6 +39,7 @@ pub(crate) struct OpenedStore<S> {
     store: S,
     genesis: Genesis,
     info: OpenInfo,
+    query_limits: QueryLimits,
     pruning: Option<PruningConfig>,
     pricing: PricingProvider,
 }
@@ -48,6 +50,10 @@ impl<S> OpenedStore<S> {
     }
     pub fn genesis(&self) -> &Genesis {
         &self.genesis
+    }
+    /// The query limits the store was opened with.
+    pub fn query_limits(&self) -> QueryLimits {
+        self.query_limits
     }
     /// The pruning settings the store was opened with.
     pub fn pruning(&self) -> Option<PruningConfig> {
@@ -110,6 +116,7 @@ pub(crate) fn open_store<S: Store>(store: S, config: &OpenConfig) -> OpenResult<
         store,
         genesis: config.genesis.clone(),
         info,
+        query_limits: config.query_limits,
         pruning: config.pruning,
         pricing,
     })

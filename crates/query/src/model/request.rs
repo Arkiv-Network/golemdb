@@ -17,8 +17,8 @@ pub struct QueryRequest {
     /// `None` selects full records; `Some([])` selects no cells.
     pub projection: Option<Vec<CellName>>,
     /// The most records the page holds, the first in query order. `None`:
-    /// up to the `max_query_limit` of the call's
-    /// [`QueryLimits`](crate::QueryLimits).
+    /// up to the `max_query_limit` of the [`QueryLimits`](crate::QueryLimits)
+    /// it runs under.
     pub limit: Option<u64>,
     /// How many matches, in query order, come before the page. `None`: 0.
     pub offset: Option<u64>,

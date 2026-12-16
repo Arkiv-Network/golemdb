@@ -173,8 +173,8 @@ the fluent methods instead of struct literals or direct field mutation.
 
 Every request constructor requires `Budget::Limited(n)` or `Budget::Unlimited`:
 `RecordOp::create(key, budget)`, `patch(key, budget)`, `get(key, budget)`,
-`delete(key, budget)`, `QueryOp::from_filter(filter, limits, budget)` and
-`CountOp::filter(filter, limits, budget)`. Write budgets are checked before each planning
+`delete(key, budget)`, `QueryOp::from_filter(filter, budget)` and
+`CountOp::filter(filter, budget)`. Write budgets are checked before each planning
 step and against the full total before any mutation is applied. Get budgets are checked
 before each read step and before copying returned values; query/count budgets remain
 unenforced and their ledgers empty. `OutOfBudget { required }` reports unfunded work;
@@ -679,9 +679,10 @@ every live record: it reads the index's `#is_live` term first, and when that is 
 child. Every child of an `And` after its first, and everything under it, reads only the index
 containers in the regions (blocks of 65 536 record IDs) the `And`'s running set occupies, skipping
 the rest of each posting list. A filter nests at most 64 `And` / `Or` / `Not` levels, which a
-call's `QueryLimits` can lower; a deeper one returns `ApiError::LimitExceeded`. A query
-returns at most its `max_query_limit` records, the page size, the first matches in record ID
-order; `total_matched` and `count` still count every match. `limit(n)` returns at most `n` records: a `limit` of 0 returns
+`QueryLimits` can lower: `OpenConfig::with_query_limits` for every call, `with_limits` for one;
+a deeper one returns `ApiError::LimitExceeded`. A query returns at most 100 records by default,
+the page size, the first matches in record ID order; `total_matched` and `count` still count
+every match. `limit(n)` returns at most `n` records: a `limit` of 0 returns
 `ApiError::InvalidQuery`, and one above the page size `ApiError::LimitExceeded`, whose `max` is
 the page size. `offset(n)` starts the page past the first `n` matches, so the next page's
 offset is the previous one plus the records returned; an offset past the last match returns an
@@ -697,7 +698,7 @@ of its type.
 Queries read committed state only: `None` reads the head, and an explicit commit
 other than the head returns `ApiError::CommitUnavailable`. A sorted query orders its matches by
 each sort key in turn, records every key ties in ascending record ID order, and pages over that
-order. It sorts by at most `max_sort_keys` keys; more return `ApiError::LimitExceeded`. Query
+order. It sorts by at most 4 keys by default; more return `ApiError::LimitExceeded`. Query
 budgets are accepted but not enforced. Cost receipts, generated keys, OCC, and transport
 serialization are deferred.
 

@@ -13,13 +13,14 @@ use crate::{Budget, CellName, Filter, QueryLimits, SortKey};
 #[must_use]
 pub struct QueryOp {
     request: QueryRequest,
-    limits: QueryLimits,
+    limits: Option<QueryLimits>,
     budget: Budget,
 }
 
 impl QueryOp {
-    /// A query for the records matching `filter`, admitted under `limits`.
-    pub fn from_filter(filter: Filter, limits: QueryLimits, budget: Budget) -> Self {
+    /// A query for the records matching `filter`, admitted under the
+    /// database's query limits unless [`Self::with_limits`] sets its own.
+    pub fn from_filter(filter: Filter, budget: Budget) -> Self {
         Self {
             request: QueryRequest {
                 filter,
@@ -29,9 +30,15 @@ impl QueryOp {
                 offset: None,
                 with_total: false,
             },
-            limits,
+            limits: None,
             budget,
         }
+    }
+
+    /// Admit the query under `limits` instead of the database's.
+    pub fn with_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     /// Replace the ordering with `keys`, most significant first.
@@ -53,7 +60,7 @@ impl QueryOp {
 
     /// Return at most `limit` records, the first in query order. The call
     /// rejects a limit of 0, and one above the `max_query_limit` of the
-    /// query's [`QueryLimits`].
+    /// [`QueryLimits`] it runs under.
     pub fn limit(mut self, limit: u64) -> Self {
         self.request.limit = Some(limit);
         self
@@ -88,7 +95,7 @@ impl QueryOp {
         self.budget
     }
 
-    pub(crate) fn into_parts(self) -> (QueryRequest, QueryLimits, Budget) {
+    pub(crate) fn into_parts(self) -> (QueryRequest, Option<QueryLimits>, Budget) {
         (self.request, self.limits, self.budget)
     }
 }
@@ -98,20 +105,27 @@ impl QueryOp {
 #[must_use]
 pub struct CountOp {
     filter: Filter,
-    limits: QueryLimits,
+    limits: Option<QueryLimits>,
     /// Explicit budget, stored but not enforced yet.
     budget: Budget,
 }
 
 impl CountOp {
-    /// A count of the records matching `filter`, admitted under `limits`, of
-    /// which only `max_query_depth` applies.
-    pub fn filter(filter: Filter, limits: QueryLimits, budget: Budget) -> Self {
+    /// A count of the records matching `filter`, admitted under the
+    /// database's query limits unless [`Self::with_limits`] sets its own.
+    pub fn filter(filter: Filter, budget: Budget) -> Self {
         Self {
             filter,
-            limits,
+            limits: None,
             budget,
         }
+    }
+
+    /// Admit the count under `limits` instead of the database's; only
+    /// `max_query_depth` applies.
+    pub fn with_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     pub fn budget(mut self, budget: Budget) -> Self {
@@ -129,7 +143,7 @@ impl CountOp {
         self.budget
     }
 
-    pub(crate) fn into_parts(self) -> (Filter, QueryLimits, Budget) {
+    pub(crate) fn into_parts(self) -> (Filter, Option<QueryLimits>, Budget) {
         (self.filter, self.limits, self.budget)
     }
 }
@@ -143,12 +157,6 @@ mod tests {
 
     use super::*;
     use crate::EqValue;
-
-    const LIMITS: QueryLimits = QueryLimits {
-        max_query_depth: 8,
-        max_query_limit: 50,
-        max_sort_keys: 2,
-    };
 
     fn name(bytes: &[u8]) -> CellName {
         CellNameRef::raw(bytes).into()
@@ -164,7 +172,7 @@ mod tests {
     #[test]
     fn a_query_starts_with_only_its_filter() {
         assert_eq!(
-            QueryOp::from_filter(color_is_blue(), LIMITS, crate::Budget::Limited(u64::MAX)),
+            QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX)),
             QueryOp {
                 request: QueryRequest {
                     filter: color_is_blue(),
@@ -174,7 +182,7 @@ mod tests {
                     offset: None,
                     with_total: false,
                 },
-                limits: LIMITS,
+                limits: None,
                 budget: Budget::Limited(u64::MAX),
             }
         );
@@ -183,12 +191,14 @@ mod tests {
     #[test]
     fn every_step_sets_its_field() {
         let price = SortKey::asc("price", U64);
-        let op = QueryOp::from_filter(color_is_blue(), LIMITS, crate::Budget::Limited(u64::MAX))
+        let limits = QueryLimits::new(8, 50, None);
+        let op = QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX))
             .sort([price.clone()])
             .only(["owner", "status"])
             .limit(50)
             .offset(10)
             .with_total()
+            .with_limits(limits)
             .budget(Budget::Limited(1_000));
         assert_eq!(
             op.into_parts(),
@@ -201,7 +211,7 @@ mod tests {
                     offset: Some(10),
                     with_total: true,
                 },
-                LIMITS,
+                Some(limits),
                 Budget::Limited(1_000),
             )
         );
@@ -209,13 +219,13 @@ mod tests {
 
     #[test]
     fn projection_is_deduplicated_in_byte_order_and_may_be_empty() {
-        let op = QueryOp::from_filter(color_is_blue(), LIMITS, crate::Budget::Limited(u64::MAX))
+        let op = QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX))
             .only(["status", "owner", "status"]);
         assert_eq!(
             op.request().projection,
             Some(vec![name(b"owner"), name(b"status")])
         );
-        let none = QueryOp::from_filter(color_is_blue(), LIMITS, crate::Budget::Limited(u64::MAX))
+        let none = QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX))
             .only(Vec::<&str>::new());
         assert_eq!(none.request().projection, Some(vec![]));
     }
@@ -224,7 +234,7 @@ mod tests {
     fn repeated_steps_replace_earlier_ones() {
         let price = SortKey::asc("price", U64);
         let date = SortKey::desc("date", Date32);
-        let op = QueryOp::from_filter(color_is_blue(), LIMITS, crate::Budget::Limited(u64::MAX))
+        let op = QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX))
             .sort([price])
             .sort([date.clone()])
             .limit(1)
@@ -237,13 +247,16 @@ mod tests {
     }
 
     #[test]
-    fn a_count_takes_a_filter_limits_and_a_budget() {
-        let op = CountOp::filter(color_is_blue(), LIMITS, Budget::Limited(u64::MAX));
+    fn a_count_takes_a_filter_a_budget_and_maybe_limits() {
+        let op = CountOp::filter(color_is_blue(), Budget::Limited(u64::MAX));
         assert_eq!(op.predicate(), &color_is_blue());
         assert_eq!(op.requested_budget(), Budget::Limited(u64::MAX));
+        let limits = QueryLimits::new(1, None, None);
         assert_eq!(
-            op.budget(Budget::Limited(7)).into_parts(),
-            (color_is_blue(), LIMITS, Budget::Limited(7))
+            op.with_limits(limits)
+                .budget(Budget::Limited(7))
+                .into_parts(),
+            (color_is_blue(), Some(limits), Budget::Limited(7))
         );
     }
 }
