@@ -48,7 +48,15 @@ fn committed_get_does_not_list_directory() {
                         "directory listing unavailable",
                     )))
                 },
-                || reader.get(&tx, 20, "events", address, &ImmutableDataReadOptions::all()),
+                || {
+                    reader.get(
+                        &tx,
+                        0..=20,
+                        "events",
+                        address,
+                        &ImmutableDataReadOptions::all(),
+                    )
+                },
             )
             .unwrap();
             assert_eq!(row.get::<Vec<u8>>("body").unwrap(), b"published");
