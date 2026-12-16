@@ -71,7 +71,7 @@ pub(crate) fn validate_target(
     Ok(())
 }
 
-fn read_floor(tx: &impl ReadTransaction, head: u64) -> Result<u64> {
+pub(crate) fn read_floor(tx: &impl ReadTransaction, head: u64) -> Result<u64> {
     let bytes = tx
         .get(SUPERBLOCK, HISTORY_FLOOR)?
         .ok_or(PruningError::InvalidHistoryMetadata(

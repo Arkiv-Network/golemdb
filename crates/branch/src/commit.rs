@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     time::Instant,
 };
@@ -183,18 +184,25 @@ pub(crate) fn publish(
                         {
                             return Err(BranchError::RecoveryRequired);
                         }
-                        for (offset, (key, _)) in batch.rows.iter().enumerate() {
-                            if let Some(key) = key
-                                && metadata::ordinal_for_key(&tx, id, *key)?
-                                    != Some(batch.first_ordinal + offset as u64)
-                            {
+                        // A key staged twice is bound to its last row.
+                        let bound: BTreeMap<_, _> = batch
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(offset, (key, _))| {
+                                key.map(|key| (key, batch.first_ordinal + offset as u64))
+                            })
+                            .collect();
+                        for (key, ordinal) in bound {
+                            if metadata::ordinal_for_key(&tx, id, key)? != Some(ordinal) {
                                 return Err(BranchError::RecoveryRequired);
                             }
                         }
                     }
                     Ok(true)
                 } else if actual == before {
-                    storage.recover(&tx, before.commit_id.get())?;
+                    let head = before.commit_id.get();
+                    storage.recover(&tx, head, Pruner::history_floor(&tx, head)?)?;
                     Ok(false)
                 } else {
                     Err(BranchError::RecoveryRequired)

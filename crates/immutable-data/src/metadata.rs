@@ -23,7 +23,7 @@ fn reverse(segment: u32, ordinal: u64) -> Vec<u8> {
     bytes.extend(ordinal.to_be_bytes());
     bytes
 }
-fn range_key(segment: u32, commit: u64) -> Vec<u8> {
+pub(crate) fn range_key(segment: u32, commit: u64) -> Vec<u8> {
     let mut bytes = segment.to_be_bytes().to_vec();
     bytes.extend(commit.to_be_bytes());
     bytes
@@ -66,18 +66,23 @@ pub fn key_for_ordinal(
     }
     Ok(Some(key))
 }
+
+/// Bind `key` to `ordinal`, moving it off any row it was bound to: the last
+/// binding wins, and commit binds in increasing order, so the newest row wins.
+/// The ordinal itself must not be bound yet.
 pub fn bind_key(
     tx: &mut impl WriteTransaction,
     segment: u32,
     key: ImmutableDataKey,
     ordinal: u64,
 ) -> StorageResult<()> {
-    if tx.get(KEYS, &forward(segment, key))?.is_some()
-        || tx.get(KEYS, &reverse(segment, ordinal))?.is_some()
-    {
+    if tx.get(KEYS, &reverse(segment, ordinal))?.is_some() {
         return Err(Error::AlreadyExists);
     }
-    tx.insert(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
+    if let Some(bound) = ordinal_for_key(tx, segment, key)? {
+        tx.delete(KEYS, &reverse(segment, bound))?;
+    }
+    tx.put(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
     tx.insert(KEYS, &reverse(segment, ordinal), &key.0)?;
     Ok(())
 }
@@ -195,18 +200,20 @@ fn decode_range(bytes: &[u8]) -> StorageResult<Range<u64>> {
     Ok(start..end)
 }
 
-/// Temporary recovery inventory, grouped by file span. Reject gaps and future
-/// metadata rather than guessing a truncation boundary. Retention is not enabled.
+/// Recovery inventory, grouped by file span. Reject gaps and future metadata
+/// rather than guessing a truncation boundary. A first range before `floor` may
+/// start above ordinal 0; spans wholly before it are left out, except the newest.
 pub(crate) fn recovery_ranges(
     tx: &impl ReadTransaction,
     segment: u32,
     commit: u64,
     span: u64,
+    floor: u64,
 ) -> StorageResult<std::collections::BTreeMap<u64, Range<u64>>> {
     let prefix = segment.to_be_bytes();
     let mut cursor = tx.cursor(COMMIT_RANGES, &prefix)?;
     let mut ranges = std::collections::BTreeMap::<u64, Range<u64>>::new();
-    let mut end = 0;
+    let mut end = None;
     while let Some((key, value)) = cursor.next()? {
         if !key.starts_with(&prefix) {
             break;
@@ -223,16 +230,22 @@ pub(crate) fn recovery_ranges(
             return Err(Error::Corrupt("commit range exceeds published head"));
         }
         let range = decode_range(&value)?;
-        if range.start != end {
+        let contiguous = match end {
+            Some(end) => range.start == end,
+            None => range.start == 0 || id < floor,
+        };
+        if !contiguous {
             return Err(Error::Corrupt("noncontiguous published ranges"));
         }
-        end = range.end;
+        end = Some(range.end);
         let start = crate::backend::span_start(id, span)?;
         ranges
             .entry(start)
             .and_modify(|r| r.end = range.end)
             .or_insert(range);
     }
+    let newest = ranges.keys().next_back().copied();
+    ranges.retain(|&start, _| Some(start) == newest || start + span > floor);
     Ok(ranges)
 }
 

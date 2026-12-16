@@ -44,6 +44,7 @@ mod database;
 mod error;
 mod genesis;
 mod metered;
+mod metering_admin;
 mod open;
 mod open_error;
 mod pricing;
@@ -68,16 +69,17 @@ pub use golemdb_storage_mdbx::MdbxOptions;
 pub use metered::{Details, Metered, Receipt};
 pub use open::OpenInfo;
 pub use open_error::{OpenError, OpenResult};
-pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelWeights};
+pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelInstallation, ModelWeights};
 pub use query_op::{CountOp, QueryOp};
 pub use record_op::{RecordOp, op};
 pub use types::SealInfo;
 
 pub use golemdb_branch::{BranchId, BranchInfo, CommitId};
 pub use golemdb_cells::{
-    CellKind, CellName, CellNameRef, CellType, CellValue, FloatWidth, NotNan32, NotNan64, Width,
-    marker,
+    CellKind, CellLimitError, CellName, CellNameError, CellNameRef, CellType, CellValue,
+    CellValueParseError, FloatWidth, NotNan32, NotNan64, Width, marker,
 };
+pub use golemdb_index::TermError;
 pub use golemdb_query::{
     Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryLimits, QueryPage, SortKey,
     ValuesError,
@@ -136,6 +138,15 @@ pub trait Api {
         version: Option<u64>,
     ) -> Result<ModelWeights>;
 
+    /// Stage an unmetered weight patch for the active model. The trusted host
+    /// controls access. Uses ordinary branch rollback/commit/history; calls on
+    /// the branch keep committed prices until its changes are published.
+    fn set_weight(&self, branch: BranchId, version: u64, name: &str, value: u64) -> Result<()>;
+
+    /// Reserved for future model upgrades. Always returns NotImplemented without
+    /// validating the request, changing branch state or affecting cached prices.
+    fn install_model(&self, branch: BranchId, model: ModelInstallation) -> Result<()>;
+
     // Branch lifecycle. IDs are valid only for their issuing engine.
     fn head(&self) -> Result<CommitId>;
     fn begin(&self) -> Result<BranchId>;
@@ -160,8 +171,8 @@ pub trait Api {
     fn immutable_data_schema(&self, segment: &str) -> Result<ImmutableDataSchema>;
 
     /// Stage a complete typed row before or after seal, returning a provisional
-    /// segment ordinal. An optional key must be unique within committed bindings
-    /// and this branch's staged rows. Rows and keys become visible together at commit.
+    /// segment ordinal. An optional key already bound is rebound to the new row:
+    /// the newest row wins. Rows and keys become visible together at commit.
     fn immutable_data_append(
         &self,
         branch: BranchId,
@@ -171,7 +182,7 @@ pub trait Api {
     ) -> Result<ImmutableDataOrdinal>;
 
     /// Remove this branch's staged suffix beginning at `from_ordinal`, releasing
-    /// its keys and ordinals. Cannot truncate committed rows. Works after seal and
+    /// its ordinals. Cannot truncate committed rows. Works after seal and
     /// remains independent of live-state checkpoints and rollback.
     fn immutable_data_truncate(
         &self,

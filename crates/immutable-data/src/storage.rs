@@ -112,17 +112,23 @@ impl ImmutableDataStorage {
     /// Restore physical tails to the supplied durable publication snapshot.
     /// The caller must exclude other publishers and supply the current published
     /// commit. Cleanup waits for active readers internally. Missing committed data
-    /// is an error, never repaired away.
-    /// Repeated recovery is safe, including after interrupted recovery. This
-    /// method does not inspect or modify database head or metadata.
-    pub fn recover(&mut self, tx: &impl ReadTransaction, commit: u64) -> StorageResult<()> {
+    /// is an error, never repaired away. Files wholly before `floor` are deleted,
+    /// except each segment's newest; pruning must keep each segment's last range
+    /// before the floor, which never decreases. Repeated recovery is safe,
+    /// including after interrupted recovery. This method does not inspect or
+    /// modify database head or metadata.
+    pub fn recover(
+        &mut self,
+        tx: &impl ReadTransaction,
+        commit: u64,
+        floor: u64,
+    ) -> StorageResult<()> {
+        let span = self.catalogue.config.shard_span;
         let ranges = self
             .catalogue
             .segments
             .iter()
-            .map(|segment| {
-                metadata::recovery_ranges(tx, segment.id, commit, self.catalogue.config.shard_span)
-            })
+            .map(|segment| metadata::recovery_ranges(tx, segment.id, commit, span, floor))
             .collect::<StorageResult<Vec<_>>>()?;
         let backend = self
             .backend
@@ -197,7 +203,8 @@ impl ImmutableDataStorage {
     }
 
     /// Stage a segment-scoped key binding in the caller's transaction. The row
-    /// must already exist physically. Abort the transaction on any mutation error.
+    /// must already exist physically. A key already bound moves to this row.
+    /// Abort the transaction on any mutation error.
     pub fn bind_key(
         &self,
         tx: &mut impl WriteTransaction,

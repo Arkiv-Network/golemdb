@@ -50,6 +50,7 @@ fn seed(store: &impl Store) {
         index: RootRef::Empty,
     };
     init_head(&mut tx, &empty, &Keccak256Hasher).unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     tx.commit().unwrap();
 }
 fn read(
@@ -400,6 +401,9 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     let id = b.begin().unwrap();
     b.immutable_data_append(id, "events", Some(key(2)), row(2))
         .unwrap();
+    // Staged twice: the key binds to this later row.
+    b.immutable_data_append(id, "events", Some(key(2)), row(4))
+        .unwrap();
     b.immutable_data_append(id, "receipts", Some(key(2)), row(3))
         .unwrap();
     let cell = CellKey::new(64, CellNameRef::raw(b"retry"));
@@ -413,8 +417,8 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
         Ok::<_, ()>(())
     })
     .unwrap();
-    // Fail the reverse key insert after the physical append and forward insert.
-    store.faults.key_inserts.store(2, Ordering::SeqCst);
+    // Fail the reverse key insert after the physical append and forward put.
+    store.faults.key_inserts.store(1, Ordering::SeqCst);
     assert!(matches!(
         b.commit(id),
         Err(BranchError::ImmutableData(
@@ -511,6 +515,9 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
         [64]
     );
     assert_eq!(number(&store, &reader, 1), 2);
+    let tx = store.begin_read().unwrap();
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(2));
+    drop(tx);
     assert!(matches!(b.branch_info(id), Err(BranchError::HandleInvalid)));
 }
 #[test]

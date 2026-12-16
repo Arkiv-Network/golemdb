@@ -513,9 +513,10 @@ range bounds within its span, not exact per-commit provenance.
 
 Physical truncate removes files/rows from a supplied global ordinal onward and
 reuses those ordinals; it never changes metadata. Physical reads do not enforce
-committed visibility. `recover(tx, commit)` restores physical tails to the supplied
-durable commit ranges without accessing head or changing metadata. It rejects
-missing committed data, trims unpublished tails and removes unpublished files.
+committed visibility. `recover(tx, commit, floor)` restores physical tails to the
+supplied durable commit ranges without accessing head or changing metadata. It
+rejects missing committed data, trims unpublished tails and removes unpublished
+files. Rows of commits before `floor` may be pruned; see the immutable-data README.
 Recovery trims/syncs offsets before data, then adjusts the native configuration;
 it is repeatable after interruption. NippyJar atomically replaces configuration
 after syncing data/offsets, so recovery needs no additional journal.
@@ -535,9 +536,9 @@ removes only the branch's pending suffix. Both work before/after seal, leave sea
 roots unchanged, and do not affect cell checkpoints, rollback or branch version.
 Each batch’s `first_ordinal` is resolved lazily using `metadata::end_ordinal_at` from the
 latest published range at/before origin in the same snapshot as the head check.
-Key uniqueness covers committed bindings and that branch's own batch; competing
-branches may reserve the same key/ordinal. Discard/stale invalidation release rows
-and keys. Errors leave staging unchanged. No files or KV metadata are written.
+A key already bound, published or staged, is rebound to the newest row at commit;
+competing branches may reserve the same ordinal. Discard/stale invalidation release
+rows. Errors leave staging unchanged. No files or KV metadata are written.
 
 The constructor owns the supplied storage and recovers under a store writer
 before use.

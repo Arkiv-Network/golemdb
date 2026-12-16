@@ -14,6 +14,7 @@ use core::borrow::Borrow;
 use core::fmt;
 use std::collections::BTreeSet;
 
+/// Why bytes are not a valid cell name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellNameError {
     Empty,
