@@ -513,9 +513,10 @@ range bounds within its span, not exact per-commit provenance.
 
 Physical truncate removes files/rows from a supplied global ordinal onward and
 reuses those ordinals; it never changes metadata. Physical reads do not enforce
-committed visibility. `recover(tx, commit)` restores physical tails to the supplied
-durable commit ranges without accessing head or changing metadata. It rejects
-missing committed data, trims unpublished tails and removes unpublished files.
+committed visibility. `recover(tx, commit, floor)` restores physical tails to the
+supplied durable commit ranges without accessing head or changing metadata. It
+rejects missing committed data, trims unpublished tails and removes unpublished
+files. Rows of commits before `floor` may be pruned; see the immutable-data README.
 Recovery trims/syncs offsets before data, then adjusts the native configuration;
 it is repeatable after interruption. NippyJar atomically replaces configuration
 after syncing data/offsets, so recovery needs no additional journal.

@@ -430,12 +430,15 @@ impl NippyJarStorage {
         let starts = self.files.starts(segment)?;
         let mut keep = Vec::new();
         // Validate every required file before removing any unpublished files.
-        for (&start, range) in ranges {
+        for (i, (&start, range)) in ranges.iter().enumerate() {
             let jar = self.files.configuration(segment, start)?;
-            if jar.user_header().first_ordinal != range.start || end(&jar)? < range.end {
+            let first = jar.user_header().first_ordinal;
+            // Pruning may have swept the oldest kept span's first ranges.
+            let aligned = first == range.start || (i == 0 && first < range.start);
+            if !aligned || end(&jar)? < range.end {
                 return Err(Error::Corrupt("configuration lacks published rows"));
             }
-            let rows = usize::try_from(range.end - range.start).map_err(|_| Error::Overflow)?;
+            let rows = usize::try_from(range.end - first).map_err(|_| Error::Overflow)?;
             let count = rows.checked_mul(jar.columns()).ok_or(Error::Overflow)?;
             let offsets_len = (count as u64)
                 .checked_add(1)
