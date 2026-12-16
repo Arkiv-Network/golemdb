@@ -84,7 +84,7 @@ impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
         self.read_report(commit, |snapshot, head| {
             let page_size = page_size(request.limit, limits.max_query_limit)?;
             let plan = Plan::admit(&request.filter, limits.max_depth())?;
-            let sort = SortPlan::admit(&request.sort, limits.max_sort_keys())?;
+            let sort = SortPlan::admit(&request.sort, limits.max_sort_keys)?;
             let index = Index::new(&self.hasher);
             let postings = IndexSource::new(&index, snapshot);
             let matches = match_set(&postings, plan)?;
@@ -229,11 +229,6 @@ impl QueryLimits {
     fn max_depth(self) -> u32 {
         self.max_query_depth
             .map_or(Self::DEPTH_CEILING, |depth| depth.min(Self::DEPTH_CEILING))
-    }
-
-    /// The sort key cap admission applies.
-    fn max_sort_keys(self) -> u32 {
-        self.max_sort_keys.unwrap_or(u32::MAX)
     }
 }
 
