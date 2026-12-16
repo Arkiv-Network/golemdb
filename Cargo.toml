@@ -16,6 +16,7 @@ members = [
     "crates/query",
     "crates/integration-tests",
     "crates/bench",
+    "crates/conformance",
 ]
 
 [workspace.package]

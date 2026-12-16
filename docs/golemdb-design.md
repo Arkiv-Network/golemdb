@@ -1194,10 +1194,10 @@ trailing name):
 - **Staging for free.** The pending model's weights are built up in advance under its own
   `modelVersion` prefix, invisible to pricing until `@meteringModel` flips — and a name whose
   _meaning_ changed across models can never silently reuse the old value.
-- **Tuning is a `patch`,** effective next commit; the superseded weight lands in the change-set, so
-  the engine's own history mechanism versions the weights and no explicit weight-version scheme is
-  needed. The flip side, accepted deliberately: deep pricing audit is a _historical_ read, and past
-  the retention window it becomes an archival-node service.
+- **Tuning uses `set_weight`,** effective after a successful commit; the superseded weight lands in
+  the change-set, so the engine's own history mechanism versions the weights and no explicit
+  weight-version scheme is needed. The flip side, accepted deliberately: deep pricing audit is a
+  _historical_ read, and past the retention window it becomes an archival-node service.
 - **Weight names are a fixed list coded with each code version (`G`, `H`).** A patch of the active model
   that names a weight its code does not declare, or removes one, is reverted with
   `InvalidArgument`. At a new model's activation, a declared weight without a value is
@@ -1206,7 +1206,7 @@ trailing name):
 
 **Lifecycle rules, spanning the two records:**
 
-1. **Install, then validate at activation.** Creating model `v+1` writes, in one admin commit, its
+1. **Install, then validate at activation.** Creating model `v+1` writes, in one commit, its
    `@meteringModel` entry with activation `A ≥ head + 1 + #minActivationDelay` and its `@modelWeight` set. At
    install, only what _any_ node can check is checked — `v+1` > current, `A` within that bound,
    cells parseable — because a node not yet
@@ -1215,9 +1215,10 @@ trailing name):
    is unpriced rather than failing the activation, so nothing halts or splits and the admin
    repairs it with a patch; nodes not running code for its `G` and `H` halt at `A` ("upgrade
    required"); a model on the active `(G, H)` changes weights only and halts no node.
-2. **Current model → immediate only.** Weight patches on the active model take effect at the next
-   commit; there is no future scheduling for the current model, so no queue of pending tweaks can
-   race or contradict. Future work is staged only under the pending model's prefix.
+2. **Current model → immediate only.** Weight patches on the active model take effect after the
+   commit containing them succeeds; there is no future scheduling for the current model, so no
+   queue of pending tweaks can race or contradict. Future work is staged only under the pending
+   model's prefix.
 3. **Priced at branch base, never re-priced.** An operation applies the model and weights live at its
    branch's base commit, and the receipt records that commit. This keeps pricing deterministic for
    branches in flight when a change lands.
@@ -1292,14 +1293,10 @@ Left to the host, by design:
 
 Ergonomics that make the invariants easy to honour — not security boundaries:
 
-- **Separate handles.** `open()` returns a data handle and a metering/admin handle; the host wires
-  each where it belongs (the embedded analogue of a migrations user vs. an app user). Admin
-  operations take no branch — each forms its own single-purpose commit — which makes the next rule
-  structural rather than validated.
-- **No mixing.** A commit contains either admin operations or data operations, never both (the
-  commit-level analogue of activating fork rules only at block boundaries). Every commit is
-  homogeneous: pricing and model changes exist only _between_ data commits, an admin change can never
-  hide inside a data batch, and "which operations in this commit saw the new weights" is unaskable.
+- **Branch-scoped weight updates.** `set_weight` uses the ordinary database handle and a branch.
+  A branch may contain both data operations and weight updates; the host controls access to the
+  metering API. All calls on the branch use its committed base's prices, and the new weights take
+  effect only after the commit succeeds.
 - **Read-only opens.** MDBX's `RDONLY` mode is inherited directly: query-serving replicas and tooling
   open the environment read-only and are physically unable to write (the reth pattern — node process
   `RW`, CLI and external readers `RO`). The one operational caveat is MDBX's: a long-lived read
