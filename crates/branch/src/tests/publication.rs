@@ -15,13 +15,12 @@ use std::{
 };
 
 const SUPERBLOCK: Table = Table("Superblock");
-const TABLES: [Table; 6] = [
+const TABLES: [Table; 5] = [
     tables::CELL,
     tables::CELL_TRIE.table(),
     golemdb_index::tables::INDEX,
     golemdb_index::tables::INDEX_TRIE.table(),
     SUPERBLOCK,
-    crate::ROOTS,
 ];
 pub(crate) fn key(id: u64, name: &[u8]) -> CellKey {
     CellKey::new(id, CellNameRef::raw(name))
@@ -31,7 +30,7 @@ pub(crate) fn value(text: &str, indexed: bool) -> CellValue {
         .unwrap()
         .into()
 }
-/// Head row plus the `Roots` row that locates its tries.
+/// Head row plus the roots row that locates its tries.
 fn head(
     tx: &mut impl WriteTransaction,
     hash: &impl HashProvider,
@@ -213,7 +212,7 @@ fn wrong_roots_and_duplicate_lag_one_cell_fail_without_freezing() {
     seed(&db, &Blake3Hasher, 0, &[]);
     let branches = Branches::new(ReadOnly::new(db), Keccak256Hasher, None, None).unwrap();
     let branch = branches.begin().unwrap();
-    // The seeded roots were hashed with another algorithm, so `Roots[head]` disagrees.
+    // The seeded roots were hashed with another algorithm, so the head's roots row disagrees.
     assert!(matches!(
         branches.seal(branch),
         Err(BranchError::InvalidRoots(0))
@@ -290,7 +289,21 @@ fn implicit_seal_failure_keeps_branch_open_and_never_opens_writer() {
     branches.discard(branch).unwrap();
 }
 
-/// Row keys of `table`, whose paths have `N` bytes, reachable from `roots`.
+/// Keys of the stored rows of `table`'s trie.
+pub(crate) fn trie_rows(
+    tx: &impl golemdb_storage::ReadTransaction,
+    table: TrieTable,
+) -> std::collections::BTreeSet<Vec<u8>> {
+    scan_prefix(tx, table.table(), vec![])
+        .unwrap()
+        .map(|row| row.unwrap().0)
+        .filter(|key| key[golemdb_merkle::COMMIT_BYTES] == table.kind())
+        .collect()
+}
+
+/// Row keys of `table`, whose paths have `N` bytes, reachable from `roots`,
+/// asserting that each branch reference's reach is the oldest commit of a row
+/// in its subtrie.
 pub(crate) fn reachable_rows<const N: usize>(
     tx: &impl golemdb_storage::ReadTransaction,
     table: TrieTable,
@@ -299,28 +312,42 @@ pub(crate) fn reachable_rows<const N: usize>(
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let trie = golemdb_merkle::Trie::<_, N>::new(table, domain, &Keccak256Hasher);
     let mut seen = std::collections::BTreeSet::new();
-    let mut stack: Vec<_> = roots.iter().map(|root| (*root, Vec::new())).collect();
-    while let Some((root, route)) = stack.pop() {
-        let RootRef::Branch(branch) = root else {
-            continue;
-        };
-        let key = trie.node_key(branch.commit, &route);
-        let bytes = tx
-            .get(table.table(), &key)
-            .unwrap()
-            .expect("reachable row is stored");
-        if !seen.insert(key) {
-            continue;
-        }
-        let node = golemdb_merkle::BranchNodeCompact::<N>::decode(&bytes).unwrap();
-        let base = [&route[..], &node.unpack_prefix()].concat();
-        for slot in 0..golemdb_merkle::BRANCH_SLOTS as u8 {
-            if let Some(child) = node.child(slot) {
-                stack.push((child, [&base[..], &[slot]].concat()));
-            }
-        }
+    for root in roots {
+        subtrie_rows(tx, &trie, table, *root, Vec::new(), &mut seen);
     }
     seen
+}
+
+/// Add the row keys under `root` at `route` to `seen`; returns the oldest
+/// commit among them, checked against each reference's reach.
+fn subtrie_rows<H: golemdb_merkle::HashProvider, const N: usize>(
+    tx: &impl golemdb_storage::ReadTransaction,
+    trie: &golemdb_merkle::Trie<'_, H, N>,
+    table: TrieTable,
+    root: RootRef<N>,
+    route: Vec<u8>,
+    seen: &mut std::collections::BTreeSet<Vec<u8>>,
+) -> Option<u64> {
+    let RootRef::Branch(branch) = root else {
+        return None;
+    };
+    let key = trie.node_key(branch.commit, &route);
+    let bytes = tx
+        .get(table.table(), &key)
+        .unwrap()
+        .expect("reachable row is stored");
+    let node =
+        golemdb_merkle::BranchNodeCompact::<N>::decode(&bytes, branch.commit, &route).unwrap();
+    let base = [&route[..], &node.unpack_prefix()].concat();
+    let oldest = (0..golemdb_merkle::BRANCH_SLOTS as u8)
+        .filter_map(|slot| {
+            let child = node.child(slot)?;
+            subtrie_rows(tx, trie, table, child, [&base[..], &[slot]].concat(), seen)
+        })
+        .fold(branch.commit, u64::min);
+    assert_eq!(branch.reach, oldest, "reach of row {key:?}");
+    seen.insert(key);
+    Some(oldest)
 }
 
 #[test]
@@ -368,7 +395,7 @@ fn commits_store_only_trie_rows_reachable_from_committed_roots() {
     };
     // No intermediate versions: every stored trie row belongs to a committed root.
     assert_eq!(
-        rows(tables::CELL_TRIE.table()),
+        trie_rows(&tx, tables::CELL_TRIE),
         reachable_rows(
             &tx,
             tables::CELL_TRIE,
@@ -377,7 +404,7 @@ fn commits_store_only_trie_rows_reachable_from_committed_roots() {
         )
     );
     assert_eq!(
-        rows(golemdb_index::tables::INDEX_TRIE.table()),
+        trie_rows(&tx, golemdb_index::tables::INDEX_TRIE),
         reachable_rows(
             &tx,
             golemdb_index::tables::INDEX_TRIE,
@@ -401,9 +428,16 @@ fn commits_store_only_trie_rows_reachable_from_committed_roots() {
         .walk(&tx, root)
         .collect::<golemdb_merkle::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(leaves.len(), rows(tables::CELL).len());
+    let live_cells = scan_prefix(&tx, tables::CELL, vec![])
+        .unwrap()
+        .filter(|row| !golemdb_cells::is_grave(&row.as_ref().unwrap().0))
+        .count();
+    assert_eq!(leaves.len(), live_cells);
     let index = Index::new(&hasher);
-    for key in rows(golemdb_index::tables::INDEX) {
+    let live = rows(golemdb_index::tables::INDEX)
+        .into_iter()
+        .filter(|key| !golemdb_index::is_grave(key));
+    for key in live {
         let term = IndexKey::decode(&key).unwrap().term;
         assert!(
             !index
@@ -421,9 +455,7 @@ fn every_row_a_commit_writes_is_keyed_by_its_commit_number() {
     let db = MemoryStore::new();
     seed(&db, &Keccak256Hasher, 0, &[]);
     let branches = Branches::new(db, Keccak256Hasher, None, None).unwrap();
-    let versioned: Vec<_> = (tables::VERSIONED.into_iter())
-        .chain(golemdb_index::tables::VERSIONED)
-        .collect();
+    let appended = [tables::LOG];
     let keys = |table| {
         let tx = branches.store().begin_read().unwrap();
         scan_prefix(&tx, table, vec![])
@@ -432,7 +464,7 @@ fn every_row_a_commit_writes_is_keyed_by_its_commit_number() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     for commit in 1..=3u64 {
-        let before: Vec<_> = versioned.iter().map(|&table| keys(table)).collect();
+        let before: Vec<_> = appended.iter().map(|&table| keys(table)).collect();
         let branch = branches.begin().unwrap();
         branches
             .write(branch, |cells| {
@@ -461,13 +493,25 @@ fn every_row_a_commit_writes_is_keyed_by_its_commit_number() {
         assert!(matches!(roots.state, RootRef::Branch(b) if b.commit == commit));
         assert!(matches!(roots.index, RootRef::Branch(b) if b.commit == commit));
         drop(tx);
-        for (&table, before) in versioned.iter().zip(before) {
+        for (&table, before) in appended.iter().zip(before) {
             let after = keys(table);
             assert!(before.is_subset(&after));
             let added: Vec<_> = after.difference(&before).cloned().collect();
             assert!(!added.is_empty());
-            for key in added {
-                assert_eq!(key[..golemdb_merkle::COMMIT_BYTES], commit.to_be_bytes());
+            for key in &added {
+                assert_eq!(golemdb_storage::split_log_key(key).unwrap().0, commit);
+            }
+            // Later commits replace values, so every kind gets rows: both
+            // kinds of change rows, the roots and both tries' branches, in one
+            // region of `Log`.
+            if commit > 1 {
+                use golemdb_storage::kind::*;
+                let kinds: std::collections::BTreeSet<_> = added
+                    .iter()
+                    .map(|key| golemdb_storage::split_log_key(key).unwrap().1)
+                    .collect();
+                let want = [CELL_CHANGE, INDEX_CHANGE, ROOTS, CELL_TRIE, INDEX_TRIE];
+                assert_eq!(kinds, want.into());
             }
         }
     }
@@ -538,6 +582,7 @@ fn head_roots_must_exist_and_match_the_head() {
         RootRef::Branch(golemdb_merkle::BranchRef {
             hash: [7; 32],
             commit,
+            reach: commit,
         })
     };
     let check = |head: crate::Head, roots: Option<crate::Roots>| {
@@ -586,7 +631,7 @@ fn malformed_roots_rows_are_invalid() {
     // root whose path has the wrong width.
     let short_path = [&[0][..], &[1; golemdb_merkle::BRANCH_ROOT_BYTES + 3]].concat();
     for bytes in [&[][..], &[5, 1, 2], &[0, 9], &short_path] {
-        tx.put(crate::ROOTS, &commit.get().to_be_bytes(), bytes)
+        tx.put(tables::LOG, &crate::Roots::key(commit.get()), bytes)
             .unwrap();
         assert!(matches!(
             crate::read_roots(&tx, commit),
@@ -673,11 +718,11 @@ fn a_stale_roots_row_fails_the_commit_and_keeps_the_branch_retryable() {
     let branches = Branches::new(db.clone(), Keccak256Hasher, None, None).unwrap();
     let branch = stage(&branches, "Alice");
     branches.seal(branch).unwrap();
-    // A row for the commit about to be published: `Roots` is appended, never
+    // A roots row for the commit about to be published, which is never
     // overwritten.
-    let key = 1u64.to_be_bytes();
+    let key = crate::Roots::key(1);
     let mut tx = db.begin_write().unwrap();
-    tx.put(crate::ROOTS, &key, b"stale").unwrap();
+    tx.put(tables::LOG, &key, b"stale").unwrap();
     tx.commit().unwrap();
     assert!(matches!(
         branches.commit(branch),
@@ -688,7 +733,7 @@ fn a_stale_roots_row_fails_the_commit_and_keeps_the_branch_retryable() {
     assert!(branches.branch_info(branch).unwrap().sealed);
     assert_eq!(branches.head().unwrap().get(), 0);
     let mut tx = db.begin_write().unwrap();
-    tx.delete(crate::ROOTS, &key).unwrap();
+    tx.delete(tables::LOG, &key).unwrap();
     tx.commit().unwrap();
     assert_eq!(branches.commit(branch).unwrap().get(), 1);
 }

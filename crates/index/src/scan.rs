@@ -2,29 +2,66 @@
 
 use std::{iter::FusedIterator, ops::Bound};
 
-use golemdb_history::ReadOperation;
-use golemdb_storage::{Entry, ReadCursor, ReadTransaction};
+use golemdb_history::{HistoryError, Last, ReadOperation};
+use golemdb_storage::{ReadCursor, ReadTransaction};
 
 use crate::{
-    Bitmap, BitmapContainer, IndexError, IndexKey, IndexTerm, Result, TermRange, key::ScanBounds,
-    tables,
+    Bitmap, BitmapContainer, IndexError, IndexKey, IndexTerm, Result, TermRange, history,
+    key::{self, ScanBounds},
+    row, tables,
 };
 
 /// Lazy containers in `(term, hi48)` order, bound to one storage snapshot.
-/// Historical scans merge live and historical keys, then resolve each container
-/// independently. Construction opens cursors without fetching rows.
+/// A live scan reads live rows alone: they all sort before the graves.
+/// Historical scans merge the live rows with the same terms' graves, then
+/// resolve each container independently. Construction opens cursors without
+/// fetching rows.
 ///
 /// One `next` may skip many candidates absent at the target. Lookahead copies
-/// at most one live key and one encoded history row, never live payloads;
-/// decoding history also allocates its commit set. Use [`Self::next_with`] to
-/// control individual operations and inspect selected bytes before decoding/copying.
+/// at most one live and one grave key, with the live row's stamp or the
+/// grave's node, never live payloads. Use [`Self::next_with`] to control
+/// individual operations and inspect selected bytes before decoding/copying.
 /// Any storage, codec or callback error ends the scan permanently.
 pub struct ContainerScan<'tx, R: ReadTransaction> {
     tx: &'tx R,
     live: R::Cursor<'tx>,
-    history: Option<HistoricalScan<R::Cursor<'tx>>>,
     upper: Bound<Vec<u8>>,
+    /// At a historical target, the merge with the same terms' graves.
+    history: Option<Merge<R::Cursor<'tx>>>,
     done: bool,
+}
+
+/// A historical scan's lookahead: the live rows merged with the same terms'
+/// graves in `(term, hi48)` order, a cursor for each side; each side is read
+/// only as far as the merge needs.
+struct Merge<Cursor> {
+    target: u64,
+    live: Ahead,
+    graves: Cursor,
+    grave: Ahead,
+    graves_upper: Bound<Vec<u8>>,
+}
+
+/// One side's next row in a merge.
+enum Ahead {
+    /// Not read yet: the side's cursor is at it.
+    Unread,
+    /// Read, and not walked yet: its live key and last change.
+    Row(Vec<u8>, Box<Last>),
+    /// None is left.
+    End,
+}
+
+impl Ahead {
+    /// Whether the side must be sought to reach `key`: its next row may lie
+    /// below it.
+    fn short_of(&self, key: &[u8]) -> bool {
+        match self {
+            Ahead::Unread => true,
+            Ahead::Row(row, _) => row.as_slice() < key,
+            Ahead::End => false,
+        }
+    }
 }
 
 impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
@@ -36,31 +73,33 @@ impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
         Self::new(tx, target, ScanBounds::from_term_range(&range))
     }
 
-    fn new(tx: &'tx R, target: Option<u64>, bounds: ScanBounds) -> Result<Self> {
-        let ScanBounds { start_key, upper } = bounds;
+    /// The containers within `bounds`, at `target` (`None` for the head).
+    pub(crate) fn new(tx: &'tx R, target: Option<u64>, bounds: ScanBounds) -> Result<Self> {
+        let history = target
+            .map(|target| {
+                let graves = bounds.graves();
+                Ok::<_, IndexError>(Merge {
+                    target,
+                    live: Ahead::Unread,
+                    graves: tx.cursor(tables::INDEX, &graves.start_key)?,
+                    grave: Ahead::Unread,
+                    graves_upper: graves.upper,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             tx,
-            live: tx.cursor(tables::INDEX, &start_key)?,
-            history: target
-                .map(|target| {
-                    Ok::<_, IndexError>(HistoricalScan {
-                        target,
-                        cursor: tx.cursor(tables::INDEX_HISTORY, &start_key)?,
-                        live_key: None,
-                        history_row: None,
-                        live_done: false,
-                        history_done: false,
-                    })
-                })
-                .transpose()?,
-            upper,
+            live: tx.cursor(tables::INDEX, &bounds.start_key)?,
+            upper: bounds.upper,
+            history,
             done: false,
         })
     }
 
-    /// Authorize each physical operation and bitmap package before it runs.
-    /// A buffered history row is processed/charged once and reused on selection.
-    pub fn next_with<C, T, E: From<IndexError>>(
+    /// Authorize each physical operation before it runs: each cursor
+    /// advance, each selected live-row lookup and each change row a
+    /// historical walk reads.
+    pub fn next_with<C, T, E: From<IndexError> + From<HistoryError>>(
         &mut self,
         context: &mut C,
         mut before: impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
@@ -79,7 +118,7 @@ impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
 
     // Keep absent candidates visible to term assembly so it can observe the
     // next term boundary without scanning arbitrarily many absent later terms.
-    fn next_candidate_with<Context, Output, E: From<IndexError>>(
+    fn next_candidate_with<Context, Output, E: From<IndexError> + From<HistoryError>>(
         &mut self,
         context: &mut Context,
         mut before: impl FnMut(&mut Context, ReadOperation) -> std::result::Result<(), E>,
@@ -95,7 +134,7 @@ impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
         result
     }
 
-    fn read_candidate<Context, Output, E: From<IndexError>>(
+    fn read_candidate<Context, Output, E: From<IndexError> + From<HistoryError>>(
         &mut self,
         context: &mut Context,
         before: &mut impl FnMut(&mut Context, ReadOperation) -> std::result::Result<(), E>,
@@ -105,46 +144,121 @@ impl<'tx, R: ReadTransaction> ContainerScan<'tx, R> {
             Option<&[u8]>,
         ) -> std::result::Result<Output, E>,
     ) -> std::result::Result<Option<Output>, E> {
-        let Some(history) = &mut self.history else {
+        let Some(target) = self.history.as_ref().map(|merge| merge.target) else {
             before(context, ReadOperation::Advance(tables::INDEX))?;
             return self
                 .live
                 .with_next(|row| {
                     row.filter(|(key, _)| within(key, &self.upper))
-                        .map(|(key, bytes)| inspect(context, IndexKey::decode(key)?, Some(bytes)))
+                        .map(|(key, bytes)| {
+                            inspect(context, IndexKey::decode(key)?, Some(row::value(bytes)?))
+                        })
                         .transpose()
                 })
                 .map_err(IndexError::from)?;
         };
-        let Some(Candidate { encoded, commits }) =
-            history.next_candidate(&mut self.live, &self.upper, context, before)?
-        else {
+        let Some((encoded, last)) = self.next_merged(context, before)? else {
             return Ok(None);
         };
         let key = IndexKey::decode(&encoded)?;
-        let successor = commits
-            .map(|bytes| crate::history::successor(&encoded, &bytes, history.target))
-            .transpose()?
-            .flatten();
-        let value = match successor {
-            Some(commit) => {
-                before(context, ReadOperation::Lookup(tables::INDEX_CHANGE_SET))?;
-                tables::HISTORY
-                    .with_preimage(self.tx, &encoded, commit, |bytes| {
-                        inspect(context, key, bytes)
-                    })
-                    .map_err(IndexError::from)??
-            }
-            None => {
-                before(context, ReadOperation::Lookup(tables::INDEX))?;
-                self.tx
-                    .with_value(tables::INDEX, &encoded, |bytes| {
-                        inspect(context, key, bytes)
-                    })
-                    .map_err(IndexError::from)??
-            }
-        };
+        let value = history::resolve(
+            self.tx,
+            &encoded,
+            last,
+            target,
+            context,
+            &mut *before,
+            |context, bytes| inspect(context, key, bytes),
+        )?;
         Ok(Some(value))
+    }
+
+    /// Inspect the next key within the scan, `None` past the last, read in
+    /// place with where its container at the scan's target lies, then move
+    /// past it. Its reads are not authorized one by one.
+    pub(crate) fn with_next_row<O>(
+        &mut self,
+        inspect: impl FnOnce(Option<Row<'_, R>>) -> Result<O>,
+    ) -> Result<O> {
+        let Some(target) = self.history.as_ref().map(|merge| merge.target) else {
+            let upper = &self.upper;
+            return self.live.with_next(|row| {
+                inspect(
+                    row.filter(|(key, _)| within(key, upper))
+                        .map(|(key, bytes)| Row {
+                            key,
+                            stored: Stored::Live(bytes),
+                        }),
+                )
+            })?;
+        };
+        let Some((key, last)) = self.next_merged(&mut (), &mut |_, _| Ok::<_, IndexError>(()))?
+        else {
+            return inspect(None);
+        };
+        inspect(Some(Row {
+            key: &key,
+            stored: Stored::At {
+                tx: self.tx,
+                target,
+                last: &last,
+            },
+        }))
+    }
+
+    /// Move on to `key`, a live key past every key read so far. At a
+    /// historical target, a side whose next row lies at or past `key`, or
+    /// that has none left, is not sought again.
+    pub(crate) fn seek(&mut self, key: &[u8]) -> Result<()> {
+        let Some(merge) = &mut self.history else {
+            self.live = self.tx.cursor(tables::INDEX, key)?;
+            return Ok(());
+        };
+        if merge.live.short_of(key) {
+            self.live = self.tx.cursor(tables::INDEX, key)?;
+            merge.live = Ahead::Unread;
+        }
+        if merge.grave.short_of(key) {
+            merge.graves = self.tx.cursor(tables::INDEX, &key::grave_key(key))?;
+            merge.grave = Ahead::Unread;
+        }
+        Ok(())
+    }
+
+    /// The merge's next container key in `(term, hi48)` order, live or with
+    /// a grave, with its last change. A container has a live row or a grave,
+    /// never both.
+    fn next_merged<C, E: From<IndexError>>(
+        &mut self,
+        context: &mut C,
+        before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<(Vec<u8>, Last)>, E> {
+        let Self {
+            live,
+            upper,
+            history: Some(merge),
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        if let Ahead::Unread = merge.live {
+            merge.live = read_ahead(live, upper, false, context, before)?;
+        }
+        if let Ahead::Unread = merge.grave {
+            let graves = &mut merge.graves;
+            merge.grave = read_ahead(graves, &merge.graves_upper, true, context, before)?;
+        }
+        let side = match (&merge.live, &merge.grave) {
+            (Ahead::Row(live, _), Ahead::Row(grave, _)) if grave < live => &mut merge.grave,
+            (Ahead::Row(..), _) => &mut merge.live,
+            (_, Ahead::Row(..)) => &mut merge.grave,
+            _ => return Ok(None),
+        };
+        match std::mem::replace(side, Ahead::Unread) {
+            Ahead::Row(key, last) => Ok(Some((key, *last))),
+            Ahead::Unread | Ahead::End => unreachable!("the side has a row"),
+        }
     }
 }
 
@@ -166,8 +280,46 @@ impl<R: ReadTransaction> Iterator for ContainerScan<'_, R> {
 
 impl<R: ReadTransaction> FusedIterator for ContainerScan<'_, R> {}
 
+/// An index key a scan read in place, and where its container at the scan's
+/// target lies.
+pub(crate) struct Row<'a, R> {
+    pub(crate) key: &'a [u8],
+    stored: Stored<'a, R>,
+}
+
+enum Stored<'a, R> {
+    /// At the head: the live row.
+    Live(&'a [u8]),
+    /// At a historical target: the key's last change.
+    At {
+        tx: &'a R,
+        target: u64,
+        last: &'a Last,
+    },
+}
+
+impl<R: ReadTransaction> Row<'_, R> {
+    /// `inspect` the key's container bytes at the scan's target, `None` when
+    /// it was absent then. At a historical target this resolves the key,
+    /// without authorizing its reads one by one.
+    pub(crate) fn resolve<T>(&self, inspect: impl FnOnce(Option<&[u8]>) -> Result<T>) -> Result<T> {
+        match self.stored {
+            Stored::Live(bytes) => inspect(Some(row::value(bytes)?)),
+            Stored::At { tx, target, last } => history::resolve(
+                tx,
+                self.key,
+                last.clone(),
+                target,
+                &mut (),
+                |_, _| Ok(()),
+                |_, bytes| inspect(bytes),
+            ),
+        }
+    }
+}
+
 /// Whether `key` lies below the range's `upper` bound.
-pub(crate) fn within(key: &[u8], upper: &Bound<Vec<u8>>) -> bool {
+fn within(key: &[u8], upper: &Bound<Vec<u8>>) -> bool {
     match upper {
         Bound::Unbounded => true,
         Bound::Included(end) => key <= end.as_slice(),
@@ -175,78 +327,31 @@ pub(crate) fn within(key: &[u8], upper: &Bound<Vec<u8>>) -> bool {
     }
 }
 
-struct HistoricalScan<Cursor> {
-    target: u64,
-    cursor: Cursor,
-    live_key: Option<Vec<u8>>,
-    history_row: Option<Entry>,
-    live_done: bool,
-    history_done: bool,
-}
-
-struct Candidate {
-    encoded: Vec<u8>,
-    commits: Option<Vec<u8>>,
-}
-
-impl<Cursor: ReadCursor> HistoricalScan<Cursor> {
-    fn next_candidate<C, E: From<IndexError>>(
-        &mut self,
-        live: &mut Cursor,
-        upper: &Bound<Vec<u8>>,
-        context: &mut C,
-        before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
-    ) -> std::result::Result<Option<Candidate>, E> {
-        if self.live_key.is_none() && !self.live_done {
-            before(context, ReadOperation::Advance(tables::INDEX))?;
-            self.live_key = live
-                .with_next(|row| {
-                    row.filter(|(key, _)| within(key, upper))
-                        .map(|(key, _)| key.to_vec())
-                })
-                .map_err(IndexError::from)?;
-            self.live_done = self.live_key.is_none();
-        }
-        if self.history_row.is_none() && !self.history_done {
-            before(context, ReadOperation::Advance(tables::INDEX_HISTORY))?;
-            self.history_row = self
-                .cursor
-                .with_next(|row| {
-                    row.filter(|(key, _)| within(key, upper))
-                        .map(|(key, bytes)| {
-                            before(
-                                context,
-                                ReadOperation::CommitSet {
-                                    encoded_bytes: bytes.len() as u64,
-                                },
-                            )?;
-                            Ok::<_, E>((key.to_vec(), bytes.to_vec()))
-                        })
-                        .transpose()
-                })
-                .map_err(IndexError::from)??;
-            self.history_done = self.history_row.is_none();
-        }
-        if self
-            .history_row
-            .as_ref()
-            .is_some_and(|(key, _)| self.live_key.as_ref().is_none_or(|live| key <= live))
-        {
-            let (key, commits) = self.history_row.take().expect("pending history row");
-            if self.live_key.as_ref() == Some(&key) {
-                self.live_key = None;
-            }
-            Ok(Some(Candidate {
-                encoded: key,
-                commits: Some(commits),
-            }))
-        } else {
-            Ok(self.live_key.take().map(|key| Candidate {
-                encoded: key,
-                commits: None,
-            }))
-        }
-    }
+/// One side's next row below `upper`: a live row, or with `grave` a grave,
+/// with its live key and last change.
+fn read_ahead<C, E: From<IndexError>>(
+    cursor: &mut impl ReadCursor,
+    upper: &Bound<Vec<u8>>,
+    grave: bool,
+    context: &mut C,
+    before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
+) -> std::result::Result<Ahead, E> {
+    before(context, ReadOperation::Advance(tables::INDEX))?;
+    let ahead = cursor
+        .with_next(|row| -> Result<_> {
+            let Some((key, bytes)) = row.filter(|(key, _)| within(key, upper)) else {
+                return Ok(Ahead::End);
+            };
+            Ok(match grave {
+                false => Ahead::Row(key.to_vec(), Box::new(Last::Stamp(row::split(bytes)?.1))),
+                true => {
+                    let node = row::grave_node(bytes)?;
+                    Ahead::Row(key::live_key(key).to_vec(), Box::new(Last::Grave(node)))
+                }
+            })
+        })
+        .map_err(IndexError::from)??;
+    Ok(ahead)
 }
 
 /// Shared live/historical term assembly. Materializes one term's bitmap and
@@ -268,10 +373,12 @@ impl<'tx, R: ReadTransaction> TermScan<'tx, R> {
         }
     }
 
-    /// Forward storage/commit-set checkpoints, and authorize each selected
-    /// container before decoding it. Query pricing policy belongs to the caller.
-    /// One resolved candidate of the following term can be retained as lookahead.
-    pub fn next_with<C, E: From<IndexError>>(
+    /// Authorize each physical operation through `before`, as
+    /// [`ContainerScan::next_with`] does, and each selected container
+    /// through `before_container` before decoding it. Query pricing policy
+    /// belongs to the caller. One resolved candidate of the following term
+    /// can be retained as lookahead.
+    pub fn next_with<C, E: From<IndexError> + From<HistoryError>>(
         &mut self,
         context: &mut C,
         mut before: impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
@@ -287,7 +394,7 @@ impl<'tx, R: ReadTransaction> TermScan<'tx, R> {
         result
     }
 
-    fn step<C, E: From<IndexError>>(
+    fn step<C, E: From<IndexError> + From<HistoryError>>(
         &mut self,
         context: &mut C,
         before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
@@ -317,7 +424,7 @@ impl<'tx, R: ReadTransaction> TermScan<'tx, R> {
         }
     }
 
-    fn candidate<C, E: From<IndexError>>(
+    fn candidate<C, E: From<IndexError> + From<HistoryError>>(
         &mut self,
         context: &mut C,
         before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,

@@ -99,7 +99,7 @@
 //! # Transactional storage
 //!
 //! [`Cells`] reads owned values, scans a record, and applies a net batch to both
-//! the `Cell` table and its branch-only `CellTrie`. The caller supplies the
+//! the `Cell` table and its branch-only trie in `Log`. The caller supplies the
 //! matching root and owns the transaction; it can write history and the head in
 //! the same transaction. Deployment admission and index updates are engine work.
 //!
@@ -138,6 +138,7 @@ pub mod marker;
 mod name;
 mod not_nan;
 mod order;
+pub mod row;
 mod scan;
 pub mod system;
 pub mod tables;
@@ -150,11 +151,11 @@ mod tests;
 pub use cells::{CellChange, CellReader, CellValueChange, Cells, CellsUpdate};
 pub use config::{CellLimitError, CellLimits};
 pub use error::{CellError, CellValueParseError, Result};
-pub use key::{CellKey, CellKeyError};
+pub use key::{CellKey, CellKeyError, RECORD_ID_END, grave_key, is_grave};
 pub use name::{CellName, CellNameError, CellNameRef, reserved};
 pub use not_nan::{NotNan32, NotNan64};
 pub use order::{decode_float, encode_float, flip_sign};
-pub use scan::CellScan;
+pub use scan::{CellScan, LiveRows};
 pub use types::{CellKind, CellType, FloatWidth, Width};
 pub use value::{CellValue, CellValueRef};
 

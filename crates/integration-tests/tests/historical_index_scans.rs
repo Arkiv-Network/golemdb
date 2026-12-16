@@ -5,14 +5,16 @@ use std::{
 };
 
 use golemdb_cells::{CellNameRef, CellType, CellValue};
-use golemdb_history::{HistoryError, changeset_key};
+use golemdb_history::{HistoryError, Link, Node, parse_change};
 use golemdb_index::{
-    BitmapContainer, ContainerId, INDEX_TRIE_PATH_BYTES, Index, IndexError, IndexKey, IndexReader,
-    IndexTerm, PostingChange, TermRange, history, tables,
+    ContainerId, INDEX_TRIE_PATH_BYTES, Index, IndexError, IndexKey, IndexReader, IndexTerm,
+    PostingChange, TermRange, grave_key, row,
+    tables::{self, kind},
 };
 use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_storage::{
     MemoryStore, ReadCursor, ReadTransaction, StorageError, Store, Table, WriteTransaction,
+    log_key, split_log_key,
 };
 use golemdb_storage_mdbx::MdbxStore;
 use proptest::prelude::*;
@@ -77,9 +79,6 @@ fn publish(
     let update = Index::new(&Keccak256Hasher)
         .apply(&mut tx, commit, *root, changes)
         .unwrap();
-    if commit != 0 {
-        history::record_changes(&mut tx, commit, &update.changed_containers).unwrap();
-    }
     *root = update.root;
     tx.commit().unwrap();
 }
@@ -462,9 +461,8 @@ impl<R: ReadTransaction> ReadTransaction for Observed<R> {
         key: &[u8],
         inspect: impl FnOnce(Option<&[u8]>) -> T,
     ) -> golemdb_storage::Result<T> {
-        assert_ne!(table, tables::INDEX_HISTORY, "reuse scanned history rows");
         assert!(
-            table == tables::INDEX || table == tables::INDEX_CHANGE_SET,
+            table == tables::INDEX || table == tables::LOG,
             "no trie or primary-cell reads"
         );
         self.accesses.borrow_mut().push(Access::Value(table));
@@ -474,7 +472,7 @@ impl<R: ReadTransaction> ReadTransaction for Observed<R> {
         self.inner.with_value(table, key, inspect)
     }
     fn cursor(&self, table: Table, key: &[u8]) -> golemdb_storage::Result<Self::Cursor<'_>> {
-        assert!(table == tables::INDEX || table == tables::INDEX_HISTORY);
+        assert_eq!(table, tables::INDEX);
         self.accesses.borrow_mut().push(Access::Open(table));
         Ok(Cursor {
             inner: self.inner.cursor(table, key)?,
@@ -493,30 +491,54 @@ fn observed<R>(inner: R, fail: Option<Fail>) -> Observed<R> {
     }
 }
 
+fn count(accesses: &[Access], access: Access) -> usize {
+    accesses.iter().filter(|a| **a == access).count()
+}
+
+/// Publish each commit's changes in turn from an empty store.
+fn published(commits: impl IntoIterator<Item = (u64, Vec<PostingChange>)>) -> MemoryStore {
+    let store = MemoryStore::new();
+    let mut root = RootRef::Empty;
+    let mut state = State::new();
+    for (commit, changes) in commits {
+        publish(&store, &mut root, &mut state, commit, changes);
+    }
+    store
+}
+
+/// The change row of `key` at `commit`, its links kept, holding `preimage`.
+fn with_preimage(tx: &impl ReadTransaction, commit: u64, key: &[u8], preimage: &[u8]) -> Vec<u8> {
+    let logged = tx
+        .get(tables::LOG, &log_key(commit, kind::INDEX_CHANGE, key))
+        .unwrap()
+        .unwrap();
+    let old = parse_change(commit, &logged).unwrap().1.len();
+    [&logged[..logged.len() - old], preimage].concat()
+}
+
+/// `key`'s live row, its stamp kept, holding `container`.
+fn with_container(tx: &impl ReadTransaction, key: &[u8], container: &[u8]) -> Vec<u8> {
+    let live = tx.get(tables::INDEX, key).unwrap().unwrap();
+    row::join(container, row::split(&live).unwrap().1)
+}
+
 #[test]
 fn absent_candidates_can_be_stopped_before_more_work() {
-    let store = MemoryStore::new();
     let term = string("blue");
-    let mut tx = store.begin_write().unwrap();
-    for hi in 0..1000 {
-        let key = key(&term, hi);
-        let bytes = BitmapContainer::from_values(key.container_id, [1])
-            .encode()
-            .unwrap();
-        tx.put(tables::INDEX, &key.encode(), &bytes).unwrap();
-        tables::HISTORY
-            .record(&mut tx, &key.encode(), 1, None)
-            .unwrap();
-    }
-    tx.commit().unwrap();
+    let store = published([
+        (0, vec![]),
+        (
+            1,
+            (0..1000)
+                .map(|hi| posting(&term, (hi << 16) + 1, true))
+                .collect(),
+        ),
+    ]);
     let tx = observed(store.begin_read().unwrap(), None);
     let mut scan = IndexReader::at(&tx, 0).containers_for_term(&term).unwrap();
     assert_eq!(
         tx.accesses.take(),
-        [
-            Access::Open(tables::INDEX),
-            Access::Open(tables::INDEX_HISTORY)
-        ]
+        [Access::Open(tables::INDEX), Access::Open(tables::INDEX)]
     );
     let mut attempts = 0;
     let result: Result<Option<()>, Box<dyn std::error::Error>> = scan.next_with(
@@ -536,15 +558,12 @@ fn absent_candidates_can_be_stopped_before_more_work() {
     );
     assert_eq!(result.unwrap_err().to_string(), "budget exhausted");
     assert_eq!(attempts, 4);
-    let accesses = tx.accesses.take();
-    for access in [
-        Access::Next(tables::INDEX),
-        Access::Next(tables::INDEX_HISTORY),
-        Access::Value(tables::INDEX_CHANGE_SET),
-    ] {
-        assert_eq!(accesses.iter().filter(|a| **a == access).count(), 3);
-    }
-    assert!(!accesses.contains(&Access::Value(tables::INDEX)));
+    // Two live rows and the dead side, which has none; creations are absent
+    // before their commit without reading a change row.
+    assert_eq!(
+        tx.accesses.take(),
+        [const { Access::Next(tables::INDEX) }; 3]
+    );
     assert!(scan.next().is_none());
     assert!(scan.next().is_none());
     assert!(tx.accesses.take().is_empty());
@@ -552,14 +571,18 @@ fn absent_candidates_can_be_stopped_before_more_work() {
 
 #[test]
 fn hooks_can_refuse_before_cursor_work_or_selected_payload_decoding() {
-    let store = MemoryStore::new();
     let term = string("blue");
     let k = key(&term, 0).encode();
-    let mut tx = store.begin_write().unwrap();
+    let store = published([
+        (0, vec![posting(&term, 1, true)]),
+        (1, vec![posting(&term, 2, true)]),
+    ]);
     // Invalid bytes make any accidental eager decoding observable.
-    tx.put(tables::INDEX, &k, b"malformed").unwrap();
-    tables::HISTORY
-        .record(&mut tx, &k, 1, Some(b"malformed"))
+    let mut tx = store.begin_write().unwrap();
+    let live = with_container(&tx, &k, b"malformed");
+    let change = with_preimage(&tx, 1, &k, b"malformed");
+    tx.put(tables::INDEX, &k, &live).unwrap();
+    tx.put(tables::LOG, &log_key(1, kind::INDEX_CHANGE, &k), &change)
         .unwrap();
     tx.commit().unwrap();
     for target in [None, Some(0), Some(1)] {
@@ -604,7 +627,9 @@ fn hooks_can_refuse_before_cursor_work_or_selected_payload_decoding() {
             );
             assert_eq!(actual.unwrap(), expected);
         }
-        assert_eq!(attempts, if target.is_none() { 2 } else { 6 });
+        // Historically: both sides' first rows, the live row in place (at 1)
+        // or its change row (at 0), then the live side's end.
+        assert_eq!(attempts, if target.is_none() { 2 } else { 4 });
         tx.accesses.take();
         assert!(scan.next().is_none());
         assert!(tx.accesses.take().is_empty());
@@ -613,21 +638,20 @@ fn hooks_can_refuse_before_cursor_work_or_selected_payload_decoding() {
 
 #[test]
 fn scans_use_one_pass_and_live_reads_need_no_history_or_point_lookups() {
-    let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
-    for term in [string("blue"), string("red")] {
-        for hi in 0..4 {
-            let k = key(&term, hi);
-            let bytes = BitmapContainer::from_values(k.container_id, [1])
-                .encode()
-                .unwrap();
-            tx.put(tables::INDEX, &k.encode(), &bytes).unwrap();
-            tables::HISTORY
-                .record(&mut tx, &k.encode(), 1, Some(&bytes))
-                .unwrap();
-        }
-    }
-    tx.commit().unwrap();
+    let terms = [string("blue"), string("red")];
+    let changes = |change: fn(&IndexTerm, u64) -> Vec<PostingChange>| {
+        terms
+            .iter()
+            .flat_map(|term| (0..4).flat_map(move |hi| change(term, hi << 16)))
+            .collect()
+    };
+    let store = published([
+        (0, changes(|term, id| vec![posting(term, id + 1, true)])),
+        (
+            1,
+            changes(|term, id| vec![posting(term, id + 1, false), posting(term, id + 2, true)]),
+        ),
+    ]);
     for target in [None, Some(0), Some(1)] {
         let tx = observed(store.begin_read().unwrap(), None);
         let reader = target.map_or_else(|| IndexReader::new(&tx), |t| IndexReader::at(&tx, t));
@@ -638,35 +662,19 @@ fn scans_use_one_pass_and_live_reads_need_no_history_or_point_lookups() {
         assert_eq!(terms.len(), 2);
         assert!(terms.iter().all(|(_, bitmap)| bitmap.treemap().len() == 4));
         let accesses = tx.accesses.take();
-        assert_eq!(
-            accesses
-                .iter()
-                .filter(|a| **a == Access::Next(tables::INDEX))
-                .count(),
-            9
-        );
         if target.is_some() {
-            assert_eq!(
-                accesses
-                    .iter()
-                    .filter(|a| **a == Access::Next(tables::INDEX_HISTORY))
-                    .count(),
-                9
-            );
+            // The live rows once, and one read of the empty dead region.
+            assert_eq!(count(&accesses, Access::Next(tables::INDEX)), 9 + 1);
+            assert_eq!(count(&accesses, Access::Open(tables::INDEX)), 0);
             let table = if target == Some(0) {
-                tables::INDEX_CHANGE_SET
+                tables::LOG
             } else {
                 tables::INDEX
             };
-            assert_eq!(
-                accesses
-                    .iter()
-                    .filter(|a| **a == Access::Value(table))
-                    .count(),
-                8
-            );
-            assert_eq!(accesses.len(), 26);
+            assert_eq!(count(&accesses, Access::Value(table)), 8);
+            assert_eq!(accesses.len(), 18);
         } else {
+            assert_eq!(count(&accesses, Access::Next(tables::INDEX)), 9);
             assert_eq!(accesses.len(), 9);
         }
     }
@@ -674,60 +682,42 @@ fn scans_use_one_pass_and_live_reads_need_no_history_or_point_lookups() {
 
 #[test]
 fn returning_one_term_does_not_resolve_all_absent_later_terms() {
-    let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
-    for n in 0..1000 {
-        let k = key(&string(&format!("{n:04}")), 0);
-        let bytes = BitmapContainer::from_values(k.container_id, [1])
-            .encode()
-            .unwrap();
-        tx.put(tables::INDEX, &k.encode(), &bytes).unwrap();
-        tables::HISTORY
-            .record(
-                &mut tx,
-                &k.encode(),
-                1,
-                (n == 0).then_some(bytes.as_slice()),
-            )
-            .unwrap();
-    }
-    tx.commit().unwrap();
+    let first = string("0000");
+    let store = published([
+        (0, vec![posting(&first, 1, true)]),
+        (
+            1,
+            [posting(&first, 1, false), posting(&first, 2, true)]
+                .into_iter()
+                .chain((1..1000).map(|n| posting(&string(&format!("{n:04}")), 1, true)))
+                .collect(),
+        ),
+    ]);
     let tx = observed(store.begin_read().unwrap(), None);
     let mut scan = IndexReader::at(&tx, 0).terms(TermRange::all()).unwrap();
     tx.accesses.take();
     let (term, bitmap) = scan.next().unwrap().unwrap();
-    assert_eq!(term, string("0000"));
+    assert_eq!(term, first);
     assert_eq!(bitmap.treemap().iter().collect::<Vec<_>>(), [1]);
     let accesses = tx.accesses.take();
-    // Only the current candidate and one candidate from the next term.
-    for access in [
-        Access::Next(tables::INDEX),
-        Access::Next(tables::INDEX_HISTORY),
-        Access::Value(tables::INDEX_CHANGE_SET),
-    ] {
-        assert_eq!(accesses.iter().filter(|a| **a == access).count(), 2);
-    }
-    assert_eq!(accesses.len(), 6);
+    // Only the current candidate and one candidate from the next term, and
+    // one read of the empty dead region.
+    assert_eq!(count(&accesses, Access::Next(tables::INDEX)), 2 + 1);
+    assert_eq!(count(&accesses, Access::Open(tables::INDEX)), 0);
+    assert_eq!(count(&accesses, Access::Value(tables::LOG)), 1);
+    assert_eq!(accesses.len(), 4);
 }
 
 #[test]
 fn storage_errors_are_terminal_for_container_and_term_scans() {
-    let store = MemoryStore::new();
     let term = string("blue");
-    let k = key(&term, 0);
-    let bytes = BitmapContainer::from_values(k.container_id, [1])
-        .encode()
-        .unwrap();
-    let mut tx = store.begin_write().unwrap();
-    tx.put(tables::INDEX, &k.encode(), &bytes).unwrap();
-    tables::HISTORY
-        .record(&mut tx, &k.encode(), 1, Some(&bytes))
-        .unwrap();
-    tx.commit().unwrap();
+    let store = published([
+        (0, vec![posting(&term, 1, true)]),
+        (1, vec![posting(&term, 2, true)]),
+    ]);
     for (target, fail) in [
         (0, Fail::Cursor(tables::INDEX)),
-        (0, Fail::Cursor(tables::INDEX_HISTORY)),
-        (0, Fail::Value(tables::INDEX_CHANGE_SET)),
+        (0, Fail::Value(tables::LOG)),
         (1, Fail::Value(tables::INDEX)),
     ] {
         let tx = observed(store.begin_read().unwrap(), Some(fail));
@@ -749,45 +739,48 @@ fn storage_errors_are_terminal_for_container_and_term_scans() {
 #[test]
 fn malformed_later_containers_never_emit_partial_terms() {
     for defect in 0..6 {
-        let store = MemoryStore::new();
         let term = string("blue");
         let first = key(&term, 0);
-        let second = key(&term, 1);
-        let bytes = BitmapContainer::from_values(first.container_id, [1])
-            .encode()
-            .unwrap();
+        let second = key(&term, 1).encode();
+        // The second container changes at 1, so reads at 0 resolve it.
+        let mut commits = vec![(0, vec![posting(&term, 1, true)])];
+        if defect < 4 {
+            commits[0].1.push(posting(&term, (1 << 16) + 1, true));
+            commits.push((1, vec![posting(&term, (1 << 16) + 2, true)]));
+        }
+        let store = published(commits);
         let mut tx = store.begin_write().unwrap();
-        tx.put(tables::INDEX, &first.encode(), &bytes).unwrap();
-        let mut encoded = second.encode();
+        let change = log_key(1, kind::INDEX_CHANGE, &second);
         match defect {
             0 => {
-                tables::HISTORY
-                    .record(&mut tx, &encoded, 1, Some(&bytes))
-                    .unwrap();
-                tx.delete(tables::INDEX_CHANGE_SET, &changeset_key(1, &encoded))
-                    .unwrap();
+                tx.delete(tables::LOG, &change).unwrap();
             }
             1 => {
-                tx.put(tables::INDEX_HISTORY, &encoded, b"bad history")
-                    .unwrap();
+                let live = tx.get(tables::INDEX, &second).unwrap().unwrap();
+                let stamp = Link::stamp_len(&live).unwrap();
+                let bad = [&live[..live.len() - stamp], &[0x7f], &[0xff; 9]].concat();
+                tx.put(tables::INDEX, &second, &bad).unwrap();
             }
             2 => {
-                tables::HISTORY
-                    .record(&mut tx, &encoded, 1, Some(b"bad container"))
-                    .unwrap();
+                let bad = with_preimage(&tx, 1, &second, b"bad container");
+                tx.put(tables::LOG, &change, &bad).unwrap();
             }
             3 => {
-                tx.put(tables::INDEX, &encoded, b"").unwrap();
+                tx.put(tables::INDEX, &second, b"").unwrap();
             }
             4 => {
-                // Keep the truncated suffix after the valid first key in byte order.
-                encoded = key(&term, 256).encode();
+                // A grave whose key is truncated, after the valid first
+                // key in byte order.
+                let mut encoded = grave_key(&key(&term, 256).encode());
                 encoded.pop();
-                tx.put(tables::INDEX_HISTORY, &encoded, b"bad key").unwrap();
+                let node = Node::created(0).next(1).grave();
+                tx.put(tables::INDEX, &encoded, &node).unwrap();
             }
             5 => {
+                let mut encoded = second.clone();
                 encoded.push(0);
-                tx.put(tables::INDEX, &encoded, &bytes).unwrap();
+                tx.put(tables::INDEX, &encoded, &row::created(b"container", 0))
+                    .unwrap();
             }
             _ => unreachable!(),
         }
@@ -800,14 +793,11 @@ fn malformed_later_containers_never_emit_partial_terms() {
         if defect == 0 {
             assert!(matches!(
                 error,
-                IndexError::History(HistoryError::MissingPreimage { .. })
+                IndexError::History(HistoryError::MissingChange { .. })
             ));
         }
         if defect == 1 {
-            assert!(matches!(
-                error,
-                IndexError::History(HistoryError::InvalidCommits { .. })
-            ));
+            assert!(matches!(error, IndexError::Corruption(_)));
         }
         assert!(containers.next().is_none());
         let mut terms = reader.terms(TermRange::all()).unwrap();
@@ -822,30 +812,23 @@ fn malformed_later_containers_never_emit_partial_terms() {
 
 #[test]
 fn preimages_override_corrupt_live_payloads_and_absence_is_not_term_presence() {
-    let store = MemoryStore::new();
     let term = string("blue");
-    let k = key(&term, 0);
-    let bytes = BitmapContainer::from_values(k.container_id, [1])
-        .encode()
-        .unwrap();
-    let mut tx = store.begin_write().unwrap();
-    tx.put(tables::INDEX, &k.encode(), b"corrupt live").unwrap();
-    tables::HISTORY
-        .record(&mut tx, &k.encode(), 1, Some(&bytes))
-        .unwrap();
     let future = string("red");
-    let future_key = key(&future, 0).encode();
-    tx.put(tables::INDEX, &future_key, b"corrupt live").unwrap();
-    tables::HISTORY
-        .record(&mut tx, &future_key, 1, None)
-        .unwrap();
-    // A history-only row with no successor must fall back to current absence.
-    tables::HISTORY
-        .record(&mut tx, &key(&string("old"), 0).encode(), 0, Some(&bytes))
-        .unwrap();
+    let old = string("old");
+    let store = published([
+        (0, vec![posting(&term, 1, true), posting(&old, 1, true)]),
+        // A container deleted at or before the target is absent then.
+        (1, vec![posting(&old, 1, false)]),
+        (2, vec![posting(&term, 2, true), posting(&future, 1, true)]),
+    ]);
+    let mut tx = store.begin_write().unwrap();
+    for key in [key(&term, 0).encode(), key(&future, 0).encode()] {
+        let corrupt = with_container(&tx, &key, b"corrupt live");
+        tx.put(tables::INDEX, &key, &corrupt).unwrap();
+    }
     tx.commit().unwrap();
     let tx = observed(store.begin_read().unwrap(), None);
-    let reader = IndexReader::at(&tx, 0);
+    let reader = IndexReader::at(&tx, 1);
     assert_eq!(
         scanned(&reader, TermRange::all()),
         vec![(term.clone(), vec![1])]
@@ -860,14 +843,25 @@ fn check_partial_cleanup(store: &impl Store) {
     let snapshots = timeline(store);
     let old = store.begin_read().unwrap();
     let mut earliest = 0;
+    // Test-only cleanup of the change rows through commit 2, three at a time in
+    // key order, as pruning drops history below its floor.
     loop {
         let mut tx = store.begin_write().unwrap();
-        let highest = tables::HISTORY
-            .prune_batch(&mut tx, 2, 3, |_, _| true)
-            .unwrap();
+        let batch: Vec<_> = golemdb_storage::scan_prefix(&tx, tables::LOG, vec![])
+            .unwrap()
+            .map(|row| row.unwrap().0)
+            .filter(|key| {
+                let (commit, row_kind, _) = split_log_key(key).unwrap();
+                commit <= 2 && row_kind == kind::INDEX_CHANGE
+            })
+            .take(3)
+            .collect();
+        let Some(last) = batch.last() else { break };
+        earliest = split_log_key(last).unwrap().0 as usize;
+        for key in &batch {
+            tx.delete(tables::LOG, key).unwrap();
+        }
         tx.commit().unwrap();
-        let Some(highest) = highest else { break };
-        earliest = highest as usize;
         check(&store.begin_read().unwrap(), &snapshots, earliest, true);
     }
     assert_eq!(earliest, 2);
@@ -878,6 +872,7 @@ fn check_partial_cleanup(store: &impl Store) {
     let keys: Vec<_> = golemdb_storage::scan_prefix(&tx, trie, vec![])
         .unwrap()
         .map(|row| row.unwrap().0)
+        .filter(|key| split_log_key(key).unwrap().1 == kind::INDEX_TRIE)
         .collect();
     assert!(!keys.is_empty());
     for key in keys {

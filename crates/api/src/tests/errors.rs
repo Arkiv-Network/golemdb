@@ -27,11 +27,9 @@ fn historical_target_errors_keep_their_structure_through_record_and_query() {
             if requested.get() == 2 && earliest.get() == 3 && head.get() == 8)
         );
         assert!(matches!(
-            convert(PruningError::InvalidHistoryMetadata(
-                "missing history floor"
-            )),
+            convert(PruningError::InvalidMetadata("missing floor")),
             ApiError::InvalidHistoryMetadata {
-                reason: "missing history floor"
+                reason: "missing floor"
             }
         ));
         assert!(matches!(

@@ -52,6 +52,15 @@ fn rows(tx: &impl ReadTransaction, table: golemdb_storage::Table) -> Vec<golemdb
         .collect::<golemdb_storage::Result<_>>()
         .unwrap()
 }
+/// The live containers, without their chain nodes.
+fn containers(tx: &impl ReadTransaction) -> Vec<golemdb_storage::Entry> {
+    let mut rows = rows(tx, tables::INDEX);
+    rows.retain(|(key, _)| !golemdb_index::is_grave(key));
+    for (_, row) in &mut rows {
+        *row = golemdb_index::row::value(row).unwrap().to_vec();
+    }
+    rows
+}
 /// The `Index` row key of a term's container `container_id`.
 fn index_key(t: &IndexTerm, container_id: u64) -> Vec<u8> {
     let key = IndexKey {
@@ -69,7 +78,7 @@ fn record_id(container_id: u64, offset: u16) -> u64 {
 /// A term's containers, each as its `hi48` bytes and value, `None` for a term absent
 /// from the index.
 fn root_for(tx: &impl ReadTransaction, t: &IndexTerm) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    let containers: Vec<_> = rows(tx, tables::INDEX)
+    let containers: Vec<_> = containers(tx)
         .into_iter()
         .filter_map(|(key, value)| {
             let IndexKey { term, container_id } = IndexKey::decode(&key).unwrap();
@@ -116,7 +125,7 @@ fn assert_state(
     // Independently verify that each container row is committed in the trie.
     let trie =
         Trie::<_, INDEX_TRIE_PATH_BYTES>::new(tables::INDEX_TRIE, INDEX_BRANCH_DOMAIN, &HASH);
-    let mut leaves = rows(tx, tables::INDEX)
+    let mut leaves = containers(tx)
         .into_iter()
         .map(|(key, value)| {
             let IndexKey { term, container_id } = IndexKey::decode(&key).unwrap();
@@ -152,7 +161,7 @@ fn empty_singleton_branches_and_last_posting_removal() {
     let update = index
         .apply(
             &mut tx,
-            0,
+            1,
             update.root,
             [
                 add(&t, 65535),
@@ -174,7 +183,7 @@ fn empty_singleton_branches_and_last_posting_removal() {
     let update = index
         .apply(
             &mut tx,
-            0,
+            2,
             update.root,
             [
                 remove(&term(1), 8),
@@ -190,12 +199,25 @@ fn empty_singleton_branches_and_last_posting_removal() {
         &BTreeMap::from([(t.clone(), BTreeSet::from([u64::MAX]))]),
     );
     let update = index
-        .apply(&mut tx, 0, update.root, [remove(&t, u64::MAX)])
+        .apply(&mut tx, 3, update.root, [remove(&t, u64::MAX)])
         .unwrap();
     assert_eq!(update.root, RootRef::Empty);
     assert_eq!(update.changed_terms, std::slice::from_ref(&t));
-    // Containers are live rows: removing the last posting leaves none.
-    assert!(rows(&tx, tables::INDEX).is_empty());
+    // Containers are live rows: removing the last posting leaves none, only
+    // a grave per emptied container, after every live row.
+    assert!(containers(&tx).is_empty());
+    let emptied = [
+        (&t, 0),
+        (&t, 1),
+        (&t, ContainerId::MAX.get()),
+        (&term(1), 0),
+    ];
+    let graves = emptied.map(|(t, c)| golemdb_index::grave_key(&index_key(t, c)));
+    let stored: Vec<_> = rows(&tx, tables::INDEX)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(stored, graves);
 }
 
 #[test]
@@ -220,7 +242,7 @@ fn duplicate_changes_cancel_and_equal_terms_keep_separate_rows() {
     let noop = index
         .apply(
             &mut tx,
-            0,
+            1,
             update.root,
             [
                 remove(&a, 1),
@@ -234,7 +256,7 @@ fn duplicate_changes_cancel_and_equal_terms_keep_separate_rows() {
     assert_eq!(noop.root, update.root);
     assert!(noop.changed_terms.is_empty());
     let changed = index
-        .apply(&mut tx, 0, noop.root, [add(&a, 2), add(&a, 65536)])
+        .apply(&mut tx, 2, noop.root, [add(&a, 2), add(&a, 65536)])
         .unwrap();
     assert_eq!(changed.changed_terms, std::slice::from_ref(&a));
     assert_ne!(root_for(&tx, &a), before);
@@ -269,7 +291,7 @@ fn singleton_cache_survives_inserting_an_earlier_container() {
     let root = index
         .apply(
             &mut tx,
-            0,
+            1,
             root,
             [
                 add(&t, 1),
@@ -659,7 +681,7 @@ fn corrupt_missing_and_mismatched_state_fails_checks() {
         .unwrap()
         .root;
     assert!(matches!(
-        index.apply(&mut tx, 0, RootRef::Empty, [add(&t, 2)]),
+        index.apply(&mut tx, 1, RootRef::Empty, [add(&t, 2)]),
         Err(IndexError::RootMismatch)
     ));
     assert!(
@@ -682,9 +704,9 @@ fn corrupt_missing_and_mismatched_state_fails_checks() {
     assert!(index.bitmap(&tx, &t).is_err());
     assert!(index.apply(&mut tx, 0, root, [add(&t, 2)]).is_err());
     tx.put(table, &container, &original).unwrap();
-    // The next batch is the next commit, keeping the first commit's rows intact.
+    // The next batch is a later commit, keeping the first commit's rows intact.
     let root = index
-        .apply(&mut tx, 1, root, [add(&t, 65536), add(&term(1), 1)])
+        .apply(&mut tx, 2, root, [add(&t, 65536), add(&term(1), 1)])
         .unwrap()
         .root;
     let hash = root.hash(&HASH);
@@ -742,7 +764,9 @@ fn writes_check_the_containers_they_touch_and_no_others() {
         let mut tx = db.begin_write().unwrap();
         let key = index_key(&t, hi);
         match value {
-            Some(value) => tx.put(tables::INDEX, &key, value).unwrap(),
+            Some(value) => tx
+                .put(tables::INDEX, &key, &golemdb_index::row::created(value, 1))
+                .unwrap(),
             None => assert!(tx.delete(tables::INDEX, &key).unwrap()),
         }
         let result = index.apply(&mut tx, 2, root, [add(&t, id)]);
@@ -764,14 +788,14 @@ proptest! {
         let (_dir, db) = fixture::db(); let index = Index::new(&HASH);
         let mut tx = db.begin_write().unwrap(); let mut root = RootRef::Empty;
         let mut expected = BTreeMap::<IndexTerm, BTreeSet<u64>>::new();
-        for batch in batches {
+        for (commit, batch) in (0..).zip(batches) {
             let before = expected.keys().map(|t| (t.clone(), root_for(&tx, t))).collect::<BTreeMap<_, _>>();
             let changes = batch.into_iter().map(|(t, id, present)| {
                 let t = term(t); let id = ContainerId::new(id as u64 / 3).unwrap().record_id(id as u16 % 3);
                 if present { expected.entry(t.clone()).or_default().insert(id); add(&t, id) }
                 else { if let Some(ids) = expected.get_mut(&t) { ids.remove(&id); if ids.is_empty() { expected.remove(&t); } } remove(&t, id) }
             }).collect::<Vec<_>>();
-            let update = index.apply(&mut tx, 0, root, changes).unwrap(); root = update.root;
+            let update = index.apply(&mut tx, commit, root, changes).unwrap(); root = update.root;
             let all_terms = before.keys().chain(expected.keys()).cloned().collect::<BTreeSet<_>>();
             let actual_changes = all_terms.into_iter().filter_map(|term| {
                 let old = before.get(&term).cloned().flatten(); let new = root_for(&tx, &term);

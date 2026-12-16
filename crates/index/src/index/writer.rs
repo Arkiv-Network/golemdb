@@ -1,11 +1,11 @@
 use golemdb_merkle::{HashProvider, RootRef};
-use golemdb_storage::{Table, WriteTransaction};
+use golemdb_storage::WriteTransaction;
 
 use super::Index;
 use crate::{
-    BitmapContainer, ContainerId, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Result,
+    BitmapContainer, ContainerId, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Result, history,
     index_trie::{ContainerEdit, IndexTriePath},
-    key, tables,
+    key, row, tables,
 };
 
 /// Adds a record ID to a term's bitmap or removes it from that bitmap.
@@ -47,9 +47,9 @@ impl From<PostingChange> for Posting {
     }
 }
 
-/// One net container change. Present payloads are canonical nonempty Roaring
-/// bytes, without the container ID; `None` means the container is absent.
-/// `Index::apply` retains the buffers it already read/encoded for history work.
+/// One net container change, as [`Index::apply`] reports it. Present payloads
+/// are canonical nonempty Roaring bytes, without the container ID; `None`
+/// means the container is absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerValueChange {
     pub key: IndexKey,
@@ -66,8 +66,6 @@ pub struct IndexUpdate {
     pub changed_terms: Vec<IndexTerm>,
     /// Actual changes only, ordered by complete IndexKey, once per container.
     pub changed_containers: Vec<ContainerValueChange>,
-    /// Stored trie rows this batch replaced, which only older roots reach.
-    pub superseded: Vec<(Table, Vec<u8>)>,
 }
 
 impl<H: HashProvider> Index<'_, H> {
@@ -78,7 +76,12 @@ impl<H: HashProvider> Index<'_, H> {
     /// that same trie update, but this is not a whole-index audit. New trie
     /// rows are stored under `commit`, the commit this batch publishes; a
     /// second batch at the same commit replaces rows, so only its root stays
-    /// valid.
+    /// valid. A change to a container whose last change, its deletion
+    /// included, is at `commit` or later fails with `NonIncreasingCommit`, and
+    /// one whose last change row is missing from the history floor on (see
+    /// [`Index::with_history_floor`]) with `MissingChange`.
+    /// Each deleted container leaves a grave after every live row (see
+    /// [`tables::INDEX`]).
     pub fn apply(
         &self,
         tx: &mut impl WriteTransaction,
@@ -110,7 +113,14 @@ impl<H: HashProvider> Index<'_, H> {
                 let container_id = postings[0].container_id;
                 let key = key::encode(term, container_id);
                 let path = IndexTriePath::new(&term_path, container_id);
-                let stored = tx.get(tables::INDEX, &key)?;
+                // The row also stamps the container's last change.
+                let (stored, stamp) = match tx.get(tables::INDEX, &key)? {
+                    Some(value) => {
+                        let (container, stamp) = row::split(&value)?;
+                        (Some(container.to_vec()), Some(stamp))
+                    }
+                    None => (None, None),
+                };
                 let before = stored
                     .as_ref()
                     .map(|bytes| self.trie.leaf_hash(&path, bytes));
@@ -134,10 +144,35 @@ impl<H: HashProvider> Index<'_, H> {
                     after = bytes
                         .as_ref()
                         .map(|bytes| self.trie.leaf_hash(&path, bytes));
+                    // The last change's links are in its `Log` row; a deleted
+                    // container's node is in its grave. A container written
+                    // again continues its chain, with an empty pre-image,
+                    // and its grave goes.
+                    let (last, grave) = match stamp {
+                        Some(stamp) => {
+                            let floor = self.history_floor;
+                            let node = tables::INDEX_CHAINS.node(tx, &key, stamp, floor)?;
+                            (Some(node), false)
+                        }
+                        None => {
+                            let grave = history::grave(tx, &key)?;
+                            let found = grave.is_some();
+                            (grave, found)
+                        }
+                    };
+                    let before = last.as_ref().map(|_| stored.as_deref().unwrap_or_default());
+                    let node =
+                        (tables::INDEX_CHAINS).append(tx, &key, last.as_ref(), commit, before)?;
                     match &bytes {
-                        Some(bytes) => tx.put(tables::INDEX, &key, bytes)?,
+                        Some(bytes) => {
+                            tx.put(tables::INDEX, &key, &row::join(bytes, node.link()))?;
+                            if grave {
+                                tx.delete(tables::INDEX, &key::grave_key(&key))?;
+                            }
+                        }
                         None => {
                             tx.delete(tables::INDEX, &key)?;
+                            tx.put(tables::INDEX, &key::grave_key(&key), &node.grave())?;
                         }
                     }
                     changed_containers.push(ContainerValueChange {
@@ -159,12 +194,10 @@ impl<H: HashProvider> Index<'_, H> {
                 changed_terms.push(term.clone());
             }
         }
-        let update = self.trie.set(tx, commit, root, edits)?;
         Ok(IndexUpdate {
-            root: update.root,
+            root: self.trie.set(tx, commit, root, edits)?,
             changed_terms,
             changed_containers,
-            superseded: update.superseded,
         })
     }
 }

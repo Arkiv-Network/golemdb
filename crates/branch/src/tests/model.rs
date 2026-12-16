@@ -29,7 +29,7 @@ proptest! {
         let base = BTreeMap::from([(key(0), value(0)), (key(5), value(1))]);
         let mut tx = db.begin_write().unwrap();
         for (key, value) in &base {
-            tx.put(tables::CELL, &key.encode(), value.encoded_bytes()).unwrap();
+            tx.put(tables::CELL, &key.encode(), &golemdb_cells::row::created(value.encoded_bytes(), 0)).unwrap();
         }
         tx.commit().unwrap();
         let origin = db.begin_read().unwrap();

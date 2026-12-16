@@ -262,17 +262,21 @@ fn panic_loading_initial_pricing_aborts_genesis_without_poisoning_the_store() {
 
 #[test]
 fn physical_limits_cover_full_index_keys_fixed_values_and_size_overflow() {
+    // The largest bytes cell whose row, with its tag, chain node and trailer,
+    // fills a 16 KiB value.
+    let largest = 16384 - 2 - golemdb_history::MAX_NODE_LEN as u32;
     let files = tempfile::tempdir().unwrap();
     let mut cfg = config(files.path());
     for (name, string, bytes, max_key, max_value) in [
         (0, 64, 128, usize::MAX, usize::MAX),
         // The index needs 32 + 2 bytes, a 64-byte string, its terminator
-        // and hi48, plus the changeset's eight-byte commit prefix.
-        (32, 64, 128, 112, usize::MAX),
+        // and hi48, plus the change row's nine-byte commit and kind prefix.
+        (32, 64, 128, 113, usize::MAX),
         (32, 64, 128, 105, usize::MAX), // live rows fit but history does not
         (32, 0, 128, 79, usize::MAX),   // u256 needs 32 bytes even with zero string cap
-        (32, 64, 16384, 113, 16384),    // cell tag needs one more byte
-        (32, 64, 128, 113, 16383),      // engine rows need their own allowance
+        (32, 64, 16384, 114, 16384),    // cell tag needs one more byte
+        (32, 64, largest + 1, 114, 16384), // so does the row's chain node
+        (32, 64, 128, 114, 16383),      // engine rows need their own allowance
         (u32::MAX, u32::MAX, u32::MAX, u32::MAX as usize, usize::MAX),
     ] {
         cfg.genesis.cell_limits = CellLimits {
@@ -290,10 +294,17 @@ fn physical_limits_cover_full_index_keys_fixed_values_and_size_overflow() {
         ));
         assert!(db.begin_write().unwrap().is_empty().unwrap());
     }
-    let mut bounded = Controlled::new(MemoryStore::new(), Fault::None);
-    bounded.max_key = 113;
-    bounded.max_value = 16384;
-    assert!(Database::from_store(bounded, &config(files.path())).is_ok());
+    for bytes in [128, largest] {
+        cfg.genesis.cell_limits = CellLimits {
+            max_cell_name_len: 32,
+            max_str_len: 64,
+            max_bytes_len: bytes,
+        };
+        let mut bounded = Controlled::new(MemoryStore::new(), Fault::None);
+        bounded.max_key = 114;
+        bounded.max_value = 16384;
+        assert!(Database::from_store(bounded, &cfg).is_ok());
+    }
 }
 
 #[test]

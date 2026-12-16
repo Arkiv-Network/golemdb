@@ -1,11 +1,13 @@
 use golemdb_api::*;
-use golemdb_cells::tables;
-use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix};
+use golemdb_cells::{CellKey, CellNameRef, CellReader, system, tables};
+use golemdb_storage::{
+    MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix, split_log_key,
+};
 
 const KEY: RecordKey = RecordKey([0x42; 32]);
 const BUDGET: Budget = Budget::Limited(u64::MAX);
-/// Past the wait after which rows go without a full batch.
-const COMMITS: i32 = golemdb_pruning::MAX_WAIT_COMMITS as i32 + 10;
+/// Enough commits to roll and drop several commits' trie rows.
+const COMMITS: i32 = 20;
 
 fn config() -> OpenConfig {
     OpenConfig::new(Genesis::new(
@@ -25,16 +27,33 @@ fn config() -> OpenConfig {
     ))
 }
 
-fn count(db: &MemoryStore, table: Table) -> usize {
+/// The commit of each roots row in `Log`.
+fn roots_rows(db: &MemoryStore) -> Vec<u64> {
     let tx = db.begin_read().unwrap();
-    scan_prefix(&tx, table, vec![]).unwrap().count()
+    let rows = scan_prefix(&tx, tables::LOG, vec![])
+        .unwrap()
+        .map(|row| row.unwrap().0);
+    rows.filter_map(|key| {
+        let (commit, kind, _) = split_log_key(&key)?;
+        (kind == tables::kind::ROOTS).then_some(commit)
+    })
+    .collect()
 }
 
-/// Commits patching one record, past the wait before rows go without a full
-/// batch: the run with pruning keeps only the window's `Roots` and fewer trie
-/// rows, and both reach the same head.
+/// The cell trie's rows: `Log` rows of its kind only, not history.
+fn cell_trie_rows(db: &MemoryStore) -> usize {
+    let tx = db.begin_read().unwrap();
+    let rows = scan_prefix(&tx, tables::LOG, vec![])
+        .unwrap()
+        .map(|row| row.unwrap());
+    rows.filter(|(key, _)| split_log_key(key).unwrap().1 == tables::kind::CELL_TRIE)
+        .count()
+}
+
+/// Commits patching one record: the run with pruning keeps only the window's
+/// roots rows and fewer trie rows, and both reach the same head.
 #[test]
-fn open_config_pruning_deletes_superseded_rows() {
+fn open_config_pruning_keeps_the_windows_roots_and_fewer_trie_rows() {
     let run = |config: OpenConfig| {
         let db = MemoryStore::new();
         let api = Database::from_store(db.clone(), &config).unwrap();
@@ -54,11 +73,151 @@ fn open_config_pruning_deletes_superseded_rows() {
         (db, api.head().unwrap())
     };
     let (plain, plain_head) = run(config());
-    let (pruned, pruned_head) = run(config().with_pruning(PruningConfig::new(2)));
+    let pruning = PruningConfig::new(2).with_roll_age(2);
+    let (pruned, pruned_head) = run(config().with_pruning(pruning));
     assert_eq!(pruned_head, plain_head);
-    assert_eq!(count(&pruned, Table("Roots")), 3);
-    let cells = tables::CELL_TRIE.table();
-    assert!(count(&pruned, cells) < count(&plain, cells));
+    assert_eq!(roots_rows(&pruned).len(), 3);
+    assert!(cell_trie_rows(&pruned) < cell_trie_rows(&plain));
+}
+
+/// Cell and container graves below the stored floor: none may be left (the
+/// graves fit one sweep). Returns the floor and the commit of each change and
+/// roots row, in key order.
+fn check_floor(store: &MemoryStore) -> (u64, Vec<u64>) {
+    use golemdb_history::Node;
+    let tx = store.begin_read().unwrap();
+    let floor = golemdb_pruning::Pruner::history_floor(&tx).unwrap();
+    let mut history = vec![];
+    for row in scan_prefix(&tx, tables::LOG, vec![]).unwrap() {
+        let (commit, kind, _) = split_log_key(&row.unwrap().0).unwrap();
+        if kind < tables::kind::HISTORY_END {
+            history.push(commit);
+        }
+    }
+    for row in scan_prefix(&tx, tables::CELL, vec![]).unwrap() {
+        let (key, row) = row.unwrap();
+        if golemdb_cells::is_grave(&key) {
+            assert!(Node::decode(&row).unwrap().0.commit >= floor);
+        }
+    }
+    for row in scan_prefix(&tx, golemdb_index::tables::INDEX, vec![]).unwrap() {
+        let (key, row) = row.unwrap();
+        if golemdb_index::is_grave(&key) {
+            assert!(Node::decode(&row).unwrap().0.commit >= floor);
+        }
+    }
+    (floor, history)
+}
+
+/// A long history without pruning, then a small window: the floor moves to
+/// `head − window` at once, and the rows before it go over many commits,
+/// oldest first, each commit deleting at most its budget, with reads from
+/// the floor on, through the engine's historical readers, as they were after
+/// every commit. The API serves the head alone.
+#[test]
+fn enabling_a_window_on_a_long_history_catches_up_in_bounded_steps() {
+    const CELLS: u64 = 99;
+    const COMMITS: u64 = 850;
+    const WINDOW: u64 = 5;
+    let store = MemoryStore::new();
+    let other = RecordKey([0x43; 32]);
+    let filter = || Filter::Exists {
+        field: CellNameRef::raw(b"gone").into(),
+        ty: None,
+    };
+    let count_op = || CountOp::filter(filter(), BUDGET);
+    // Only `KEY`, the first record, has the cell.
+    let gone = CellKey::new(system::FIRST_USER_RECORD_ID, CellNameRef::raw(b"gone"));
+    let commit = |db: &Database, n: u64| {
+        let branch = db.begin().unwrap();
+        let mut patch = RecordOp::patch(KEY, BUDGET);
+        for cell in 0..CELLS {
+            patch = patch.field(&format!("c{cell}"), CellValue::from_u64(n));
+        }
+        // A cell removed and written again, and a record created and
+        // deleted (dead rows), now and then.
+        patch = match n % 4 {
+            0 => patch.remove("gone"),
+            _ => patch.attribute("gone", CellValue::from_u64(n)),
+        };
+        db.patch(branch, patch).into_result().unwrap();
+        match n % 6 {
+            1 => db
+                .create(
+                    branch,
+                    RecordOp::create(other, BUDGET).field("x", CellValue::from_u64(n)),
+                )
+                .into_result()
+                .map(drop),
+            4 => db
+                .delete(branch, RecordOp::delete(other, BUDGET))
+                .into_result(),
+            _ => Ok(()),
+        }
+        .unwrap();
+        db.commit(branch).unwrap();
+    };
+    // The count at each commit, read when it was the head.
+    let mut counts = std::collections::BTreeMap::new();
+    let record = |db: &Database, counts: &mut std::collections::BTreeMap<u64, u64>| {
+        counts.insert(
+            db.head().unwrap().get(),
+            db.count(None, count_op()).into_result().unwrap(),
+        );
+    };
+    {
+        let db = Database::from_store(store.clone(), &config()).unwrap();
+        let branch = db.begin().unwrap();
+        db.create(branch, RecordOp::create(KEY, BUDGET))
+            .into_result()
+            .unwrap();
+        db.commit(branch).unwrap();
+        record(&db, &mut counts);
+        for n in 1..=COMMITS {
+            commit(&db, n);
+            record(&db, &mut counts);
+        }
+    }
+    let (_, mut history) = check_floor(&store);
+    let db = Database::from_store(
+        store.clone(),
+        &config().with_pruning(PruningConfig::new(WINDOW).with_roll_age(WINDOW)),
+    )
+    .unwrap();
+    let mut steps = 0;
+    for n in COMMITS + 1.. {
+        commit(&db, n);
+        record(&db, &mut counts);
+        let head = db.head().unwrap().get();
+        let (floor, now) = check_floor(&store);
+        assert_eq!(floor, head - WINDOW);
+        // The head's change rows, and its roots row.
+        let new = now.iter().filter(|&&c| c == head).count();
+        let deleted = history.len() + new - now.len();
+        assert!(
+            deleted <= golemdb_pruning::budget(new - 1),
+            "{deleted} rows deleted"
+        );
+        assert_eq!(now[..now.len() - new], history[deleted..], "oldest first");
+        history = now;
+        steps += 1;
+        let tx = store.begin_read().unwrap();
+        for at in [floor - 1, floor, floor + 1, head - 1] {
+            if at >= floor {
+                let present = CellReader::at(&tx, at).get(&gone).unwrap().is_some();
+                assert_eq!(Some(&u64::from(present)), counts.get(&at), "@{at}");
+            }
+            assert!(matches!(
+                db.count(Some(CommitId::new(at)), count_op()).result,
+                Err(ApiError::CommitUnavailable { .. })
+            ));
+        }
+        drop(tx);
+        if history[0] >= floor {
+            break;
+        }
+    }
+    assert!(steps >= 3, "caught up in {steps} commits");
 }
 
 #[test]
@@ -120,14 +279,11 @@ fn minimum_retention_is_a_required_genesis_parameter_and_applies_before_creation
 }
 
 fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
-    use golemdb_branch::ROOTS;
-    use golemdb_cells::{CellKey, CellNameRef, CellReader};
-    use golemdb_history::changeset_key;
-    use golemdb_index::tables::HISTORY as INDEX;
+    use golemdb_pruning::Roots;
 
     let mut cfg = config();
     cfg.genesis.min_retention = 2;
-    // Accumulate pre-images on an archival node, then enable finite retention.
+    // Accumulate history on an archival database, then enable finite retention.
     let db = Database::from_store(store.clone(), &cfg).unwrap();
     let key = CellKey::new(64, CellNameRef::raw(b"price"));
     let branch = db.begin().unwrap();
@@ -138,7 +294,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     .into_result()
     .unwrap();
     db.commit(branch).unwrap();
-    let cutoff = 1 + golemdb_pruning::MAX_WAIT_COMMITS;
+    let cutoff = 4;
     for _ in 2..=cutoff {
         db.commit(db.begin().unwrap()).unwrap();
     }
@@ -163,30 +319,25 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     cfg.pruning = Some(PruningConfig::new(2));
     let db = Database::from_store(store.clone(), &cfg).unwrap();
 
-    // Cell cleanup is staged first. An unpaired index changeset must roll it back,
-    // together with the head, roots, and floor. The same sealed branch can retry.
+    // The history is pruned first. A grave that doesn't decode fails the
+    // grave sweep and must roll it back, together with the head, roots, and
+    // floor. The same sealed branch can retry.
     let branch = db.begin().unwrap();
     db.seal(branch).unwrap();
-    let bad = changeset_key(1, b"unpaired");
+    let bad = golemdb_cells::grave_key(&CellKey::new(64, CellNameRef::raw(b"bad")).encode());
     let mut tx = store.begin_write().unwrap();
-    tx.put(INDEX.changeset, &bad, b"").unwrap();
+    tx.put(tables::CELL, &bad, b"").unwrap();
     tx.commit().unwrap();
     let old = store.begin_read().unwrap();
     assert!(matches!(db.commit(branch), Err(ApiError::Internal { .. })));
     assert_eq!(db.head().unwrap().get(), cutoff + 1);
     let fresh = store.begin_read().unwrap();
-    let creation = changeset_key(1, &key.encode());
-    assert!(
-        fresh
-            .get(tables::CELL_CHANGE_SET, &creation)
-            .unwrap()
-            .is_some()
-    );
+    assert!(fresh.get(tables::LOG, &Roots::key(1)).unwrap().is_some());
     golemdb_pruning::Pruner::validate_target(&fresh, cutoff + 1, 0, None).unwrap();
     drop(fresh);
 
     let mut tx = store.begin_write().unwrap();
-    tx.delete(INDEX.changeset, &bad).unwrap();
+    tx.delete(tables::CELL, &bad).unwrap();
     tx.commit().unwrap();
     assert_eq!(db.commit(branch).unwrap().get(), cutoff + 2);
     let fresh = store.begin_read().unwrap();
@@ -194,30 +345,17 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     assert!(
         matches!(get(&db, cutoff - 1), Err(ApiError::CommitOutsideHistory { earliest, .. }) if earliest.get() == cutoff)
     );
+    assert!(old.get(tables::LOG, &Roots::key(1)).unwrap().is_some());
+    assert!(fresh.get(tables::LOG, &Roots::key(1)).unwrap().is_none());
     assert!(
-        old.get(tables::CELL_CHANGE_SET, &creation)
+        fresh
+            .get(tables::LOG, &Roots::key(cutoff))
             .unwrap()
             .is_some()
     );
     assert!(
         fresh
-            .get(tables::CELL_CHANGE_SET, &creation)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        fresh
-            .get(
-                tables::CELL_CHANGE_SET,
-                &changeset_key(cutoff + 1, &key.encode())
-            )
-            .unwrap()
-            .is_some()
-    );
-    assert!(fresh.get(ROOTS, &cutoff.to_be_bytes()).unwrap().is_some());
-    assert!(
-        fresh
-            .get(ROOTS, &(cutoff - 1).to_be_bytes())
+            .get(tables::LOG, &Roots::key(cutoff - 1))
             .unwrap()
             .is_none()
     );
@@ -252,7 +390,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     assert!(matches!(
         Database::from_store(store, &cfg),
         Err(OpenError::Pruning(
-            golemdb_pruning::PruningError::InvalidHistoryMetadata(_)
+            golemdb_pruning::PruningError::InvalidMetadata(_)
         ))
     ));
 }

@@ -7,7 +7,8 @@
 //! `head` and `end` lines also hash every record read back. The Portability
 //! workflow runs both on every platform and requires all reports to match, so
 //! they are ignored by default. Tests run in the crate directory, so give
-//! absolute paths.
+//! absolute paths. `roots_do_not_depend_on_stored_rows` runs by default and
+//! checks the workload's roots against fixed values.
 //!
 //! Only the public API is used, plus the storage adapter for the backend's
 //! key and value limits.
@@ -280,4 +281,27 @@ fn create() -> Result<()> {
 #[ignore = "run by the Portability workflow"]
 fn extend() -> Result<()> {
     run(OpenMode::ExistingOnly, CREATED_COMMITS + 1..=TOTAL_COMMITS)
+}
+
+/// FNV-1a over the roots of every commit of the workload, per hash, as the
+/// stored trie row format must leave them.
+const ROOTS: [(HashAlgorithm, u64); 2] = [
+    (HashAlgorithm::Keccak256, 0xeb5e_3cb7_e7d3_97be),
+    (HashAlgorithm::Blake3, 0x7251_68ed_9b97_1156),
+];
+
+#[test]
+fn roots_do_not_depend_on_stored_rows() -> Result<()> {
+    const OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+    for (hash, expected) in ROOTS {
+        let dir = tempfile::tempdir()?;
+        let db = Database::from_store(open_store(dir.path())?, &config(hash, OpenMode::CreateNew))?;
+        let mut roots = OFFSET_BASIS;
+        for commit in 1..=TOTAL_COMMITS {
+            let (_, state, index) = write_commit(&db, commit)?;
+            roots = fnv1a(fnv1a(roots, &state), &index);
+        }
+        assert_eq!(roots, expected, "{} roots {roots:#018x}", label(hash));
+    }
+    Ok(())
 }
