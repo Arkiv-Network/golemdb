@@ -493,7 +493,7 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
         let head = read_head(&tx)?.get();
         let earliest = Pruner::earliest(&tx, head, self.branches.pruning())?;
         reader
-            .get(&tx, head, earliest, segment, address, options)
+            .get(&tx, earliest..=head, segment, address, options)
             .map_err(Into::into)
     }
     fn immutable_data_rows_of(
@@ -507,7 +507,7 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
         let head = read_head(&tx)?.get();
         let earliest = Pruner::earliest(&tx, head, self.branches.pruning())?;
         reader
-            .rows_of(&tx, head, earliest, segment, commit.get(), options)
+            .rows_of(&tx, earliest..=head, segment, commit.get(), options)
             .map_err(Into::into)
     }
 }

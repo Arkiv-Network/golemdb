@@ -51,8 +51,7 @@ fn committed_get_does_not_list_directory() {
                 || {
                     reader.get(
                         &tx,
-                        20,
-                        0,
+                        0..=20,
                         "events",
                         address,
                         &ImmutableDataReadOptions::all(),

@@ -189,8 +189,7 @@ fn staging_is_independent_of_cell_frames_and_remains_editable_after_seal() {
         reader
             .rows_of(
                 &tx,
-                sealed.commit_id.get(),
-                0,
+                0..=sealed.commit_id.get(),
                 "events",
                 sealed.commit_id.get(),
                 &golemdb_immutable_data::ImmutableDataReadOptions::all()
@@ -579,8 +578,7 @@ fn newest_row_wins_a_reused_key() {
         reader
             .get(
                 &tx,
-                head,
-                0,
+                0..=head,
                 "events",
                 address,
                 &ImmutableDataReadOptions::all(),

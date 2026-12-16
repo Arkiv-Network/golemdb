@@ -140,8 +140,7 @@ fn file_configuration_checks_segment_and_compression_independently() {
                 .reader()
                 .get(
                     &tx,
-                    1,
-                    0,
+                    0..=1,
                     "events_v1",
                     ImmutableDataAddress::Ordinal(0),
                     &ImmutableDataReadOptions::all(),
@@ -186,8 +185,7 @@ fn committed_reader_validates_the_prefix_even_for_an_intact_selected_column() {
     assert!(matches!(
         reader.get(
             &tx,
-            1,
-            0,
+            0..=1,
             "events_v1",
             ImmutableDataAddress::Ordinal(0),
             &options
@@ -197,7 +195,7 @@ fn committed_reader_validates_the_prefix_even_for_an_intact_selected_column() {
         ))
     ));
     assert!(matches!(
-        reader.rows_of(&tx, 1, 0, "events_v1", 1, &options),
+        reader.rows_of(&tx, 0..=1, "events_v1", 1, &options),
         Err(ImmutableDataStorageError::Corrupt(
             "incomplete published file prefix"
         ))
@@ -208,8 +206,7 @@ fn committed_reader_validates_the_prefix_even_for_an_intact_selected_column() {
         reader
             .get(
                 &tx,
-                1,
-                0,
+                0..=1,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &options
@@ -248,8 +245,7 @@ fn committed_reader_does_not_inspect_newer_span_configurations() {
             reader
                 .get(
                     &tx,
-                    9,
-                    0,
+                    0..=9,
                     "events_v1",
                     ImmutableDataAddress::Ordinal(0),
                     &ImmutableDataReadOptions::all()
@@ -259,15 +255,14 @@ fn committed_reader_does_not_inspect_newer_span_configurations() {
         );
         assert_eq!(
             reader
-                .rows_of(&tx, 9, 0, "events_v1", 1, &ImmutableDataReadOptions::all())
+                .rows_of(&tx, 0..=9, "events_v1", 1, &ImmutableDataReadOptions::all())
                 .unwrap(),
             vec![row(42)]
         );
         assert!(matches!(
             reader.get(
                 &tx,
-                9,
-                0,
+                0..=9,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(1),
                 &ImmutableDataReadOptions::all()

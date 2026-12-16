@@ -4,7 +4,7 @@ use crate::{
     storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
-use std::sync::Arc;
+use std::{ops::RangeInclusive, sync::Arc};
 
 /// Committed reads independent of the append writer. Supply one published KV
 /// snapshot and its commit number for each call; this crate never reads head.
@@ -23,21 +23,20 @@ impl ImmutableDataReader {
         Ok(&self.catalogue.segment(segment)?.schema)
     }
 
-    /// Read a row visible in `tx` at `published_commit`. These must describe the
-    /// same published snapshot, not an uncommitted writer or separately read head.
-    /// Rows of commits before `earliest` are pruned.
+    /// Read a row visible in `tx`, whose published commit ends `visible_commits`.
+    /// These must describe the same published snapshot, not an uncommitted writer
+    /// or separately read head. Rows of commits before its start are pruned.
     pub fn get(
         &self,
         tx: &impl ReadTransaction,
-        published_commit: u64,
-        earliest: u64,
+        visible_commits: RangeInclusive<u64>,
         segment: &str,
         address: ImmutableDataAddress,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<ImmutableDataRow> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        let latest_batch = metadata::last_range_at(tx, segment.id, published_commit)?;
+        let latest_batch = metadata::last_range_at(tx, segment.id, *visible_commits.end())?;
         let end = latest_batch.as_ref().map_or(0, |(_, range)| range.end);
         let ordinal = match address {
             ImmutableDataAddress::Ordinal(ordinal) => {
@@ -55,7 +54,7 @@ impl ImmutableDataReader {
                 ordinal
             }
         };
-        let first_kept = match earliest.checked_sub(1) {
+        let first_kept = match visible_commits.start().checked_sub(1) {
             Some(before) => metadata::end_ordinal_at(tx, segment.id, before)?,
             None => 0,
         };
@@ -88,26 +87,25 @@ impl ImmutableDataReader {
     }
 
     /// Read a commit's nonempty batch, or an empty vector when it appended no
-    /// rows. `published_commit` must come from the same published snapshot `tx`.
-    /// Commits before `earliest` are pruned.
+    /// rows. `visible_commits` must end at the published commit of the snapshot
+    /// `tx`. Commits before its start are pruned.
     pub fn rows_of(
         &self,
         tx: &impl ReadTransaction,
-        published_commit: u64,
-        earliest: u64,
+        visible_commits: RangeInclusive<u64>,
         segment: &str,
         commit: u64,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<Vec<ImmutableDataRow>> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        if commit > published_commit {
+        if commit > *visible_commits.end() {
             return Err(Error::CommitUnavailable {
                 requested: commit,
-                published: published_commit,
+                published: *visible_commits.end(),
             });
         }
-        if commit < earliest {
+        if commit < *visible_commits.start() {
             return Err(Error::Pruned);
         }
         let Some(range) = metadata::commit_range(tx, segment.id, commit)? else {

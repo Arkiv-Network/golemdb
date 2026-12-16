@@ -643,8 +643,7 @@ fn recovery_resets_a_failed_active_writer_after_transient_sync_failure() {
             .reader()
             .get(
                 &tx,
-                1,
-                0,
+                0..=1,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &ImmutableDataReadOptions::all()
@@ -768,8 +767,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
                 reader
                     .get(
                         &tx,
-                        9,
-                        0,
+                        0..=9,
                         "events_v1",
                         address,
                         &ImmutableDataReadOptions::columns(["number"])
@@ -782,15 +780,14 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
         }
         assert_eq!(
             reader
-                .rows_of(&tx, 9, 0, "events_v1", 1, &ImmutableDataReadOptions::all())
+                .rows_of(&tx, 0..=9, "events_v1", 1, &ImmutableDataReadOptions::all())
                 .unwrap(),
             vec![row(42)]
         );
         assert!(matches!(
             reader.get(
                 &tx,
-                9,
-                0,
+                0..=9,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(1),
                 &ImmutableDataReadOptions::all()
@@ -807,8 +804,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
             reader
                 .get(
                     &tx,
-                    9,
-                    0,
+                    0..=9,
                     "events_v1",
                     ImmutableDataAddress::Ordinal(0),
                     &ImmutableDataReadOptions::all()
@@ -847,8 +843,7 @@ fn reader_keeps_directory_owned_after_writer_drops() {
     assert_eq!(
         last.get(
             &db.begin_read().unwrap(),
-            1,
-            0,
+            0..=1,
             "events_v1",
             ImmutableDataAddress::Ordinal(0),
             &ImmutableDataReadOptions::all()
@@ -888,8 +883,7 @@ fn committed_reader_decodes_high_expansion_columns_and_preserves_projection_orde
         let selected = reader
             .get(
                 &tx,
-                1,
-                0,
+                0..=1,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &ImmutableDataReadOptions::columns(["body", "number"]),
@@ -1047,7 +1041,7 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
         let reader = storage.reader();
         let tx = db.begin_read().unwrap();
         let all = ImmutableDataReadOptions::all();
-        let get = |address| reader.get(&tx, head, floor, "events_v1", address, &all);
+        let get = |address| reader.get(&tx, floor..=head, "events_v1", address, &all);
         for ordinal in 0..3 {
             assert!(matches!(
                 get(ImmutableDataAddress::Ordinal(ordinal)),
@@ -1062,13 +1056,13 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
         assert_eq!(get(ImmutableDataAddress::Key(key(3))).unwrap(), row(3));
         for commit in [1, 5, 8] {
             assert!(matches!(
-                reader.rows_of(&tx, head, floor, "events_v1", commit, &all),
+                reader.rows_of(&tx, floor..=head, "events_v1", commit, &all),
                 Err(ImmutableDataStorageError::Pruned)
             ));
         }
         assert_eq!(
             reader
-                .rows_of(&tx, head, floor, "events_v1", 9, &all)
+                .rows_of(&tx, floor..=head, "events_v1", 9, &all)
                 .unwrap(),
             [row(3)]
         );

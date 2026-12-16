@@ -61,7 +61,7 @@ fn read(
     options: &ImmutableDataReadOptions,
 ) -> golemdb_branch::Result<ImmutableDataRow> {
     let tx = store.begin_read()?;
-    Ok(reader.get(&tx, read_head(&tx)?.get(), 0, segment, address, options)?)
+    Ok(reader.get(&tx, 0..=read_head(&tx)?.get(), segment, address, options)?)
 }
 fn rows_of(
     store: &impl Store,
@@ -73,8 +73,7 @@ fn rows_of(
     let tx = store.begin_read()?;
     Ok(reader.rows_of(
         &tx,
-        read_head(&tx)?.get(),
-        0,
+        0..=read_head(&tx)?.get(),
         segment,
         commit.get(),
         options,
@@ -748,8 +747,7 @@ fn concurrent_visibility(
     assert!(matches!(
         reader.get(
             &old,
-            old_commit,
-            0,
+            0..=old_commit,
             "events",
             ImmutableDataAddress::Ordinal(u64::from(baseline)),
             &ImmutableDataReadOptions::all()
@@ -759,8 +757,7 @@ fn concurrent_visibility(
     assert!(matches!(
         reader.get(
             &old,
-            old_commit,
-            0,
+            0..=old_commit,
             "events",
             ImmutableDataAddress::Key(key(baseline + 1)),
             &ImmutableDataReadOptions::all()
