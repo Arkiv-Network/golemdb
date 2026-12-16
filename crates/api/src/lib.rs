@@ -158,8 +158,8 @@ pub trait Api {
     fn immutable_data_schema(&self, segment: &str) -> Result<ImmutableDataSchema>;
 
     /// Stage a complete typed row before or after seal, returning a provisional
-    /// segment ordinal. An optional key must be unique within committed bindings
-    /// and this branch's staged rows. Rows and keys become visible together at commit.
+    /// segment ordinal. An optional key already bound is rebound to the new row:
+    /// the newest row wins. Rows and keys become visible together at commit.
     fn immutable_data_append(
         &self,
         branch: BranchId,
@@ -169,7 +169,7 @@ pub trait Api {
     ) -> Result<ImmutableDataOrdinal>;
 
     /// Remove this branch's staged suffix beginning at `from_ordinal`, releasing
-    /// its keys and ordinals. Cannot truncate committed rows. Works after seal and
+    /// its ordinals. Cannot truncate committed rows. Works after seal and
     /// remains independent of live-state checkpoints and rollback.
     fn immutable_data_truncate(
         &self,

@@ -66,18 +66,23 @@ pub fn key_for_ordinal(
     }
     Ok(Some(key))
 }
+
+/// Bind `key` to `ordinal`, moving it off any row it was bound to: the last
+/// binding wins, and commit binds in increasing order, so the newest row wins.
+/// The ordinal itself must not be bound yet.
 pub fn bind_key(
     tx: &mut impl WriteTransaction,
     segment: u32,
     key: ImmutableDataKey,
     ordinal: u64,
 ) -> StorageResult<()> {
-    if tx.get(KEYS, &forward(segment, key))?.is_some()
-        || tx.get(KEYS, &reverse(segment, ordinal))?.is_some()
-    {
+    if tx.get(KEYS, &reverse(segment, ordinal))?.is_some() {
         return Err(Error::AlreadyExists);
     }
-    tx.insert(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
+    if let Some(bound) = ordinal_for_key(tx, segment, key)? {
+        tx.delete(KEYS, &reverse(segment, bound))?;
+    }
+    tx.put(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
     tx.insert(KEYS, &reverse(segment, ordinal), &key.0)?;
     Ok(())
 }

@@ -902,3 +902,19 @@ fn committed_reader_decodes_high_expansion_columns_and_preserves_projection_orde
         );
     }
 }
+
+#[test]
+fn rebinding_a_key_moves_it_to_the_newer_row() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    let key = ImmutableDataKey([3; 32]);
+    metadata::bind_key(&mut tx, 7, key, 1).unwrap();
+    metadata::bind_key(&mut tx, 7, key, 4).unwrap();
+    assert_eq!(metadata::ordinal_for_key(&tx, 7, key).unwrap(), Some(4));
+    assert_eq!(metadata::key_for_ordinal(&tx, 7, 1).unwrap(), None);
+    assert_eq!(metadata::key_for_ordinal(&tx, 7, 4).unwrap(), Some(key));
+    assert!(matches!(
+        metadata::bind_key(&mut tx, 7, ImmutableDataKey([5; 32]), 4),
+        Err(ImmutableDataStorageError::AlreadyExists)
+    ));
+}
