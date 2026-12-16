@@ -26,6 +26,7 @@ pub fn genesis() -> Genesis {
         HashAlgorithm::Keccak256,
         LIMITS,
         RECORD_LIMITS,
+        0,
         None,
         PricingConfig::zero(),
     )
