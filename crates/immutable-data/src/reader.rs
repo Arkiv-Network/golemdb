@@ -12,8 +12,8 @@ use std::{ops::RangeInclusive, sync::Arc};
 /// directory owned until the last writer/reader is dropped. Rows of commits
 /// before the caller's `earliest` are pruned: reads of them return `Pruned`, and
 /// a key bound to one returns `NotFound`. `earliest` must be at least the
-/// snapshot's history floor; older snapshots also get `Pruned` for rows whose
-/// files were deleted since.
+/// snapshot's history floor; older snapshots may also get `Pruned` for rows
+/// before the floor.
 #[derive(Clone)]
 pub struct ImmutableDataReader {
     pub(crate) catalogue: Arc<Catalogue>,

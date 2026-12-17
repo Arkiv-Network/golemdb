@@ -84,16 +84,8 @@ pub(crate) fn publish(
     let failure = match outcome {
         Ok(floor) => {
             writer.recovery_required = false;
-            // Already published: files a failed deletion leaves below the floor
-            // wait at most for the next span or reopen.
-            if let Some(floor) = floor
-                && let Err(error) = writer.storage.delete_pruned_files(floor)
-            {
-                tracing::warn!(
-                    commit_id = sealed.commit_id.get(),
-                    %error,
-                    "deleting pruned immutable files failed"
-                );
+            if let Some(floor) = floor {
+                delete_pruned_files(&mut writer.storage, floor, sealed.commit_id);
             }
             return Ok(sealed.commit_id);
         }
@@ -151,8 +143,7 @@ fn stage(
         state: sealed.cells.root,
         index: sealed.index.root,
     };
-    let mut floor = None;
-    if let Some(pruner) = pruner {
+    let floor = if let Some(pruner) = pruner {
         let started = Instant::now();
         let commit = sealed.commit_id.get();
         let superseded = (sealed.cells.superseded.iter())
@@ -163,17 +154,19 @@ fn stage(
         pruner.sweep_history(tx, commit)?;
         pruner.prune_commit_keyed_rows(tx, crate::ROOTS, commit)?;
         // After the history sweep, which moves the floor.
-        let history_floor = Pruner::history_floor(tx, commit)?;
+        let floor = Pruner::history_floor(tx, commit)?;
         for segment in segments.ids() {
-            metadata::prune(tx, segment, history_floor, MAX_BATCH_ROWS)?;
+            metadata::prune(tx, segment, floor, MAX_BATCH_ROWS)?;
         }
-        floor = Some(history_floor);
         tracing::info!(
             commit_id = commit,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "pruning staged"
         );
-    }
+        Some(floor)
+    } else {
+        None
+    };
     // Publishes `origin + 1`, the commit seal wrote these rows under.
     advance_head(tx, origin, &roots, hasher)?;
     Ok(floor)
@@ -226,6 +219,26 @@ fn append(
         );
     }
     Ok(())
+}
+
+/// Delete files before the published `floor`. Failures are only logged: files
+/// they leave wait at most for the next span or reopen.
+fn delete_pruned_files(storage: &mut ImmutableDataStorage, floor: u64, commit_id: CommitId) {
+    let started = Instant::now();
+    match storage.delete_pruned_files(floor) {
+        Ok(0) => {}
+        Ok(files) => tracing::info!(
+            commit_id = commit_id.get(),
+            files,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "pruned immutable files deleted"
+        ),
+        Err(error) => tracing::warn!(
+            commit_id = commit_id.get(),
+            %error,
+            "deleting pruned immutable files failed"
+        ),
+    }
 }
 
 /// Whether a failed publication was committed after all; if not, recover files.

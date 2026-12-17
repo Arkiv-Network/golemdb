@@ -1177,12 +1177,12 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
         )
     };
     assert_eq!(get(0).unwrap(), row(0));
-    // Floor 13 puts every span before it; the newest file stays.
-    storage.delete_pruned_files(13).unwrap();
+    // Floor 13 puts every span before it; the newest file stays, unread.
+    assert_eq!(storage.delete_pruned_files(13).unwrap(), 2);
     for (start, kept) in [(0, false), (4, false), (8, true)] {
         assert_eq!(path(dir.path(), start).exists(), kept);
     }
-    for ordinal in 0..2 {
+    for ordinal in 0..3 {
         assert!(matches!(
             get(ordinal),
             Err(ImmutableDataStorageError::Pruned)
@@ -1199,6 +1199,5 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
         ),
         Err(ImmutableDataStorageError::NotFound)
     ));
-    assert_eq!(get(2).unwrap(), row(2));
     assert_eq!(storage.append("events_v1", 13, &row(3)).unwrap(), 3);
 }

@@ -49,8 +49,8 @@ writer.
 Rows of commits before `earliest` are pruned: reading them by ordinal or commit
 returns `Pruned`, by key `NotFound`. `earliest` must be at least the history floor
 in the same snapshot; reads below it may find pruned metadata and report corruption.
-A reader on a snapshot from before the floor moved gets `Pruned` too for rows whose
-files were deleted since.
+A reader on a snapshot from before the floor moved may get `Pruned` too for rows
+before the floor.
 
 Keys, ranges and ordinal bounds come from the snapshot. Future commits and
 unpublished ordinals are rejected. File discovery is bounded by the segment's
@@ -199,8 +199,8 @@ recovery waits for file readers internally. Recovery does not inspect or write
 
 Rows of commits before `floor` may be pruned. Files wholly before it are deleted,
 except each segment's newest, which records the published end. Recovery deletes
-them, and so does `delete_pruned_files`, which branch publication calls after a commit
-that moved the floor. A reader on a snapshot from before the floor moved may still
+them, and so does `delete_pruned_files`, which branch publication calls after each
+pruning commit. A reader on a snapshot from before the floor moved may still
 ask for such a row: before deleting, both raise a per-segment bound under the
 exclusive cleanup guard, and committed reads below it return `Pruned` under the
 shared guard. Pruning must remove ranges oldest first and keep each segment's last

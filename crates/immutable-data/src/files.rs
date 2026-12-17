@@ -546,35 +546,36 @@ impl NippyJarStorage {
     }
 
     /// Delete files wholly before `floor`, except the newest, which records where
-    /// ordinals continue. The caller excludes other writers.
-    pub(crate) fn delete_pruned_files(&self, segment: &Segment, floor: u64) -> StorageResult<()> {
+    /// ordinals continue.
+    pub(crate) fn delete_pruned_files(
+        &mut self,
+        segment: &Segment,
+        floor: u64,
+    ) -> StorageResult<usize> {
         // Spans before the floor's own span end before the floor.
         let boundary = span_start(floor, self.files.span)?;
         // Nothing to delete until the boundary passes the file floor; leftovers
         // of a failed deletion wait for the next span or reopen.
         if self.files.file_floor(segment)? >= boundary {
-            return Ok(());
+            return Ok(0);
         }
         let starts = self.files.starts(segment)?;
-        let Some((&newest, older)) = starts.split_first() else {
-            return Ok(());
-        };
         // Newest first, so the files before the boundary are the tail.
+        let older = starts.get(1..).unwrap_or_default();
         let pruned = &older[older.partition_point(|&start| start >= boundary)..];
-        if pruned.is_empty() {
-            return Ok(());
-        }
         {
             // Hold the guard while deleting, not through the directory sync.
             let mut file_floors = self.files.lock_cleanup()?;
-            raise(&mut file_floors, segment.id, boundary.min(newest));
+            raise(&mut file_floors, segment.id, boundary);
             for &start in pruned {
                 self.files
                     .remove(segment, start, &["jar", "off", "conf", "tmp"])?;
             }
         }
-        File::open(&self.files.directory)?.sync_all()?;
-        Ok(())
+        if !pruned.is_empty() {
+            File::open(&self.files.directory)?.sync_all()?;
+        }
+        Ok(pruned.len())
     }
 
     pub(crate) fn get(
