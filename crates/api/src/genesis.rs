@@ -9,8 +9,10 @@ use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction};
 
 use crate::{Genesis, OpenConfig, OpenError, OpenInfo, OpenMode, OpenResult};
 
+/// Storage format this build reads and writes.
+pub const FORMAT: u32 = 2;
+
 const SUPERBLOCK: Table = Table("Superblock");
-pub(crate) const FORMAT: u32 = 2;
 const ROARING: u16 = 1;
 
 fn initial_cells(config: &Genesis) -> OpenResult<BTreeMap<CellKey, CellValue>> {
