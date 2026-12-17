@@ -431,38 +431,31 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
                 let state = slot.as_mut().ok_or(BranchError::HandleInvalid)?;
                 let sealed = state.seal(origin, &self.inner.hasher)?;
                 let prepared = prepare(state.commit_id, &sealed)?;
-                let outcome = if let Some(writer) = &self.inner.immutable_writer {
-                    let mut writer = writer
-                        .lock()
-                        .map_err(|_| BranchError::Poisoned("immutable writer"))?;
-                    // Release the writer lock before propagating panics. File
-                    // publication remains blocked until reopen/recovery after a panic.
-                    let outcome = catch_unwind(AssertUnwindSafe(|| {
-                        crate::commit::publish(
-                            &mut writer,
-                            &self.inner.store,
-                            state.commit_id,
-                            &sealed,
-                            &state.immutable_data,
-                            &self.inner.immutable_segments,
-                            &self.inner.hasher,
-                            self.inner.pruner.as_ref(),
-                        )
-                    }));
-                    drop(writer);
-                    match outcome {
-                        Ok(result) => result,
-                        Err(panic) => resume_unwind(panic),
-                    }
-                } else {
-                    // Without immutable files, the store writer serializes commits.
-                    crate::commit::persist(
-                        self.inner.store.begin_write().map_err(BranchError::from)?,
+                let mut writer = (self.inner.immutable_writer.as_ref())
+                    .map(|writer| {
+                        writer
+                            .lock()
+                            .map_err(|_| BranchError::Poisoned("immutable writer"))
+                    })
+                    .transpose()?;
+                // Release the writer lock before propagating panics. File
+                // publication remains blocked until reopen/recovery after a panic.
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    crate::commit::publish(
+                        &self.inner.store,
+                        writer.as_deref_mut(),
                         state.commit_id,
                         &sealed,
+                        &state.immutable_data,
+                        &self.inner.immutable_segments,
                         &self.inner.hasher,
                         self.inner.pruner.as_ref(),
                     )
+                }));
+                drop(writer);
+                let outcome = match outcome {
+                    Ok(result) => result,
+                    Err(panic) => resume_unwind(panic),
                 };
                 match outcome {
                     Ok(commit_id) => {

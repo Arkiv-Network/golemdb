@@ -1099,15 +1099,15 @@ fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
     assert_eq!(metadata::prune(&mut tx, 0, 0, 100).unwrap(), 0);
     assert_eq!(metadata::prune(&mut tx, 0, 1, 100).unwrap(), 0);
     // Floor 9 prunes commits 1, 2 and 5; commit 5's range is the last before it.
-    // A cap of four rows deletes the two oldest keys, two rows each.
+    // A cap of four rows deletes the ranges of commits 1 and 2, then one key.
     assert_eq!(metadata::prune(&mut tx, 0, 9, 4).unwrap(), 4);
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(2));
-    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), Some(0..2));
-    // Then the keys of rows 2 and 3, and the ranges of commits 1 and 2.
+    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
+    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(0)).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), Some(1));
+    // Then the keys of rows 1 to 3.
     assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 6);
     assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 0);
-    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
     assert_eq!(metadata::commit_range(&tx, 0, 5).unwrap(), Some(3..4));
     assert_eq!(metadata::commit_range(&tx, 0, 9).unwrap(), Some(4..5));
     for ordinal in 0..4 {
