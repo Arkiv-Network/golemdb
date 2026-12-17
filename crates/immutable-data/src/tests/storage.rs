@@ -1087,8 +1087,7 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
     assert!(matches!(
         storage.reader().get(
             &db.begin_read().unwrap(),
-            head,
-            0,
+            0..=head,
             "events_v1",
             ImmutableDataAddress::Ordinal(0),
             &ImmutableDataReadOptions::all()
@@ -1111,15 +1110,15 @@ fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
     assert_eq!(metadata::prune(&mut tx, 0, 0, 100).unwrap(), 0);
     assert_eq!(metadata::prune(&mut tx, 0, 1, 100).unwrap(), 0);
     // Floor 9 prunes commits 1, 2 and 5; commit 5's range is the last before it.
-    // A cap of four rows deletes the two oldest keys, two rows each.
+    // A cap of four rows deletes the ranges of commits 1 and 2, then one key.
     assert_eq!(metadata::prune(&mut tx, 0, 9, 4).unwrap(), 4);
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);
-    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(2));
-    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), Some(0..2));
-    // Then the keys of rows 2 and 3, and the ranges of commits 1 and 2.
+    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
+    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(0)).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), Some(1));
+    // Then the keys of rows 1 to 3.
     assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 6);
     assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 0);
-    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
     assert_eq!(metadata::commit_range(&tx, 0, 5).unwrap(), Some(3..4));
     assert_eq!(metadata::commit_range(&tx, 0, 9).unwrap(), Some(4..5));
     for ordinal in 0..4 {
@@ -1171,8 +1170,7 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
     let get = |ordinal| {
         reader.get(
             &tx,
-            9,
-            0,
+            0..=9,
             "events_v1",
             ImmutableDataAddress::Ordinal(ordinal),
             &all,
@@ -1180,7 +1178,7 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
     };
     assert_eq!(get(0).unwrap(), row(0));
     // Floor 13 puts every span before it; the newest file stays.
-    storage.delete_pruned(13).unwrap();
+    storage.delete_pruned_files(13).unwrap();
     for (start, kept) in [(0, false), (4, false), (8, true)] {
         assert_eq!(path(dir.path(), start).exists(), kept);
     }
@@ -1194,8 +1192,7 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
     assert!(matches!(
         reader.get(
             &tx,
-            9,
-            0,
+            0..=9,
             "events_v1",
             ImmutableDataAddress::Key(ImmutableDataKey([0; 32])),
             &all

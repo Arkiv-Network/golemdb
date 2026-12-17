@@ -36,9 +36,9 @@ impl Backend {
                 .recover(s, ranges),
         }
     }
-    pub(crate) fn delete_pruned(&mut self, s: &Segment, floor: u64) -> StorageResult<()> {
+    pub(crate) fn delete_pruned_files(&mut self, s: &Segment, floor: u64) -> StorageResult<()> {
         match self {
-            Self::NippyJar(f) => f.delete_pruned(s, floor),
+            Self::NippyJar(f) => f.delete_pruned_files(s, floor),
             // Pruned rows are unreachable, and ordinals are vector indices, so
             // dropping a prefix would renumber them.
             Self::Memory(_) => Ok(()),

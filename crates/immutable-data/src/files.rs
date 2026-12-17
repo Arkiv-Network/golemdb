@@ -547,7 +547,7 @@ impl NippyJarStorage {
 
     /// Delete files wholly before `floor`, except the newest, which records where
     /// ordinals continue. The caller excludes other writers.
-    pub(crate) fn delete_pruned(&self, segment: &Segment, floor: u64) -> StorageResult<()> {
+    pub(crate) fn delete_pruned_files(&self, segment: &Segment, floor: u64) -> StorageResult<()> {
         // Spans before the floor's own span end before the floor.
         let boundary = span_start(floor, self.files.span)?;
         // Nothing to delete until the boundary passes the file floor; leftovers

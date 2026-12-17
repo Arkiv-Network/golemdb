@@ -132,7 +132,7 @@ fn deleting_pruned_files_waits_for_live_mmaps() {
     let (finished, wait_deletion) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         signal_contention(contended, || {
-            writer.delete_pruned(&segment, 8).unwrap();
+            writer.delete_pruned_files(&segment, 8).unwrap();
             finished.send(()).unwrap();
         });
     });
