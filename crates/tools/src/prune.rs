@@ -13,24 +13,23 @@
 //! ```
 
 mod mark;
-mod verify;
 mod write;
 
 use std::ops::Bound;
 
-use golemdb_api::FORMAT;
-use golemdb_branch::{BranchError, ROOTS};
-use golemdb_cells::tables::CELL_TRIE;
-use golemdb_index::tables::INDEX_TRIE;
-use golemdb_merkle::{Blake3Hasher, HashAlgorithm, HashProvider, Keccak256Hasher, MerkleError};
+use golemdb_branch::{BranchError, ROOTS, head_roots, read_head_state};
+use golemdb_cells::{CELL_BRANCH_DOMAIN, tables::CELL_TRIE};
+use golemdb_index::{INDEX_BRANCH_DOMAIN, tables::INDEX_TRIE};
+use golemdb_merkle::{
+    Blake3Hasher, HashAlgorithm, HashProvider, Keccak256Hasher, MerkleError, Trie,
+};
 use golemdb_pruning::{PruningConfig, PruningError, STALE};
 use golemdb_storage::{ReadTransaction, StorageError, Store, Table, scan};
 
 use mark::mark;
-use verify::verify_head;
 use write::{Writer, delete};
 
-const SUPERBLOCK: Table = Table("Superblock");
+use crate::superblock::{SuperblockError, hash_algorithm};
 
 const TRIES: [Table; 2] = [CELL_TRIE.table(), INDEX_TRIE.table()];
 
@@ -52,12 +51,9 @@ pub enum PruneError {
     /// The marks store is not empty.
     #[error("the marks store is not empty")]
     MarksNotEmpty,
-    /// The store's `format` is missing or not the one this build reads.
-    #[error("the store's format is not {FORMAT}: {0:?}")]
-    Format(Option<Vec<u8>>),
-    /// The store's `hash_fn` is missing or unknown.
-    #[error("the store has no valid hash function: {0:?}")]
-    HashFunction(Option<Vec<u8>>),
+    /// The store is not one this build reads.
+    #[error(transparent)]
+    Superblock(#[from] SuperblockError),
     /// A reachable row is missing.
     #[error("{table} row of commit {commit} is reachable but missing")]
     MissingRow {
@@ -114,20 +110,9 @@ pub struct Report {
 /// Prune `store` in place, with the empty `marks` as scratch. `store` must not
 /// be open elsewhere.
 pub fn prune(store: &impl Store, marks: &impl Store, options: PruneOptions) -> Result<Report> {
-    let read = store.begin_read()?;
-    let format = read.get(SUPERBLOCK, b"format")?;
-    if format.as_deref() != Some(&FORMAT.to_be_bytes()[..]) {
-        return Err(PruneError::Format(format));
-    }
-    let hash_fn = read.get(SUPERBLOCK, b"hash_fn")?;
-    drop(read);
-    let algorithm = (hash_fn.as_deref())
-        .and_then(|id| id.try_into().ok())
-        .and_then(|id| HashAlgorithm::from_id(u16::from_be_bytes(id)));
-    match algorithm {
-        Some(HashAlgorithm::Keccak256) => prune_with(store, marks, options, &Keccak256Hasher),
-        Some(HashAlgorithm::Blake3) => prune_with(store, marks, options, &Blake3Hasher),
-        None => Err(PruneError::HashFunction(hash_fn)),
+    match hash_algorithm::<PruneError>(store)? {
+        HashAlgorithm::Keccak256 => prune_with(store, marks, options, &Keccak256Hasher),
+        HashAlgorithm::Blake3 => prune_with(store, marks, options, &Blake3Hasher),
     }
 }
 
@@ -164,9 +149,22 @@ fn prune_with<H: HashProvider>(
         Bound::Excluded(next.to_be_bytes().to_vec())
     });
     delete(store, STALE, due, batch, |_| Ok(true))?;
-    // Safety net: catches a kept row deleted by mistake.
-    verify_head(store, hasher)?;
+    // Safety net: catches a head row deleted by mistake.
+    walk_head(store, hasher)?;
     Ok(report)
+}
+
+/// Walk the head's tries.
+fn walk_head<H: HashProvider>(store: &impl Store, hasher: &H) -> Result<()> {
+    let read = store.begin_read()?;
+    let roots = head_roots(&read, &read_head_state(&read)?, hasher)?;
+    for leaf in Trie::new(CELL_TRIE, CELL_BRANCH_DOMAIN, hasher).walk(&read, roots.state) {
+        leaf?;
+    }
+    for leaf in Trie::new(INDEX_TRIE, INDEX_BRANCH_DOMAIN, hasher).walk(&read, roots.index) {
+        leaf?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

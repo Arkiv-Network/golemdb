@@ -11,9 +11,10 @@ use crate::{Genesis, OpenConfig, OpenError, OpenInfo, OpenMode, OpenResult};
 
 /// Storage format this build reads and writes.
 pub const FORMAT: u32 = 2;
+/// Container codec this build reads and writes.
+pub const ROARING: u16 = 1;
 
 const SUPERBLOCK: Table = Table("Superblock");
-const ROARING: u16 = 1;
 
 fn initial_cells(config: &Genesis) -> OpenResult<BTreeMap<CellKey, CellValue>> {
     let mut cells = BTreeMap::new();
