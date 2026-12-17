@@ -86,7 +86,8 @@ pub fn bind_key(
 
 /// Delete a segment's key bindings below the first ordinal kept by `floor`
 /// and its ranges before the last range before `floor`, oldest first, at most
-/// `max_rows` rows. The last range stays, as recovery and reads start from it.
+/// `max_rows` rows, ranges first with at most half. The last range stays, as
+/// recovery and reads start from it.
 /// Returns the number of rows deleted.
 pub fn prune(
     tx: &mut impl WriteTransaction,
@@ -100,13 +101,22 @@ pub fn prune(
     let Some((last, kept)) = last_range_at(tx, segment, before)? else {
         return Ok(0);
     };
+    let ranges = scan(
+        tx,
+        COMMIT_RANGES,
+        Bound::Included(range_key(segment, 0)),
+        Bound::Excluded(range_key(segment, last)),
+    )?
+    .take(max_rows / 2)
+    .map(|row| row.map(|(key, _)| key))
+    .collect::<golemdb_storage::Result<Vec<_>>>()?;
     let bindings = scan(
         tx,
         KEYS,
         Bound::Included(reverse(segment, 0)),
         Bound::Excluded(reverse(segment, kept.end)),
     )?
-    .take(max_rows / 2)
+    .take((max_rows - ranges.len()) / 2)
     .map(|row| {
         let (reverse_key, key) = row?;
         let key = ImmutableDataKey::try_from(key.as_slice())
@@ -114,15 +124,6 @@ pub fn prune(
         Ok((forward(segment, key), reverse_key))
     })
     .collect::<StorageResult<Vec<_>>>()?;
-    let ranges = scan(
-        tx,
-        COMMIT_RANGES,
-        Bound::Included(range_key(segment, 0)),
-        Bound::Excluded(range_key(segment, last)),
-    )?
-    .take(max_rows - 2 * bindings.len())
-    .map(|row| row.map(|(key, _)| key))
-    .collect::<golemdb_storage::Result<Vec<_>>>()?;
     for (forward_key, reverse_key) in &bindings {
         tx.delete(KEYS, forward_key)?;
         tx.delete(KEYS, reverse_key)?;
