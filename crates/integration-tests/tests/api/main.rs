@@ -8,6 +8,7 @@ mod opening;
 mod opening_failure;
 mod pricing;
 mod pruning;
+mod query_limits;
 mod read_metering;
 mod receipts;
 mod write_metering;

@@ -6,17 +6,20 @@
 
 use golemdb_query::QueryRequest;
 
-use crate::{Budget, CellName, Filter, SortKey};
+use crate::{Budget, CellName, Filter, QueryLimits, SortKey};
 
 /// A filtered, optionally sorted and projected, paged read with an explicit budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct QueryOp {
     request: QueryRequest,
+    limits: Option<QueryLimits>,
     budget: Budget,
 }
 
 impl QueryOp {
+    /// A query for the records matching `filter`, admitted under the
+    /// database's query limits unless [`Self::with_limits`] sets its own.
     pub fn from_filter(filter: Filter, budget: Budget) -> Self {
         Self {
             request: QueryRequest {
@@ -27,8 +30,15 @@ impl QueryOp {
                 offset: None,
                 with_total: false,
             },
+            limits: None,
             budget,
         }
+    }
+
+    /// Admit the query under `limits` instead of the database's.
+    pub fn with_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     /// Replace the ordering with `keys`, most significant first.
@@ -50,7 +60,7 @@ impl QueryOp {
 
     /// Return at most `limit` records, the first in query order. The call
     /// rejects a limit of 0, and one above the `max_query_limit` of the
-    /// [`golemdb_query::Queries`] it runs on.
+    /// [`QueryLimits`] it runs under.
     pub fn limit(mut self, limit: u64) -> Self {
         self.request.limit = Some(limit);
         self
@@ -85,8 +95,8 @@ impl QueryOp {
         self.budget
     }
 
-    pub(crate) fn into_parts(self) -> (QueryRequest, Budget) {
-        (self.request, self.budget)
+    pub(crate) fn into_parts(self) -> (QueryRequest, Option<QueryLimits>, Budget) {
+        (self.request, self.limits, self.budget)
     }
 }
 
@@ -95,13 +105,27 @@ impl QueryOp {
 #[must_use]
 pub struct CountOp {
     filter: Filter,
+    limits: Option<QueryLimits>,
     /// Explicit budget, stored but not enforced yet.
     budget: Budget,
 }
 
 impl CountOp {
+    /// A count of the records matching `filter`, admitted under the
+    /// database's query limits unless [`Self::with_limits`] sets its own.
     pub fn filter(filter: Filter, budget: Budget) -> Self {
-        Self { filter, budget }
+        Self {
+            filter,
+            limits: None,
+            budget,
+        }
+    }
+
+    /// Admit the count under `limits` instead of the database's; only
+    /// `max_query_depth` applies.
+    pub fn with_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     pub fn budget(mut self, budget: Budget) -> Self {
@@ -119,8 +143,8 @@ impl CountOp {
         self.budget
     }
 
-    pub(crate) fn into_parts(self) -> (Filter, Budget) {
-        (self.filter, self.budget)
+    pub(crate) fn into_parts(self) -> (Filter, Option<QueryLimits>, Budget) {
+        (self.filter, self.limits, self.budget)
     }
 }
 
@@ -158,6 +182,7 @@ mod tests {
                     offset: None,
                     with_total: false,
                 },
+                limits: None,
                 budget: Budget::Limited(u64::MAX),
             }
         );
@@ -166,12 +191,14 @@ mod tests {
     #[test]
     fn every_step_sets_its_field() {
         let price = SortKey::asc("price", U64);
+        let limits = QueryLimits::new(8, 50, None);
         let op = QueryOp::from_filter(color_is_blue(), crate::Budget::Limited(u64::MAX))
             .sort([price.clone()])
             .only(["owner", "status"])
             .limit(50)
             .offset(10)
             .with_total()
+            .with_limits(limits)
             .budget(Budget::Limited(1_000));
         assert_eq!(
             op.into_parts(),
@@ -184,6 +211,7 @@ mod tests {
                     offset: Some(10),
                     with_total: true,
                 },
+                Some(limits),
                 Budget::Limited(1_000),
             )
         );
@@ -219,13 +247,16 @@ mod tests {
     }
 
     #[test]
-    fn a_count_takes_a_filter_and_a_budget() {
+    fn a_count_takes_a_filter_a_budget_and_maybe_limits() {
         let op = CountOp::filter(color_is_blue(), Budget::Limited(u64::MAX));
         assert_eq!(op.predicate(), &color_is_blue());
         assert_eq!(op.requested_budget(), Budget::Limited(u64::MAX));
+        let limits = QueryLimits::new(1, None, None);
         assert_eq!(
-            op.budget(Budget::Limited(7)).into_parts(),
-            (color_is_blue(), Budget::Limited(7))
+            op.with_limits(limits)
+                .budget(Budget::Limited(7))
+                .into_parts(),
+            (color_is_blue(), Some(limits), Budget::Limited(7))
         );
     }
 }

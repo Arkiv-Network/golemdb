@@ -7,6 +7,7 @@ use golemdb_index::IndexKey;
 use golemdb_merkle::HashAlgorithm;
 use golemdb_metering::{HostMeteringSchema, PricingConfig};
 use golemdb_pruning::PruningConfig;
+use golemdb_query::QueryLimits;
 use golemdb_record::RecordLimits;
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +141,9 @@ pub enum OpenMode {
 pub struct OpenConfig {
     pub genesis: Genesis,
     pub mode: OpenMode,
+    /// The limits of a query or count that sets none of its own;
+    /// [`QueryLimits::STANDARD`] unless set.
+    pub query_limits: QueryLimits,
     /// Local binary capabilities; names/versions, not persisted weight values.
     pub host_schemas: Vec<HostMeteringSchema>,
     /// Local immutable-file directory; does not affect genesis identity.
@@ -155,6 +159,7 @@ impl OpenConfig {
         Self {
             genesis,
             mode: OpenMode::CreateIfMissing,
+            query_limits: QueryLimits::STANDARD,
             host_schemas: Vec::new(),
             immutable_data_directory: None,
             pruning: None,
@@ -176,6 +181,13 @@ impl OpenConfig {
 
     pub const fn with_mode(mut self, mode: OpenMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Admit queries and counts that set no limits of their own under
+    /// `query_limits`.
+    pub const fn with_query_limits(mut self, query_limits: QueryLimits) -> Self {
+        self.query_limits = query_limits;
         self
     }
 

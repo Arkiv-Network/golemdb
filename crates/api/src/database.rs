@@ -7,7 +7,7 @@ use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot, PricingState};
 use golemdb_pruning::{Pruner, PruningConfig};
-use golemdb_query::{FetchAndSort, Queries};
+use golemdb_query::{FetchAndSort, Queries, QueryLimits};
 use golemdb_record::{Records, WritePricing};
 use golemdb_storage::Store;
 
@@ -103,6 +103,7 @@ impl Database {
     ) -> OpenResult<Self> {
         let genesis = opened.genesis().clone();
         let info = *opened.info();
+        let query_limits = opened.query_limits();
         let pruning = opened.pruning();
         let (store, pricing_provider) = opened.into_parts();
         let immutable_data = genesis
@@ -126,6 +127,7 @@ impl Database {
                 Keccak256Hasher,
                 immutable_data,
                 pricing,
+                query_limits,
                 pruning,
             )?),
             HashAlgorithm::Blake3 => Arc::new(Inner::new(
@@ -133,6 +135,7 @@ impl Database {
                 Blake3Hasher,
                 immutable_data,
                 pricing,
+                query_limits,
                 pruning,
             )?),
         };
@@ -243,22 +246,6 @@ impl Api for Database {
     }
 }
 
-/// The most `And` / `Or` / `Not` levels a query's filter may nest. Hardcoded
-/// for now: it will be read from genesis (`#maxQueryDepth`) in the scope of
-/// issues #48 and #49.
-const MAX_QUERY_DEPTH: u32 = 64;
-
-/// The most records a query returns: a query with no limit that matches more
-/// returns the first ones in query order, and a larger limit fails as
-/// `LimitExceeded`. Hardcoded for now: it will be read from genesis
-/// (`#maxQueryLimit`) in the scope of issues #48 and #49.
-const MAX_QUERY_LIMIT: u32 = 100;
-
-/// The most keys a query sorts by: more fail as `LimitExceeded`. Hardcoded
-/// for now: it will be read from genesis (`#maxSortKeys`) in the scope of
-/// issues #48 and #49.
-const MAX_SORT_KEYS: u32 = 4;
-
 /// All layers share one store, through clones of its handle, and record and
 /// branch share one branch registry. Immutable reads use the store and reader
 /// directly, with head and metadata taken from the same committed snapshot.
@@ -269,6 +256,8 @@ struct Inner<S, H> {
     branches: Branches<S, H>,
     records: Records<S, H>,
     queries: Queries<S, H>,
+    /// Applied to a query or count that sets no limits of its own.
+    query_limits: QueryLimits,
     pricing: Arc<PricingProvider>,
 }
 
@@ -278,6 +267,7 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
         hasher: H,
         immutable_data: Option<ImmutableDataStorage>,
         pricing: WritePricing,
+        query_limits: QueryLimits,
         pruning: Option<PruningConfig>,
     ) -> OpenResult<Self> {
         let immutable_reader = immutable_data.as_ref().map(ImmutableDataStorage::reader);
@@ -287,21 +277,14 @@ impl<S: Store + Clone, H: HashProvider + Clone> Inner<S, H> {
         let records = Records::new(branches.clone(), pricing);
         // Every node of a deployment must sort the same way, since the
         // strategy decides what a sorted query reads, and so its cost.
-        // Hardcoded for now, as the caps are.
-        let queries = Queries::new(
-            store.clone(),
-            hasher,
-            Some(MAX_QUERY_DEPTH),
-            Some(MAX_QUERY_LIMIT),
-            Some(MAX_SORT_KEYS),
-            FetchAndSort,
-        );
+        let queries = Queries::new(store.clone(), hasher, FetchAndSort);
         Ok(Self {
             store,
             immutable_reader,
             branches,
             records,
             queries,
+            query_limits,
             pricing: pricing_provider,
         })
     }
@@ -354,12 +337,18 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
             .into()
     }
     fn query(&self, commit: Option<CommitId>, operation: QueryOp) -> Metered<QueryPage> {
-        let (request, budget) = operation.into_parts();
-        self.queries.query_report(commit, request, budget).into()
+        let (request, limits, budget) = operation.into_parts();
+        let limits = limits.unwrap_or(self.query_limits);
+        self.queries
+            .query_report(commit, request, limits, budget)
+            .into()
     }
     fn count(&self, commit: Option<CommitId>, operation: CountOp) -> Metered<u64> {
-        let (filter, budget) = operation.into_parts();
-        self.queries.count_report(commit, filter, budget).into()
+        let (filter, limits, budget) = operation.into_parts();
+        let limits = limits.unwrap_or(self.query_limits);
+        self.queries
+            .count_report(commit, filter, limits, budget)
+            .into()
     }
     fn metering_model(&self, commit_id: Option<CommitId>) -> Result<MeteringModelInfo> {
         let pricing = self.pricing.read()?;
