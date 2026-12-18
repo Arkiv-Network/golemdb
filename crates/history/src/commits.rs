@@ -72,6 +72,10 @@ impl CommitSet {
         self.0.remove(commit)
     }
 
+    pub(crate) fn remove_range(&mut self, first: u64, last: u64) {
+        self.0.remove_range(first..=last);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
