@@ -166,6 +166,53 @@ fn patched_and_deleted_records_follow_their_cells() {
 }
 
 #[test]
+fn neq_leaves_out_only_its_own_string() {
+    // A `str` term ends in 0x00, so a value's term sorts before every longer
+    // string the value starts: those lie above it, and match.
+    let values = ["", "a", "a\u{1}", "ab", "b", "é"];
+    let test = TestDb::default();
+    test.create(
+        values
+            .iter()
+            .enumerate()
+            .map(|(n, value)| record(key(n as u64), &[("s", str(value))])),
+    );
+    for (left_out, value) in values.iter().enumerate() {
+        let expected: Vec<_> = (0..values.len())
+            .filter(|&n| n != left_out)
+            .map(|n| key(n as u64))
+            .collect();
+        assert_eq!(
+            test.keys(neq("s", str(value))).unwrap(),
+            expected,
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn negative_zero_is_zero() {
+    let float = |value: f64| CellValue::from_f64(value).expect("not NaN");
+    let test = TestDb::default();
+    test.create([
+        record(key(1), &[("x", float(-0.0))]),
+        record(key(2), &[("x", float(-1.0))]),
+        record(key(3), &[("x", float(f64::INFINITY))]),
+    ]);
+    for zero in [0.0, -0.0] {
+        assert_eq!(
+            test.keys(neq("x", float(zero))).unwrap(),
+            [key(2), key(3)],
+            "{zero}"
+        );
+    }
+    assert_eq!(
+        test.keys(neq("x", float(f64::INFINITY))).unwrap(),
+        [key(1), key(2)]
+    );
+}
+
+#[test]
 fn typed_values_match_as_their_runtime_form_does() {
     let test = TestDb::default();
     test.create([

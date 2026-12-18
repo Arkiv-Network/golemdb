@@ -985,6 +985,26 @@ mod tests {
     }
 
     #[test]
+    fn a_neq_is_a_leaf_a_positive_and_child_with_no_level_of_its_own() {
+        let leaf = Filter::Neq {
+            field: CellNameRef::raw(b"a").into(),
+            value: EqValue::of(U32, 1),
+        };
+        Plan::admit(&leaf, Some(0)).expect("a leaf has no depth");
+        // After an `And`'s first child, it narrows the running set.
+        let first = eq_u32(b"b", 2);
+        let and = Filter::And(vec![first.clone(), leaf.clone()]);
+        assert_eq!(
+            Plan::admit(&and, Some(1)).expect("one level"),
+            Plan::And {
+                first: Box::new(plan_of(&first)),
+                rest: vec![AndChild::Positive(plan_of(&leaf))],
+            }
+        );
+        assert!(over_the_cap(&Plan::admit(&and, Some(0)), 0));
+    }
+
+    #[test]
     fn with_no_cap_the_depth_is_not_checked() {
         Plan::admit(&nested(100), None).expect("no cap");
     }

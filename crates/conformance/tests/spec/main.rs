@@ -5,5 +5,6 @@
 mod api_shape;
 mod data_model;
 mod errors;
+mod query;
 mod receipts;
 mod records;
