@@ -186,6 +186,7 @@ impl From<golemdb_pruning::PruningError> for ApiError {
             },
             PruningError::InvalidHistoryMetadata(reason) => Self::InvalidHistoryMetadata { reason },
             error @ (PruningError::Storage(_)
+            | PruningError::RewindPruned { .. }
             | PruningError::History(_)
             | PruningError::UnversionedTable(_)) => Self::internal(error),
         }
@@ -212,6 +213,7 @@ impl From<BranchError> for ApiError {
             | BranchError::MissingRoots(_)
             | BranchError::InvalidRoots(_)
             | BranchError::InvalidRootsKey(_)
+            | BranchError::RewindUnavailable(_)
             | BranchError::CommitNotNewer { .. }
             | BranchError::HeadExists
             | BranchError::Pruning(_)
@@ -349,6 +351,7 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 | BranchError::MissingRoots(_)
                 | BranchError::InvalidRoots(_)
                 | BranchError::InvalidRootsKey(_)
+                | BranchError::RewindUnavailable(_)
                 | BranchError::CommitNotNewer { .. }
                 | BranchError::HeadExists
                 | BranchError::BranchNumberExhausted
@@ -428,6 +431,7 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 PruningError::Storage(error) => Some(error),
                 PruningError::History(error) => Some(error),
                 PruningError::CommitInFuture { .. }
+                | PruningError::RewindPruned { .. }
                 | PruningError::CommitOutsideHistory { .. }
                 | PruningError::UnversionedTable(_)
                 | PruningError::InvalidHistoryMetadata(_) => None,

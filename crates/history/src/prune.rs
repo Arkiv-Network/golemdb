@@ -30,13 +30,7 @@ impl HistoryTables {
         while changes.len() < max_rows {
             let change = cursor.with_next(|row| -> Result<_> {
                 let Some((key, _)) = row else { return Ok(None) };
-                let prefix =
-                    key.first_chunk()
-                        .ok_or_else(|| HistoryError::InvalidChangesetKey {
-                            table: self.changeset,
-                            key: key.to_vec(),
-                        })?;
-                let commit = u64::from_be_bytes(*prefix);
+                let commit = self.changeset_commit(key)?;
                 Ok((commit <= cutoff).then(|| Change {
                     key: key.to_vec(),
                     commit,
@@ -68,18 +62,7 @@ impl HistoryTables {
                     });
                 }
             }
-            if commits.is_empty() {
-                tx.delete(self.history, item)?;
-            } else {
-                let bytes = commits
-                    .encode()
-                    .map_err(|source| HistoryError::InvalidCommits {
-                        table: self.history,
-                        key: item.to_vec(),
-                        source,
-                    })?;
-                tx.put(self.history, item, &bytes)?;
-            }
+            self.write_commits(tx, item, &commits)?;
         }
         for change in &changes {
             if !tx.delete(self.changeset, &change.key)? {

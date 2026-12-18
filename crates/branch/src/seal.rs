@@ -1,6 +1,5 @@
 use golemdb_cells::{
-    CellChange, CellKey, CellNameRef, CellType, CellValue, CellValueRef, Cells, CellsUpdate,
-    reserved, system, tables,
+    CellChange, CellKey, CellValue, CellValueRef, Cells, CellsUpdate, reserved, system, tables,
 };
 use golemdb_index::{Index, IndexTerm, IndexUpdate, PostingChange};
 use golemdb_merkle::{Hash, HashProvider};
@@ -48,19 +47,10 @@ pub(crate) fn compute(
     let roots = head_roots(origin, &head, hasher)?;
     cells.validate_root(origin, roots.state)?;
     index.validate_root(origin, roots.index)?;
-    let roots_key = CellKey::new(
-        system::ROOTS.id,
-        CellNameRef::raw(&head.commit_id.get().to_be_bytes()),
-    );
+    let (roots_key, roots_value) = head.roots_cell();
     if origin.get(tables::CELL, &roots_key.encode())?.is_some() {
         return Err(BranchError::RootsCellExists);
     }
-    let roots_value = CellValueRef::new(
-        CellType::Bytes,
-        &[head.state_root, head.index_root].concat(),
-        false,
-    )?
-    .into();
     // The engine's system write is last and authoritative if a low-level caller
     // staged this key. Record-layer authorization remains outside branch.
     let changes = overlay.changes().chain([CellChange::Put {

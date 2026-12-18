@@ -184,7 +184,7 @@ pub(crate) fn prepare(
         return Err(OpenError::GenesisMismatch);
     }
     let head = read_head_state(tx)?;
-    golemdb_pruning::Pruner::validate(tx, head.commit_id.get(), config.genesis.min_retention)?;
+    golemdb_pruning::Pruner::validate(tx, head.commit_id.get())?;
     validate_state(tx, &head, cells, hasher)?;
     if config.mode == OpenMode::CreateNew {
         return Err(OpenError::AlreadyInitialized);
