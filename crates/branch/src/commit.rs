@@ -41,14 +41,14 @@ pub(crate) fn publish(
     let mut tx = store.begin_write()?;
     // Set once files may change.
     let mut before = None;
-    let staging = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+    let staging = catch_unwind(AssertUnwindSafe(|| -> Result<Option<u64>> {
         // Checked before replaying, so a lost race does no work; `advance_head`
         // checks again with the head it publishes.
         let head = read_head_state(&tx)?;
         if head.commit_id != origin {
             return Err(BranchError::Conflict);
         }
-        stage(&mut tx, origin, sealed, hasher, pruner, segments)?;
+        let floor = stage(&mut tx, origin, sealed, hasher, pruner, segments)?;
         if let Some(writer) = writer.as_deref_mut() {
             before = Some(head);
             writer.recovery_required = true;
@@ -61,11 +61,11 @@ pub(crate) fn publish(
                 segments,
             )?;
         }
-        Ok(())
+        Ok(floor)
     }));
-    let attempted_commit = matches!(staging, Ok(Ok(())));
+    let attempted_commit = matches!(staging, Ok(Ok(_)));
     let outcome = match staging {
-        Ok(Ok(())) => tx.commit().map_err(Into::into),
+        Ok(Ok(floor)) => tx.commit().map(|()| floor).map_err(Into::into),
         // Dropping the transaction releases the store writer `resolve` takes.
         Ok(Err(error)) => {
             drop(tx);
@@ -79,11 +79,17 @@ pub(crate) fn publish(
         }
     };
     let (Some(writer), Some(before)) = (writer, before) else {
-        return outcome.map(|()| sealed.commit_id);
+        return outcome.map(|_| sealed.commit_id);
     };
-    let Err(failure) = outcome else {
-        writer.recovery_required = false;
-        return Ok(sealed.commit_id);
+    let failure = match outcome {
+        Ok(floor) => {
+            writer.recovery_required = false;
+            if let Some(floor) = floor {
+                delete_pruned_files(&mut writer.storage, floor, sealed.commit_id);
+            }
+            return Ok(sealed.commit_id);
+        }
+        Err(failure) => failure,
     };
     match resolve(
         store,
@@ -108,6 +114,7 @@ pub(crate) fn publish(
     }
 }
 
+/// Returns the history floor when pruning.
 fn stage(
     tx: &mut impl WriteTransaction,
     origin: CommitId,
@@ -115,7 +122,7 @@ fn stage(
     hasher: &impl HashProvider,
     pruner: Option<&Pruner>,
     segments: &ImmutableSegments,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     for (table, rows) in &sealed.writes {
         // `rows` is in key order, and this commit's version keys sort last.
         let versioned = golemdb_cells::tables::VERSIONED.contains(table)
@@ -136,7 +143,7 @@ fn stage(
         state: sealed.cells.root,
         index: sealed.index.root,
     };
-    if let Some(pruner) = pruner {
+    let floor = if let Some(pruner) = pruner {
         let started = Instant::now();
         let commit = sealed.commit_id.get();
         let superseded = (sealed.cells.superseded.iter())
@@ -156,10 +163,13 @@ fn stage(
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "pruning staged"
         );
-    }
+        Some(floor)
+    } else {
+        None
+    };
     // Publishes `origin + 1`, the commit seal wrote these rows under.
     advance_head(tx, origin, &roots, hasher)?;
-    Ok(())
+    Ok(floor)
 }
 
 /// Append staged rows, bind their keys and record their ranges, then sync.
@@ -209,6 +219,26 @@ fn append(
         );
     }
     Ok(())
+}
+
+/// Delete files before the published `floor`. Failures are only logged: files
+/// they leave wait at most for the next span or reopen.
+fn delete_pruned_files(storage: &mut ImmutableDataStorage, floor: u64, commit_id: CommitId) {
+    let started = Instant::now();
+    match storage.delete_pruned_files(floor) {
+        Ok(0) => {}
+        Ok(files) => tracing::info!(
+            commit_id = commit_id.get(),
+            files,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "pruned immutable files deleted"
+        ),
+        Err(error) => tracing::warn!(
+            commit_id = commit_id.get(),
+            %error,
+            "deleting pruned immutable files failed"
+        ),
+    }
 }
 
 /// Whether a failed publication was committed after all; if not, recover files.
