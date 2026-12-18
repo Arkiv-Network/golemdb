@@ -47,7 +47,7 @@ published KV snapshot and the commit number read from that same snapshot. It nev
 reads head itself, accepts no branch handle, and never locks or flushes the append
 writer.
 Rows of commits before `earliest` are pruned: reading them by ordinal or commit
-returns `Pruned`, by key `NotFound`. `earliest` must be at least the history floor
+returns `Pruned`, by key `NotFound`. `earliest` must be at least the segment's floor
 in the same snapshot; reads below it may find pruned metadata and report corruption.
 A reader on a snapshot from before the floor moved may get `Pruned` too for rows
 before the floor.
@@ -128,7 +128,7 @@ a dictionary) are supported.
 
 ## Metadata
 
-Both ordinary store tables are outside the commitment. IDs are assigned by genesis
+Ordinary store tables are outside the commitment. IDs are assigned by genesis
 segment-name order. Integer components are fixed-width big endian.
 
 | Table | Key | Value |
@@ -136,6 +136,7 @@ segment-name order. Integer components are fixed-width big endian.
 | `ImmutableDataKeys` | `0 || segment:u32 || key:bytes32` | `ordinal:u64` |
 | `ImmutableDataKeys` | `1 || segment:u32 || ordinal:u64` | `key:bytes32` |
 | `ImmutableDataCommitRanges` | `segment:u32 || commit:u64` | `first_ordinal:u64 || end_ordinal:u64` |
+| `ImmutableDataFloors` | `segment:u32` | `floor:u64` |
 
 Only keyed rows create key mappings. Key lookups check forward/reverse agreement.
 Commit ranges are nonempty and inserted once; no entry is needed for an empty
@@ -161,8 +162,9 @@ readers and recovery depend on it.
 bindings below the first ordinal the floor keeps, and its ranges before the last
 range before `floor`, oldest first, at most `max_rows` rows. The last range stays;
 its keys go.
-With pruning on, publication runs it for every segment after the history sweep,
-with the history floor.
+With pruning on, publication raises each segment's floor (`metadata::raise_floor`)
+to the start of its retention window, then runs it with that floor. A segment kept
+in full is never pruned further.
 
 ## Caller-owned publication and rollback
 
@@ -191,17 +193,17 @@ until recovery drops it and restores the published prefix.
 ## Recovery
 
 `open` acquires directory ownership; it cannot recover without a published KV
-snapshot. The branch constructor calls `recover(tx, published_commit, floor)`,
-with the history floor, under a store writer before allowing access. Direct
+snapshot. The branch constructor calls `recover(tx, published_commit)`, which
+reads each segment's floor, under a store writer before allowing access. Direct
 callers must exclude other publishers and supply an authoritative snapshot;
 recovery waits for file readers internally. Recovery does not inspect or write
 `Superblock/head` and never changes key/range metadata.
 
-Rows of commits before `floor` may be pruned. Files wholly before it are deleted,
-except each segment's newest, which records the published end. Recovery deletes
-them, and so does `delete_pruned_files`, which branch publication calls after each
-pruning commit. A reader on a snapshot from before the floor moved may still
-ask for such a row: before deleting, both raise a per-segment bound under the
+Rows of commits before a segment's floor may be pruned. Files wholly before it are
+deleted, except each segment's newest, which records the published end. Recovery
+deletes them, and so does `delete_pruned_files`, which branch publication calls
+after each pruning commit. A reader on a snapshot from before the floor moved may
+still ask for such a row: before deleting, both raise a per-segment bound under the
 exclusive cleanup guard, and committed reads below it return `Pruned` under the
 shared guard. Pruning must remove ranges oldest first and keep each segment's last
 range before the floor, where the remaining ordinals start; otherwise recovery
