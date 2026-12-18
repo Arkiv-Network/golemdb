@@ -989,6 +989,12 @@ right, so a condition shared by several branches is written, and read, once.
 - **Predicates are typed:** a cell of another type under the same name is treated as absent.
 - **Predicates see attributes only:** fields are never indexed, so a leaf never matches a field,
   and a `Not` of it matches a record holding the same name and value as a field.
+- **`Neq` is SQL's `<>`, `Not` of an `Eq` MongoDB's `$ne`:** a `Neq` matches only records holding
+  an attribute of its name, in its value's type, with another value; a `Not` of the `Eq` also
+  matches records with no such attribute, or one of another type. A `Neq` steps through every
+  term of its value's type under the name but the value's, so its cost grows with the number of
+  distinct values, also after a selective first child of an `And`, where a `Not` of the `Eq`
+  reads one term.
 - `LimitExceeded` caps the nesting depth.
 
 **The database performs no statistics-based planning**: work is a pure function of

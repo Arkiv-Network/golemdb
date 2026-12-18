@@ -672,8 +672,8 @@ Retention/pruning, key expiry and digests remain deferred.
 
 Typed cells, record CRUD, branch lifecycle, atomic opening/genesis, and typed
 immutable data are implemented behind a cloneable `Database` with shared state.
-Queries support `Eq`, `In`, `Range`, `Prefix` and `Exists` filters, combined by `And`, `Or` and
-`Not` trees, with full or projected records, and `count`. A `Not` child of an `And`, after its
+Queries support `Eq`, `Neq`, `In`, `Range`, `Prefix` and `Exists` filters, combined by `And`, `Or`
+and `Not` trees, with full or projected records, and `count`. A `Not` child of an `And`, after its
 first child, removes its own child's matches from the `And`'s; a record with no attribute of the
 leaf's name, or one of another type, matches it, as does one holding the name as a field: fields
 are never indexed, so filters never see them. A `Not` anywhere else, standalone, removes its child's matches from
@@ -687,9 +687,13 @@ count every match. `limit(n)` returns at most `n` records: a `limit` of 0 return
 `ApiError::InvalidQuery`, and one above the page size `ApiError::LimitExceeded`, whose `max` is
 the page size. `offset(n)` starts the page past the first `n` matches, so the next page's
 offset is the previous one plus the records returned; an offset past the last match returns an
-empty page. A `Prefix` matches `str` values only. An `Exists` matches the records
-holding an attribute of its name: of its type, or, with no type, of any type. `Eq` values, `In`
-values, `Range` bounds and `Exists` types are of one indexable type by construction:
+empty page. A `Neq` matches the records holding an attribute of its name, of its value's type,
+with another value, as SQL's `<>`: unlike a `Not` of the `Eq`, it keeps no record without that
+attribute or with one of another type. It reads every term of that type under the name but its
+value's, so its cost grows with their number, after an `And`'s first child too. A `Prefix`
+matches `str` values only. An `Exists` matches the records
+holding an attribute of its name: of its type, or, with no type, of any type. `Eq` and `Neq`
+values, `In` values, `Range` bounds and `Exists` types are of one indexable type by construction:
 `EqValue::of(marker::Str, "blue")`, `InValues::of(marker::U32, [1, 2])`,
 `Bounds::new(marker::Str, ..)` and `ExistsType::of(marker::U32)` take a cell-type marker, so mixed
 types or `bytes` do not compile; `EqValue::try_from`, `InValues::try_from`,

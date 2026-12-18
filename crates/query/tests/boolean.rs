@@ -11,8 +11,8 @@ use golemdb_cells::CellValue;
 use golemdb_index::TermError;
 use proptest::prelude::*;
 use support::{
-    TestDb, eq, exists, indexable_type, is_between, is_in, key, prefix, range, range_of, record,
-    small_bounds_of_one_type, small_value, small_values_of_one_type,
+    TestDb, eq, exists, indexable_type, is_between, is_in, key, neq, prefix, range, range_of,
+    record, small_bounds_of_one_type, small_value, small_values_of_one_type,
 };
 
 fn str(value: &str) -> CellValue {
@@ -250,6 +250,7 @@ fn field() -> impl Strategy<Value = &'static str> {
 #[derive(Debug, Clone)]
 enum Tree {
     Eq(&'static str, CellValue),
+    Neq(&'static str, CellValue),
     In(&'static str, Vec<CellValue>),
     Range(&'static str, CellType, Bound<CellValue>, Bound<CellValue>),
     Prefix(&'static str, &'static str),
@@ -263,6 +264,7 @@ impl Tree {
     fn filter(&self) -> Filter {
         match self {
             Self::Eq(field, value) => eq(field, value.clone()),
+            Self::Neq(field, value) => neq(field, value.clone()),
             Self::In(field, values) => is_in(field, values.clone()),
             Self::Range(field, ty, lower, upper) => {
                 range_of(field, *ty, lower.clone(), upper.clone())
@@ -280,6 +282,9 @@ impl Tree {
     fn matches(&self, cells: &BTreeMap<&str, CellValue>) -> bool {
         match self {
             Self::Eq(field, value) => cells.get(field) == Some(value),
+            Self::Neq(field, value) => cells
+                .get(field)
+                .is_some_and(|cell| cell.cell_type() == value.cell_type() && cell != value),
             Self::In(field, values) => cells.get(field).is_some_and(|cell| values.contains(cell)),
             Self::Range(field, ty, lower, upper) => cells
                 .get(field)
@@ -303,6 +308,7 @@ impl Tree {
 fn leaf() -> impl Strategy<Value = Tree> {
     prop_oneof![
         (field(), small_value()).prop_map(|(field, value)| Tree::Eq(field, value)),
+        (field(), small_value()).prop_map(|(field, value)| Tree::Neq(field, value)),
         (field(), small_values_of_one_type(0..4))
             .prop_map(|(field, values)| Tree::In(field, values)),
         (field(), small_bounds_of_one_type())

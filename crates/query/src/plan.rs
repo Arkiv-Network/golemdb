@@ -2,9 +2,9 @@
 //! its depth included, before index or record reads and resolves its leaves to the
 //! index work they need. Pure; no storage access.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Bound};
 
-use golemdb_cells::{CellName, CellNameRef, CellValue};
+use golemdb_cells::{CellName, CellNameRef, CellType, CellValue, CellValueRef};
 use golemdb_index::{IndexTerm, RangeError, TermError, TermRange};
 
 use crate::{Bounds, ExistsType, Filter, InValues, QueryError, Result};
@@ -22,6 +22,12 @@ pub(crate) enum Plan {
     /// each: the union of their postings. `Range`, `Prefix` and `Exists`
     /// leaves.
     Scan(TermRange),
+    /// A scan of each range in turn, in the order given, as [`Plan::Scan`]
+    /// reads one: the union of every term's postings. The ranges are
+    /// ascending and disjoint, so the terms are read once each, in
+    /// ascending key order. A `Neq` leaf: the run of its value's type below
+    /// the value, then above it.
+    Scans(Vec<TermRange>),
     /// A leaf no record can match, an `In` with no value or a `Range` whose
     /// bounds admit none: nothing is read.
     Empty,
@@ -59,9 +65,9 @@ impl Plan {
     /// name or a value no attribute can hold, such as a `str` with `0x00`.
     /// A `Not` after an `And`'s first child is [`AndChild::Not`], against
     /// the running set; any other is [`Plan::Not`], against the live set.
-    /// A leaf that admits no value is [`Plan::Empty`]. `Eq` values, `In`
-    /// values, `Range` bounds and `Exists` types are of one indexable type
-    /// by construction.
+    /// A leaf that admits no value is [`Plan::Empty`]. `Eq` and `Neq`
+    /// values, `In` values, `Range` bounds and `Exists` types are of one
+    /// indexable type by construction.
     pub(crate) fn admit(filter: &Filter, max_depth: Option<u32>) -> Result<Self> {
         Admission { max_depth }.plan(filter, 0)
     }
@@ -80,6 +86,7 @@ impl Admission {
     fn plan(&self, filter: &Filter, depth: u32) -> Result<Plan> {
         match filter {
             Filter::Eq { field, value } => Ok(Plan::TermRead(term(field, value.as_cell())?)),
+            Filter::Neq { field, value } => Ok(Plan::Scans(around(field, value.as_cell())?)),
             Filter::In { field, values } => {
                 Ok(terms(field, values)?.map_or(Plan::Empty, Plan::TermReads))
             }
@@ -145,6 +152,7 @@ impl Admission {
         match filter {
             Filter::Not(child) => self.negated(child, depth).map(AndChild::Not),
             Filter::Eq { .. }
+            | Filter::Neq { .. }
             | Filter::In { .. }
             | Filter::Range { .. }
             | Filter::Prefix { .. }
@@ -176,19 +184,41 @@ impl Admission {
 }
 
 /// The terms of `field` between the bounds, in the run of their type, as
-/// [`TermRange::between`] builds them: a bad field name, or a bound no
-/// attribute can hold, fails as an `Eq` leaf's would. Two unbounded sides
-/// are the whole run. `None` when the bounds admit no value. The bounds are
-/// of one indexable type by construction, so a type with no term cannot occur
-/// here, and a type mismatch is a broken invariant, not the caller's error.
+/// [`between`] builds them. Two unbounded sides are the whole run. `None`
+/// when the bounds admit no value.
 fn range(field: &CellName, bounds: &Bounds) -> Result<Option<TermRange>> {
-    TermRange::between(
-        user_field(field)?,
+    between(
+        field,
         bounds.cell_type(),
         bounds.lower().map(CellValue::as_view),
         bounds.upper().map(CellValue::as_view),
     )
-    .map_err(|error| match error {
+}
+
+/// The terms of `field` in the run of `value`'s type but `value`'s own: the
+/// range below it, then the range above it, as [`between`] builds them. A
+/// record holds one cell per name, so these terms' postings are exactly the
+/// records holding `field` of that type with another value.
+fn around(field: &CellName, value: &CellValue) -> Result<Vec<TermRange>> {
+    let (ty, value) = (value.cell_type(), value.as_view());
+    let below = between(field, ty, Bound::Unbounded, Bound::Excluded(value))?;
+    let above = between(field, ty, Bound::Excluded(value), Bound::Unbounded)?;
+    Ok(below.into_iter().chain(above).collect())
+}
+
+/// The terms of `field` of type `ty` between `lower` and `upper`, as
+/// [`TermRange::between`] builds them: a bad field name, or a bound no
+/// attribute can hold, fails as an `Eq` leaf's would. `None` when the bounds
+/// admit no value. The leaves' values are of one indexable type by
+/// construction, so a type with no term cannot occur here, and a type
+/// mismatch is a broken invariant, not the caller's error.
+fn between(
+    field: &CellName,
+    ty: CellType,
+    lower: Bound<CellValueRef<'_>>,
+    upper: Bound<CellValueRef<'_>>,
+) -> Result<Option<TermRange>> {
+    TermRange::between(user_field(field)?, ty, lower, upper).map_err(|error| match error {
         RangeError::Term(source) => invalid_argument(field, source),
         error @ RangeError::TypeMismatch { .. } => QueryError::Internal(Box::new(error)),
     })
@@ -240,7 +270,7 @@ mod tests {
     use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
     use golemdb_cells::{
-        CellNameRef, CellType, NotNan64, Width,
+        CellNameRef, CellType, CellValueParseError, NotNan64, Width,
         marker::{Dec256, F64, I32, I64, I256, Str, U32, U64},
     };
 
@@ -269,6 +299,10 @@ mod tests {
                 Filter::Eq {
                     field: field.clone(),
                     value: EqValue::of(Bool, true),
+                },
+                Filter::Neq {
+                    field: field.clone(),
+                    value: EqValue::of(Bool, false),
                 },
                 Filter::In {
                     field: field.clone(),
@@ -512,6 +546,67 @@ mod tests {
                 "{field:?}"
             );
         }
+    }
+
+    /// Admission of a `Neq` on `field`. Raw, so tests can also pass names
+    /// the grammar rejects.
+    fn neq(field: &[u8], value: EqValue) -> Result<Plan> {
+        admit(&Filter::Neq {
+            field: CellNameRef::raw(field).into(),
+            value,
+        })
+    }
+
+    #[test]
+    fn a_neq_scans_its_run_below_then_above_its_value() {
+        fn side(lower: Bound<CellValueRef<'_>>, upper: Bound<CellValueRef<'_>>) -> TermRange {
+            TermRange::between(
+                CellNameRef::raw(b"f"),
+                CellType::Int(Width::W8),
+                lower,
+                upper,
+            )
+            .expect("valid range")
+            .expect("non-empty range")
+        }
+        // The least and the greatest value too: a side with no term in it
+        // is still scanned, and reads nothing.
+        for n in [i64::MIN, -1, 0, 5, i64::MAX] {
+            let value = EqValue::of(I64, n);
+            let view = value.as_cell().as_view();
+            assert_eq!(
+                neq(b"f", value.clone()).expect("valid Neq"),
+                Plan::Scans(vec![
+                    side(Unbounded, Excluded(view)),
+                    side(Excluded(view), Unbounded),
+                ]),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_neq_is_checked_as_an_eq_is() {
+        for field in [&b"1bad"[..], &[0xff]] {
+            assert!(
+                matches!(
+                    neq(field, EqValue::of(U32, 1)),
+                    Err(QueryError::InvalidArgument {
+                        source: TermError::InvalidName,
+                        ..
+                    })
+                ),
+                "{field:?}"
+            );
+        }
+        // No attribute holds a `str` with 0x00.
+        assert!(matches!(
+            neq(b"f", EqValue::of(Str, "a\0")),
+            Err(QueryError::InvalidArgument {
+                source: TermError::Value(CellValueParseError::NulInStrAttributeValue),
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::iter;
 
-use golemdb_index::{Bitmap, IndexTerm, Regions};
+use golemdb_index::{Bitmap, IndexTerm, Regions, TermRange};
 
 use crate::{
     QueryError, Result,
@@ -39,10 +39,12 @@ fn eval(source: &impl PostingSource, plan: Plan, within: Within<'_>) -> Result<B
     match plan {
         Plan::TermRead(term) => postings(source, &term, within),
         Plan::TermReads(terms) => union(terms.iter().map(|term| postings(source, term, within))),
-        Plan::Scan(range) => match within {
-            Within::Everywhere => union(source.scan(range)?),
-            Within::Regions(regions) => union(source.scan_within(range, regions)?),
-        },
+        Plan::Scan(range) => scan(source, range, within, Bitmap::default()),
+        Plan::Scans(ranges) => ranges
+            .into_iter()
+            .try_fold(Bitmap::default(), |set, range| {
+                scan(source, range, within, set)
+            }),
         Plan::Empty => Ok(Bitmap::default()),
         Plan::And { first, rest } => and(source, *first, rest, within),
         Plan::Or { first, rest } => union(
@@ -60,6 +62,20 @@ fn postings(source: &impl PostingSource, term: &IndexTerm, within: Within<'_>) -
         Within::Everywhere => source.postings(term)?,
         Within::Regions(regions) => source.postings_within(term, regions)?,
     })
+}
+
+/// `set` with the postings of every term in `range` added, term by term in
+/// ascending key order, confined as `within` says.
+fn scan(
+    source: &impl PostingSource,
+    range: TermRange,
+    within: Within<'_>,
+    set: Bitmap,
+) -> Result<Bitmap> {
+    match within {
+        Within::Everywhere => union_onto(set, source.scan(range)?),
+        Within::Regions(regions) => union_onto(set, source.scan_within(range, regions)?),
+    }
 }
 
 /// The match set of a standalone `Not`: every live user record, the
@@ -104,12 +120,24 @@ fn and(
 /// The union of `sets`, taken one after another in the order given: a
 /// leaf's postings as they are read, or an `Or`'s children as they are
 /// evaluated.
-fn union<E>(mut sets: impl Iterator<Item = std::result::Result<Bitmap, E>>) -> Result<Bitmap>
+fn union<E>(sets: impl Iterator<Item = std::result::Result<Bitmap, E>>) -> Result<Bitmap>
 where
     QueryError: From<E>,
 {
-    sets.try_fold(Bitmap::default(), |mut union, set| {
-        union |= set?;
+    union_onto(Bitmap::default(), sets)
+}
+
+/// [`union`], onto `set`: `set` with each of `sets` added in the order
+/// given.
+fn union_onto<E>(
+    set: Bitmap,
+    mut sets: impl Iterator<Item = std::result::Result<Bitmap, E>>,
+) -> Result<Bitmap>
+where
+    QueryError: From<E>,
+{
+    sets.try_fold(set, |mut union, next| {
+        union |= next?;
         Ok(union)
     })
 }
@@ -329,6 +357,14 @@ mod tests {
         Filter::Exists {
             field: name(field.as_bytes()),
             ty: ty.map(|ty| ExistsType::try_from(ty).expect("an indexable type")),
+        }
+    }
+
+    /// Through the runtime path: the value must be of an indexable type.
+    fn neq(field: &str, value: CellValue) -> Filter {
+        Filter::Neq {
+            field: name(field.as_bytes()),
+            value: EqValue::try_from(value).expect("a value of an indexable type"),
         }
     }
 
@@ -682,6 +718,69 @@ mod tests {
     }
 
     #[test]
+    fn neq_matches_the_other_values_of_its_type() {
+        // One cell per record under a name, as records hold them.
+        let source = FakeSource::default()
+            .with("n", CellValue::from_i32(i32::MIN), [1])
+            .with("n", CellValue::from_i32(0), [2, 40])
+            .with("n", CellValue::from_i32(1), [3])
+            .with("n", CellValue::from_i32(i32::MAX), [4, 1 << 40])
+            .with("n", CellValue::from_u32(0), [5])
+            .with("n", str("0"), [6])
+            .with("nn", CellValue::from_i32(1), [7])
+            .with("m", CellValue::from_i32(1), [8]);
+        let int = CellValue::from_i32;
+        for (filter, expected) in [
+            (neq("n", int(0)), &[1, 3, 4, 1 << 40][..]),
+            (neq("n", int(1)), &[1, 2, 4, 40, 1 << 40]),
+            // The least and the greatest value: one side holds no term.
+            (neq("n", int(i32::MIN)), &[2, 3, 4, 40, 1 << 40]),
+            (neq("n", int(i32::MAX)), &[1, 2, 3, 40]),
+            // A value no record holds: every value of its type.
+            (neq("n", int(7)), &[1, 2, 3, 4, 40, 1 << 40]),
+            // Its own type's run only: a cell of another type is absent.
+            (neq("n", CellValue::from_u32(0)), &[]),
+            (neq("n", CellValue::from_u32(1)), &[5]),
+            (neq("n", str("1")), &[6]),
+            (neq("o", int(0)), &[]),
+        ] {
+            assert_eq!(ids(&source, filter.clone()), expected, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn neq_reads_its_run_but_its_value_in_key_order() {
+        let inner = FakeSource::default()
+            .with("n", CellValue::from_i32(1), [1])
+            .with("n", CellValue::from_i32(-1), [2])
+            .with("n", CellValue::from_i32(0), [3])
+            .with("n", CellValue::from_u32(0), [4])
+            .with("nn", CellValue::from_i32(0), [5])
+            .with("m", CellValue::from_i32(0), [6]);
+        let source = RecordingSource::new(inner);
+        let term =
+            |n| IndexTerm::from_str_name("n", CellValue::from_i32(n).as_view()).expect("term");
+        for (value, expected_ids, expected_reads) in [
+            (0, &[1, 2][..], &[-1, 1][..]),
+            (-1, &[1, 3], &[0, 1]),
+            (1, &[2, 3], &[-1, 0]),
+            // A value no record holds: the whole run is read.
+            (7, &[1, 2, 3], &[-1, 0, 1]),
+        ] {
+            source.reads.borrow_mut().clear();
+            let matches =
+                evaluate(&source, &neq("n", CellValue::from_i32(value))).expect("filter evaluates");
+            assert_eq!(
+                matches.treemap().iter().collect::<Vec<_>>(),
+                expected_ids,
+                "{value}"
+            );
+            let expected_reads: Vec<_> = expected_reads.iter().copied().map(term).collect();
+            assert_eq!(*source.reads.borrow(), expected_reads, "{value}");
+        }
+    }
+
+    #[test]
     fn an_empty_leaf_matches_nothing_without_reading() {
         use Bound::{Excluded, Included};
         // FailingSource would surface as QueryError::Internal if it were consulted.
@@ -716,6 +815,11 @@ mod tests {
                 TermError::InvalidName,
             ),
             (not_utf8, name(&[0xff]), TermError::InvalidName),
+            (
+                neq("1bad", CellValue::from_i32(1)),
+                name(b"1bad"),
+                TermError::InvalidName,
+            ),
             (
                 is_in("1bad", [CellValue::from_i32(1)]),
                 name(b"1bad"),
@@ -762,6 +866,7 @@ mod tests {
     fn source_errors_propagate() {
         for filter in [
             eq("a", CellValue::from_i32(1)),
+            neq("a", CellValue::from_i32(1)),
             is_in("a", [CellValue::from_i32(1), CellValue::from_i32(2)]),
             range(
                 "a",
@@ -1188,6 +1293,12 @@ mod tests {
             &[at(0, 1)],
             &[None, Some(&[0, 5])],
         );
+        // A `Neq`, term by term, on both sides of its value.
+        check(
+            and([is("a", 1), neq("c", CellValue::from_u32(0))]),
+            &[at(0, 1)],
+            &[None, Some(&[0, 5])],
+        );
         // With no `And` above, nothing is confined.
         check(
             or([is("a", 1), not(is("b", 1))]),
@@ -1200,6 +1311,7 @@ mod tests {
     #[derive(Debug, Clone)]
     enum Tree {
         Eq(&'static str, u32),
+        Neq(&'static str, u32),
         In(&'static str, Vec<u32>),
         AtLeast(&'static str, u32),
         Exists(&'static str),
@@ -1212,6 +1324,7 @@ mod tests {
         fn filter(&self) -> Filter {
             match self {
                 Self::Eq(field, n) => is(field, *n),
+                Self::Neq(field, n) => neq(field, CellValue::from_u32(*n)),
                 Self::In(field, ns) => is_in(field, ns.iter().copied().map(CellValue::from_u32)),
                 Self::AtLeast(field, n) => range(
                     field,
@@ -1228,6 +1341,7 @@ mod tests {
         fn matches(&self, cells: &BTreeMap<&str, u32>) -> bool {
             match self {
                 Self::Eq(field, n) => cells.get(field) == Some(n),
+                Self::Neq(field, n) => cells.get(field).is_some_and(|value| value != n),
                 Self::In(field, ns) => cells.get(field).is_some_and(|value| ns.contains(value)),
                 Self::AtLeast(field, n) => cells.get(field).is_some_and(|value| value >= n),
                 Self::Exists(field) => cells.contains_key(field),
@@ -1246,6 +1360,7 @@ mod tests {
     fn tree() -> impl Strategy<Value = Tree> {
         let leaf = prop_oneof![
             (field(), 0..3u32).prop_map(|(field, n)| Tree::Eq(field, n)),
+            (field(), 0..3u32).prop_map(|(field, n)| Tree::Neq(field, n)),
             (field(), prop::collection::vec(0..3u32, 0..3))
                 .prop_map(|(field, ns)| Tree::In(field, ns)),
             (field(), 0..3u32).prop_map(|(field, n)| Tree::AtLeast(field, n)),
