@@ -665,9 +665,9 @@ persistence. The directory is local configuration and does not change genesis
 identity. `Genesis::immutable_data: None` disables immutable storage and creates no files.
 Close all database clones before reopening the same immutable directory.
 Startup recovers unpublished tails against durable commit metadata and deletes
-files of rows before the history floor.
+files of rows before each segment's floor.
 
-With pruning on, commits prune ranges and key bindings before the history floor,
+With pruning on, commits prune ranges and key bindings before each segment's floor,
 then delete the files of rows before it. Digests remain deferred.
 
 ## Current scope
