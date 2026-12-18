@@ -241,6 +241,7 @@ enum Fault {
     HeadRead,
     HeadWrite,
     Commit,
+    AfterCommit,
     Panic(usize),
 }
 #[derive(Clone)]
@@ -358,9 +359,50 @@ impl<W: WriteTransaction> WriteTransaction for ControlledWrite<W> {
         if matches!(self.fault, Fault::Commit) {
             return Err(injected());
         }
-        self.inner.commit()
+        self.inner.commit()?;
+        if matches!(self.fault, Fault::AfterCommit) {
+            return Err(injected());
+        }
+        Ok(())
     }
 }
+
+#[test]
+fn rewind_resolves_publication_errors_before_invalidating_handles() {
+    let db = MemoryStore::new();
+    genesis(&db, &Keccak256Hasher);
+    let mut tx = db.begin_write().unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
+    tx.commit().unwrap();
+    let controlled = Controlled::new(db.clone());
+    let mut branches = Branches::new(controlled.clone(), Keccak256Hasher, None, None).unwrap();
+    let target = branches.commit(stage(&branches, "original")).unwrap();
+    let expected = snapshot(&db);
+    branches.commit(stage(&branches, "discarded")).unwrap();
+    let before = snapshot(&db);
+    let open = branches.begin().unwrap();
+
+    for fault in [Fault::HeadWrite, Fault::Commit] {
+        *controlled.fault.lock().unwrap() = fault;
+        assert!(matches!(
+            branches.rewind(target),
+            Err(BranchError::Storage(_))
+        ));
+        assert_eq!(snapshot(&db), before);
+        branches.branch_info(open).unwrap();
+    }
+    *controlled.fault.lock().unwrap() = Fault::AfterCommit;
+    assert_eq!(branches.rewind(target).unwrap(), target);
+    assert_eq!(snapshot(&db), expected);
+    // At the original height even the branch's origin number matches again.
+    *controlled.fault.lock().unwrap() = Fault::None;
+    branches.commit(stage(&branches, "replacement")).unwrap();
+    assert!(matches!(
+        branches.branch_info(open),
+        Err(BranchError::HandleInvalid)
+    ));
+}
+
 fn failure_recovery(db: impl Store + Clone + 'static) {
     genesis(&db, &Keccak256Hasher);
     let init = Branches::new(db.clone(), Keccak256Hasher, None, None).unwrap();

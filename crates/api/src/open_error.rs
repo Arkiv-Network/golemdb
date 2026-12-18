@@ -79,6 +79,7 @@ impl From<PruningError> for OpenError {
             PruningError::InvalidHistoryMetadata(reason) => Self::CorruptState(reason),
             error @ (PruningError::CommitInFuture { .. }
             | PruningError::CommitOutsideHistory { .. }
+            | PruningError::RewindPruned { .. }
             | PruningError::History(_)
             | PruningError::Storage(_)
             | PruningError::UnversionedTable(_)) => Self::internal(error),
@@ -145,6 +146,7 @@ impl From<BranchError> for OpenError {
             | BranchError::MissingRoots(_)
             | BranchError::InvalidRoots(_)
             | BranchError::InvalidRootsKey(_)
+            | BranchError::RewindUnavailable(_)
             | BranchError::CommitNotNewer { .. }
             | BranchError::HeadExists
             | BranchError::BranchNumberExhausted

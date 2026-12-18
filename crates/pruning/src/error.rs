@@ -11,6 +11,8 @@ pub enum PruningError {
         earliest: u64,
         head: u64,
     },
+    #[error("cannot rewind to pruned commit {requested}, earliest retained state is {earliest}")]
+    RewindPruned { requested: u64, earliest: u64 },
     #[error("invalid history pruning metadata: {0}")]
     InvalidHistoryMetadata(&'static str),
     #[error(transparent)]
