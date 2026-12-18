@@ -66,14 +66,19 @@ fn append<S: Store>(branches: &Branches<S, Keccak256Hasher>, id: BranchId, n: u8
 }
 fn snapshot(db: &impl Store) -> Vec<Vec<golemdb_storage::Entry>> {
     let tx = db.begin_read().unwrap();
-    [metadata::KEYS, metadata::COMMIT_RANGES, Table("Superblock")]
-        .map(|table| {
-            scan_prefix(&tx, table, vec![])
-                .unwrap()
-                .collect::<golemdb_storage::Result<Vec<_>>>()
-                .unwrap()
-        })
-        .into()
+    [
+        metadata::KEYS,
+        metadata::COMMIT_RANGES,
+        metadata::FLOORS,
+        Table("Superblock"),
+    ]
+    .map(|table| {
+        scan_prefix(&tx, table, vec![])
+            .unwrap()
+            .collect::<golemdb_storage::Result<Vec<_>>>()
+            .unwrap()
+    })
+    .into()
 }
 
 // Synthetic metadata covers enormous ordinals and corruption without allocating

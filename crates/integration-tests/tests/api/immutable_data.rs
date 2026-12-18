@@ -579,9 +579,8 @@ fn reads_before_the_pruning_window_are_refused() {
 }
 
 #[test]
-fn publication_prunes_rows_before_the_history_floor() {
+fn publication_prunes_rows_before_the_segment_floor() {
     use golemdb_immutable_data::metadata;
-    use golemdb_pruning::{MAX_WAIT_COMMITS, Pruner};
 
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new();
@@ -589,9 +588,7 @@ fn publication_prunes_rows_before_the_history_floor() {
         .with_immutable_data_directory(dir.path())
         .with_pruning(PruningConfig::new(1));
     let db = Database::from_store(store.clone(), &config).unwrap();
-    // Every commit adds history, so the history sweep moves the floor once the
-    // oldest due row has waited MAX_WAIT_COMMITS commits.
-    let head = MAX_WAIT_COMMITS + 3;
+    let head = 9;
     for n in 1..=head {
         let id = db.begin().unwrap();
         db.immutable_data_append(id, "events", Some(key(n as u8)), row(n as u8))
@@ -599,8 +596,9 @@ fn publication_prunes_rows_before_the_history_floor() {
         db.commit(id).unwrap();
     }
     let tx = store.begin_read().unwrap();
-    let floor = Pruner::history_floor(&tx, head).unwrap();
-    assert!(floor > 2, "{floor}");
+    // A window of 1 keeps the head and the commit before it.
+    let floor = metadata::floor(&tx, 0, head).unwrap();
+    assert_eq!(floor, head - 1);
     // Commit n appended row n - 1. The last range before the floor stays.
     assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
     assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);
@@ -637,4 +635,77 @@ fn publication_prunes_rows_before_the_history_floor() {
             .unwrap(),
         head as u8,
     );
+}
+
+#[test]
+fn segments_are_pruned_by_their_own_retention() {
+    use golemdb_immutable_data::metadata;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new();
+    let config = OpenConfig::new(genesis(HashAlgorithm::Keccak256))
+        .with_immutable_data_directory(dir.path())
+        .with_pruning(
+            PruningConfig::new(1).with_segment_retention("events", SegmentRetention::All),
+        );
+    let db = Database::from_store(store.clone(), &config).unwrap();
+    let receipt = |n: u8| ImmutableDataRow::new(vec![CellValue::from_bytes(&[n])]);
+    for n in 1..=9 {
+        let id = db.begin().unwrap();
+        db.immutable_data_append(id, "events", Some(key(n)), row(n))
+            .unwrap();
+        db.immutable_data_append(id, "receipts", None, receipt(n))
+            .unwrap();
+        db.commit(id).unwrap();
+    }
+    let tx = store.begin_read().unwrap();
+    assert_eq!(metadata::floor(&tx, 0, 9).unwrap(), 0);
+    // Receipts follow the default window of 1.
+    assert_eq!(metadata::floor(&tx, 1, 9).unwrap(), 8);
+    drop(tx);
+    assert!(!dir.path().join("segment-receipts-0-2.jar").exists());
+    assert!(matches!(
+        db.immutable_data_get("receipts", ordinal(0), &all()),
+        Err(ApiError::Pruned)
+    ));
+    assert_eq!(
+        db.immutable_data_get("receipts", ordinal(8), &all())
+            .unwrap(),
+        receipt(9)
+    );
+    assert!(dir.path().join("segment-events-0-2.jar").exists());
+    assert_row(
+        db.immutable_data_get("events", ordinal(0), &all()).unwrap(),
+        1,
+    );
+    assert_row(
+        db.immutable_data_get("events", ImmutableDataAddress::Key(key(1)), &all())
+            .unwrap(),
+        1,
+    );
+}
+
+#[test]
+fn segment_retention_must_name_a_segment_and_cover_min_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut genesis = genesis(HashAlgorithm::Keccak256);
+    genesis.min_retention = 4;
+    for (pruning, message) in [
+        (
+            PruningConfig::new(4).with_segment_retention("unknown", SegmentRetention::All),
+            "undeclared immutable segment unknown",
+        ),
+        (
+            PruningConfig::new(4).with_segment_retention("events", SegmentRetention::Window(3)),
+            "segment events window 3 is below",
+        ),
+    ] {
+        let config = OpenConfig::new(genesis.clone())
+            .with_immutable_data_directory(dir.path())
+            .with_pruning(pruning);
+        assert!(matches!(
+            Database::from_store(MemoryStore::new(), &config),
+            Err(OpenError::InvalidConfig(error)) if error.contains(message)
+        ));
+    }
 }

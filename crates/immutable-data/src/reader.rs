@@ -12,8 +12,8 @@ use std::{ops::RangeInclusive, sync::Arc};
 /// directory owned until the last writer/reader is dropped. Rows of commits
 /// before the caller's `earliest` are pruned: reads of them return `Pruned`, and
 /// a key bound to one returns `NotFound`. `earliest` must be at least the
-/// snapshot's history floor; older snapshots may also get `Pruned` for rows
-/// before the floor.
+/// segment's floor in the snapshot; older snapshots may also get `Pruned` for
+/// rows before the floor.
 #[derive(Clone)]
 pub struct ImmutableDataReader {
     pub(crate) catalogue: Arc<Catalogue>,
@@ -22,6 +22,12 @@ pub struct ImmutableDataReader {
 impl ImmutableDataReader {
     pub fn schema(&self, segment: &str) -> StorageResult<&ImmutableDataSchema> {
         Ok(&self.catalogue.segment(segment)?.schema)
+    }
+
+    /// Segment `segment`'s floor in `tx`, whose head is `head`: rows of commits
+    /// before it may be pruned.
+    pub fn floor(&self, tx: &impl ReadTransaction, segment: &str, head: u64) -> StorageResult<u64> {
+        metadata::floor(tx, self.catalogue.segment(segment)?.id, head)
     }
 
     /// Read a row visible in `tx`, whose published commit ends `visible_commits`.

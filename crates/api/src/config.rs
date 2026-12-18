@@ -6,7 +6,7 @@ use golemdb_immutable_data::ImmutableDataConfig;
 use golemdb_index::IndexKey;
 use golemdb_merkle::HashAlgorithm;
 use golemdb_metering::{HostMeteringSchema, PricingConfig};
-use golemdb_pruning::PruningConfig;
+use golemdb_pruning::{PruningConfig, SegmentRetention};
 use golemdb_record::RecordLimits;
 use serde::{Deserialize, Serialize};
 
@@ -162,14 +162,33 @@ impl OpenConfig {
     }
 
     pub(crate) fn validate_pruning(&self) -> OpenResult<()> {
-        if let Some(pruning) = self.pruning
-            && pruning.window() < self.genesis.min_retention
-        {
+        let Some(pruning) = &self.pruning else {
+            return Ok(());
+        };
+        if pruning.window() < self.genesis.min_retention {
             return Err(OpenError::InvalidConfig(format!(
                 "pruning window {} is below genesis min_retention {}",
                 pruning.window(),
                 self.genesis.min_retention
             )));
+        }
+        for (name, retention) in pruning.segment_retentions() {
+            let declared = (self.genesis.immutable_data.iter())
+                .flat_map(|data| &data.segments)
+                .any(|segment| segment.name == name);
+            if !declared {
+                return Err(OpenError::InvalidConfig(format!(
+                    "pruning names undeclared immutable segment {name}"
+                )));
+            }
+            if let SegmentRetention::Window(window) = retention
+                && window < self.genesis.min_retention
+            {
+                return Err(OpenError::InvalidConfig(format!(
+                    "segment {name} window {window} is below genesis min_retention {}",
+                    self.genesis.min_retention
+                )));
+            }
         }
         Ok(())
     }
@@ -190,7 +209,7 @@ impl OpenConfig {
     }
 
     /// Prune inside every commit with `pruning`.
-    pub const fn with_pruning(mut self, pruning: PruningConfig) -> Self {
+    pub fn with_pruning(mut self, pruning: PruningConfig) -> Self {
         self.pruning = Some(pruning);
         self
     }
