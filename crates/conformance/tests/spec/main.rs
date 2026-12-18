@@ -1,8 +1,9 @@
-//! Spec conformance: one module per section of golem-db's `docs/golemdb-api.md`.
+//! Spec conformance: one module per section of golem-db's `docs/golemdb-api.md`,
+//! grouped in a directory per chapter where a chapter has several.
 //! Each test quotes the statement it checks.
 
-mod create;
-mod delete;
-mod get;
-mod patch;
+mod api_shape;
+mod data_model;
+mod errors;
 mod receipts;
+mod records;
