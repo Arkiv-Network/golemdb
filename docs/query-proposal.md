@@ -372,8 +372,8 @@ A first cut (MVP): `Eq`, `In`, `Range`, `And`, materialization, `limit` / `offse
 
 1. **The tree replaces the ordered DNF** assumed by the API spec and D01 (which recommends "flat
    DNF only"), for the reasons in [Why a tree](#why-a-tree).
-2. **Standalone `Not`:** implemented over the `#is_live` term; P08 to record that the capability is kept.
-   Arkiv's `!=` is `Neq` (decided 2026-12-18), so only `!` needs it.
+2. **Standalone `Not`:** implemented over the `#is_live` term, and kept: P08 decided 2026-12-18.
+   Arkiv's `!=` is `Neq`, so only `!` needs it.
 3. **The cap values,** and the code ceilings ([Caps](#caps)).
 4. **The cursor contract** (D11), before paging by cursor.
 
