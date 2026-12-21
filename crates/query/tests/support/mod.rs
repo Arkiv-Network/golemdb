@@ -114,6 +114,15 @@ pub fn eq(field: &str, value: CellValue) -> Filter {
     }
 }
 
+/// Raw, so tests can also build names the grammar rejects. Through the
+/// runtime path: the value must be of an indexable type.
+pub fn neq(field: &str, value: CellValue) -> Filter {
+    Filter::Neq {
+        field: CellNameRef::raw(field.as_bytes()).into(),
+        value: EqValue::try_from(value).expect("a value of an indexable type"),
+    }
+}
+
 fn f32_value(value: f32) -> CellValue {
     CellValue::from_f32(value).expect("not NaN")
 }
@@ -281,6 +290,12 @@ pub fn indexable_type() -> impl Strategy<Value = CellType> {
 /// One value of each type [`small_value`] picks from: every indexable type.
 pub fn value_of_each_type() -> Vec<CellValue> {
     (0..TYPES).map(|ty| typed_value(ty, 1)).collect()
+}
+
+/// Another value of each type, in [`value_of_each_type`]'s order: each one
+/// differs from that function's value of its type.
+pub fn other_value_of_each_type() -> Vec<CellValue> {
+    (0..TYPES).map(|ty| typed_value(ty, -1)).collect()
 }
 
 /// `len` values of one random type, from [`small_value`]'s domain, so
