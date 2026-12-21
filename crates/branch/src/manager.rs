@@ -184,9 +184,10 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
         read_head(&self.inner.store.begin_read()?)
     }
 
-    /// Restore retained cell and index state without sealing a successor. Requires exclusive
+    /// Restore retained state and immutable rows without sealing a successor. Requires exclusive
     /// ownership of the manager and publication rights over its store. Drop
     /// independent managers over the same store before calling this method.
+    /// The caller must also exclude independent immutable readers during rewind.
     /// A successful move invalidates all open and sealed branch IDs.
     pub fn rewind(&mut self, to: CommitId) -> Result<CommitId> {
         let inner = Arc::get_mut(&mut self.inner).ok_or(BranchError::RewindUnavailable(
@@ -196,11 +197,35 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
             .branches
             .get_mut()
             .map_err(|_| BranchError::Poisoned("registry"))?;
-        let outcome =
-            crate::rewind::publish(&inner.store, &inner.hasher, inner.pruner.as_ref(), to);
+        let immutable = inner
+            .immutable_writer
+            .as_mut()
+            .map(|writer| {
+                writer
+                    .get_mut()
+                    .map_err(|_| BranchError::Poisoned("immutable writer"))
+            })
+            .transpose()?;
+        if immutable
+            .as_ref()
+            .is_some_and(|writer| writer.recovery_required)
+        {
+            // Includes an earlier unwind whose publication outcome is unknown.
+            branches.clear();
+        }
+        let outcome = crate::rewind::publish(
+            &inner.store,
+            &inner.hasher,
+            inner.pruner.as_ref(),
+            immutable,
+            to,
+        );
         // An unresolved commit may have moved the head. Old handles cannot
         // safely be used again, even if a replacement reaches their height.
-        if matches!(outcome, Ok(true) | Err(BranchError::RecoveryRequired)) {
+        if matches!(
+            outcome,
+            Ok(true) | Err(BranchError::RecoveryRequired | BranchError::RewindRecovery { .. })
+        ) {
             branches.clear();
         }
         outcome.map(|_| to)

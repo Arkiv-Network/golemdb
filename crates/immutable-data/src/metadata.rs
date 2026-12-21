@@ -207,6 +207,92 @@ pub fn end_ordinal_at(tx: &impl ReadTransaction, segment: u32, commit: u64) -> S
     Ok(last_range_at(tx, segment, commit)?.map_or(0, |(_, range)| range.end))
 }
 
+/// Discard a segment's metadata after `commit`, in the caller's publication
+/// transaction. Return the exclusive end to truncate to after publication,
+/// or `None` if no rows were discarded.
+/// Removed bindings are not restored to older rows: key uniqueness is the
+/// host's responsibility, and rebinding deliberately keeps no history.
+pub(crate) fn rewind(
+    tx: &mut impl WriteTransaction,
+    segment: u32,
+    commit: u64,
+) -> StorageResult<Option<u64>> {
+    let end = end_ordinal_at(tx, segment, commit)?;
+    let start = reverse(segment, end);
+    loop {
+        // Release the cursor before editing either direction of the binding.
+        let mut bindings = Vec::new();
+        let mut cursor = tx.cursor(KEYS, &start)?;
+        while bindings.len() < 256 {
+            let Some((key, value)) = cursor.next()? else {
+                break;
+            };
+            if !key.starts_with(&start[..1 + SEGMENT_ID_LEN]) {
+                break;
+            }
+            if key.len() != start.len() {
+                return Err(Error::Corrupt("invalid reverse binding key"));
+            }
+            let ordinal = u64::from_be_bytes(
+                key[1 + SEGMENT_ID_LEN..]
+                    .try_into()
+                    .expect("checked length"),
+            );
+            let bound = ImmutableDataKey(
+                value
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("invalid reverse binding"))?,
+            );
+            if ordinal_for_key(tx, segment, bound)? != Some(ordinal) {
+                return Err(Error::Corrupt("reverse binding has no matching key"));
+            }
+            bindings.push((key, bound));
+        }
+        drop(cursor);
+        if bindings.is_empty() {
+            break;
+        }
+        for (key, bound) in bindings {
+            tx.delete(KEYS, &key)?;
+            tx.delete(KEYS, &forward(segment, bound))?;
+        }
+    }
+
+    // The coordinator validates commit < head before staging a rewind.
+    let start = range_key(segment, commit + 1);
+    let mut next_ordinal = end;
+    loop {
+        let mut keys = Vec::new();
+        let mut cursor = tx.cursor(COMMIT_RANGES, &start)?;
+        while keys.len() < 256 {
+            let Some((key, value)) = cursor.next()? else {
+                break;
+            };
+            if !key.starts_with(&segment.to_be_bytes()) {
+                break;
+            }
+            if key.len() != COMMIT_RANGE_KEY_LEN {
+                return Err(Error::Corrupt("invalid commit range key"));
+            }
+            // Commits can be sparse, but ordinals must be contiguous across
+            // the cut and across batches. A gap could discard retained rows.
+            let range = decode_range(&value)?;
+            if range.start != next_ordinal {
+                return Err(Error::Corrupt("noncontiguous published ranges"));
+            }
+            next_ordinal = range.end;
+            keys.push(key);
+        }
+        drop(cursor);
+        if keys.is_empty() {
+            return Ok((next_ordinal != end).then_some(end));
+        }
+        for key in keys {
+            tx.delete(COMMIT_RANGES, &key)?;
+        }
+    }
+}
+
 /// Latest nonempty batch at/before the supplied publication snapshot. Its
 /// commit identifies the newest file span a committed reader may inspect.
 pub(crate) fn last_range_at(
@@ -336,6 +422,58 @@ mod tests {
     use super::*;
     use golemdb_storage::{MemoryStore, Store};
     use proptest::prelude::*;
+
+    #[test]
+    fn rewind_rejects_a_gap_at_the_truncation_boundary() {
+        let store = MemoryStore::new();
+        let mut tx = store.begin_write().unwrap();
+        record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+        // A missing range for commit 2 would incorrectly cut the file at 1.
+        record_commit_range(&mut tx, 0, 3, 2..3).unwrap();
+        assert!(matches!(
+            rewind(&mut tx, 0, 2),
+            Err(Error::Corrupt("noncontiguous published ranges"))
+        ));
+    }
+
+    #[test]
+    fn rewind_batches_validate_bindings_and_abort_together() {
+        let store = MemoryStore::new();
+        let binding = |n: u64| {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&n.to_be_bytes());
+            ImmutableDataKey(key)
+        };
+        let mut tx = store.begin_write().unwrap();
+        for n in 0..600 {
+            record_commit_range(&mut tx, 1, n + 1, n..n + 1).unwrap();
+            bind_key(&mut tx, 1, binding(n), n).unwrap();
+        }
+        record_commit_range(&mut tx, 2, 700, 0..1).unwrap();
+        bind_key(&mut tx, 2, binding(0), 0).unwrap();
+        // Force an error after at least one full binding batch was removed.
+        tx.delete(KEYS, &forward(1, binding(599))).unwrap();
+        tx.commit().unwrap();
+        let mut tx = store.begin_write().unwrap();
+        assert!(matches!(rewind(&mut tx, 1, 1), Err(Error::Corrupt(_))));
+        tx.abort();
+        let mut tx = store.begin_write().unwrap();
+        assert_eq!(ordinal_for_key(&tx, 1, binding(1)).unwrap(), Some(1));
+        assert_eq!(commit_range(&tx, 1, 600).unwrap(), Some(599..600));
+        tx.put(KEYS, &forward(1, binding(599)), &599u64.to_be_bytes())
+            .unwrap();
+        assert_eq!(rewind(&mut tx, 1, 1).unwrap(), Some(1));
+        assert_eq!(rewind(&mut tx, 1, 1).unwrap(), None);
+        assert_eq!(end_ordinal_at(&tx, 1, 600).unwrap(), 1);
+        assert_eq!(ordinal_for_key(&tx, 1, binding(0)).unwrap(), Some(0));
+        assert_eq!(ordinal_for_key(&tx, 2, binding(0)).unwrap(), Some(0));
+        assert_eq!(commit_range(&tx, 2, 700).unwrap(), Some(0..1));
+        for n in 1..600 {
+            assert_eq!(key_for_ordinal(&tx, 1, n).unwrap(), None);
+            assert_eq!(ordinal_for_key(&tx, 1, binding(n)).unwrap(), None);
+            assert_eq!(commit_range(&tx, 1, n + 1).unwrap(), None);
+        }
+    }
 
     proptest! {
         #[test]

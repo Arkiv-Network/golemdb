@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex, MutexGuard, RwLock},
 };
 
@@ -39,6 +40,7 @@ pub(crate) struct Catalogue {
     pub config: ImmutableDataConfig,
     pub segments: Vec<Segment>,
     names: BTreeMap<String, usize>,
+    pub recovery_required: AtomicBool,
 }
 impl Catalogue {
     pub(crate) fn segment(&self, name: &str) -> StorageResult<&Segment> {
@@ -86,6 +88,7 @@ impl ImmutableDataStorage {
                 config,
                 segments,
                 names,
+                recovery_required: AtomicBool::new(false),
             }),
             reader: backend.reader(),
             backend: Mutex::new(backend),
@@ -105,8 +108,44 @@ impl ImmutableDataStorage {
         Ok(&self.catalogue.segment(segment)?.schema)
     }
 
+    /// Earliest commit still covered by every segment, including when
+    /// pruning was disabled or a window was widened after an earlier sweep.
+    pub fn rewind_floor(&self, tx: &impl ReadTransaction, head: u64) -> StorageResult<u64> {
+        let mut floor = 0;
+        for segment in &self.catalogue.segments {
+            floor = floor.max(metadata::floor(tx, segment.id, head)?);
+        }
+        Ok(floor)
+    }
+
     pub fn config(&self) -> &ImmutableDataConfig {
         &self.catalogue.config
+    }
+
+    /// Stage range and binding removal for every declared segment. The caller
+    /// must validate `commit < head`. After a successful commit, truncate each
+    /// returned segment to its exclusive end and sync before resuming use.
+    pub fn rewind_metadata(
+        &self,
+        tx: &mut impl WriteTransaction,
+        commit: u64,
+    ) -> StorageResult<Vec<(String, u64)>> {
+        let mut truncations = Vec::new();
+        for segment in &self.catalogue.segments {
+            if let Some(end) = metadata::rewind(tx, segment.id, commit)? {
+                truncations.push((segment.schema.name().to_owned(), end));
+            }
+        }
+        Ok(truncations)
+    }
+
+    /// Block new committed reads while a destructive publication is unresolved.
+    /// The caller excludes ongoing reads and publishers. Clear only when files
+    /// agree with durable metadata; successful `recover` also clears this flag.
+    pub fn set_recovery_required(&self, required: bool) {
+        self.catalogue
+            .recovery_required
+            .store(required, Ordering::Release);
     }
 
     /// Restore physical tails to the supplied durable publication snapshot.
@@ -140,7 +179,9 @@ impl ImmutableDataStorage {
         for (segment, ranges) in self.catalogue.segments.iter().zip(&ranges) {
             backend.recover(segment, ranges)?;
         }
-        backend.sync()
+        backend.sync()?;
+        self.set_recovery_required(false);
+        Ok(())
     }
 
     /// Delete each segment's files wholly before its floor in the published

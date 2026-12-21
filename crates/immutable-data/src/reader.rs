@@ -4,7 +4,10 @@ use crate::{
     storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{
+    ops::RangeInclusive,
+    sync::{Arc, atomic::Ordering},
+};
 
 /// Committed reads independent of the append writer. Supply one published KV
 /// snapshot and its commit number for each call; this crate never reads head.
@@ -20,6 +23,12 @@ pub struct ImmutableDataReader {
     pub(crate) backend: Reader,
 }
 impl ImmutableDataReader {
+    fn ensure_readable(&self) -> StorageResult<()> {
+        if self.catalogue.recovery_required.load(Ordering::Acquire) {
+            return Err(Error::RecoveryRequired);
+        }
+        Ok(())
+    }
     pub fn schema(&self, segment: &str) -> StorageResult<&ImmutableDataSchema> {
         Ok(&self.catalogue.segment(segment)?.schema)
     }
@@ -41,6 +50,7 @@ impl ImmutableDataReader {
         address: ImmutableDataAddress,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<ImmutableDataRow> {
+        self.ensure_readable()?;
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
         let latest_batch = metadata::last_range_at(tx, segment.id, *visible_commits.end())?;
@@ -108,6 +118,7 @@ impl ImmutableDataReader {
         commit: u64,
         options: &ImmutableDataReadOptions,
     ) -> StorageResult<Vec<ImmutableDataRow>> {
+        self.ensure_readable()?;
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
         if commit > *visible_commits.end() {

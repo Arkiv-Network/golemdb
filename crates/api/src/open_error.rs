@@ -99,6 +99,7 @@ impl From<ImmutableDataStorageError> for OpenError {
             | ImmutableDataStorageError::Io(_)
             | ImmutableDataStorageError::NippyJar(_)
             | ImmutableDataStorageError::Invalid(_)
+            | ImmutableDataStorageError::RecoveryRequired
             | ImmutableDataStorageError::AlreadyExists
             | ImmutableDataStorageError::NotFound
             | ImmutableDataStorageError::Pruned
@@ -156,6 +157,7 @@ impl From<BranchError> for OpenError {
             | BranchError::Value(_)
             | BranchError::NoFrameToRollback
             | BranchError::RecoveryRequired
+            | BranchError::RewindRecovery { .. }
             | BranchError::PublicationRecovery { .. }) => Self::internal(error),
         }
     }
