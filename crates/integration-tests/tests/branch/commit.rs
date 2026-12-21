@@ -14,18 +14,16 @@ use std::{
 };
 
 const SUPERBLOCK: Table = Table("Superblock");
-const TABLES: [Table; 10] = [
-    tables::CELL_HISTORY,
-    tables::CELL_CHANGE_SET,
-    golemdb_index::tables::INDEX_HISTORY,
-    golemdb_index::tables::INDEX_CHANGE_SET,
+const TABLES: [Table; 4] = [
     tables::CELL,
-    tables::CELL_TRIE.table(),
+    tables::LOG,
     golemdb_index::tables::INDEX,
-    golemdb_index::tables::INDEX_TRIE.table(),
     SUPERBLOCK,
-    Table("Roots"),
 ];
+/// The value of a live `Cell` row, without its chain node.
+fn live(row: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    row.map(|row| golemdb_cells::row::value(&row).unwrap().to_vec())
+}
 fn key(name: &[u8]) -> CellKey {
     CellKey::new(64, CellNameRef::raw(name))
 }
@@ -173,23 +171,48 @@ fn lifecycle(db: impl Store + Clone, hash: impl HashProvider + Copy) {
         golemdb_branch::CommitId::new(2)
     );
     let tx = db.begin_read().unwrap();
-    assert_eq!(tx.get(tables::CELL, &key(b"name").encode()).unwrap(), None);
+    assert_eq!(
+        live(tx.get(tables::CELL, &key(b"name").encode()).unwrap()),
+        None
+    );
     assert_eq!(Index::new(&hash).bitmap(&tx, &term).unwrap(), None);
     let root_key = CellKey::new(2, CellNameRef::raw(&1u64.to_be_bytes()));
     let root_value =
-        CellValue::parse(tx.get(tables::CELL, &root_key.encode()).unwrap().unwrap()).unwrap();
+        CellValue::parse(live(tx.get(tables::CELL, &root_key.encode()).unwrap()).unwrap()).unwrap();
     assert_eq!(
         root_value.value(),
         [sealed.state_root, sealed.index_root].concat()
     );
     assert_eq!(root_value.cell_type(), CellType::Bytes);
-    for (table, rows) in [
-        (tables::CELL_HISTORY, 3), // user cell plus two lag-one root cells
-        (golemdb_index::tables::INDEX_HISTORY, 1),
-        (tables::CELL_CHANGE_SET, 4),
-        (golemdb_index::tables::INDEX_CHANGE_SET, 2),
-    ] {
-        assert_eq!(scan_prefix(&tx, table, vec![]).unwrap().count(), rows);
+    // Creations log nothing; deleting the user cell and its container logs
+    // one change row each, holding its pre-image. The cell's live row goes
+    // for a grave after every live cell, the container's for one after every
+    // live row of `Index`.
+    let name = key(b"name").encode();
+    assert_eq!(tx.get(tables::CELL, &name).unwrap(), None);
+    let grave = tx
+        .get(tables::CELL, &golemdb_cells::grave_key(&name))
+        .unwrap();
+    assert!(grave.is_some());
+    let container = golemdb_index::IndexKey {
+        term: term.clone(),
+        container_id: golemdb_index::ContainerId::split(64).0,
+    };
+    let containers: Vec<_> = scan_prefix(&tx, golemdb_index::tables::INDEX, vec![])
+        .unwrap()
+        .map(|row| row.unwrap().0)
+        .collect();
+    assert_eq!(containers, [golemdb_index::grave_key(&container.encode())]);
+    use tables::kind::*;
+    for kind in [CELL_CHANGE, INDEX_CHANGE] {
+        let log = scan_prefix(&tx, tables::LOG, vec![])
+            .unwrap()
+            .map(Result::unwrap);
+        let of_kind = |key: &[u8]| golemdb_storage::split_log_key(key).unwrap().1 == kind;
+        let rows: Vec<_> = log.filter(|(key, _)| of_kind(key)).collect();
+        assert_eq!(rows.len(), 1);
+        let (_, preimage) = golemdb_history::parse_change(2, &rows[0].1).unwrap();
+        assert!(!preimage.is_empty());
     }
     assert_eq!(
         golemdb_cells::CellReader::at(&tx, 1)
@@ -382,10 +405,8 @@ fn failure_recovery(db: impl Store + Clone + 'static) {
         Fault::HeadRead,
         Fault::Write(1),
         Fault::Write(3),
-        Fault::Table(tables::CELL_HISTORY),
-        Fault::Table(tables::CELL_CHANGE_SET),
-        Fault::Table(golemdb_index::tables::INDEX_HISTORY),
-        Fault::Table(golemdb_index::tables::INDEX_CHANGE_SET),
+        Fault::Table(golemdb_index::tables::INDEX),
+        Fault::Table(tables::LOG),
         Fault::HeadWrite,
         Fault::Commit,
         Fault::Panic(3),
@@ -413,9 +434,12 @@ fn failure_recovery(db: impl Store + Clone + 'static) {
         golemdb_branch::CommitId::new(2)
     );
     let tx = db.begin_read().unwrap();
-    assert_eq!(tx.get(tables::CELL, &key(b"name").encode()).unwrap(), None);
     assert_eq!(
-        tx.get(tables::CELL, &key(b"other").encode()).unwrap(),
+        live(tx.get(tables::CELL, &key(b"name").encode()).unwrap()),
+        None
+    );
+    assert_eq!(
+        live(tx.get(tables::CELL, &key(b"other").encode()).unwrap()),
         Some(value("replacement").into_bytes())
     );
 }
@@ -469,7 +493,7 @@ fn race(db: impl Store + Clone + Send + Sync + 'static) {
     // Exactly the winner's cell changes appear in storage.
     for change in &winner.cells.changed_cells {
         assert_eq!(
-            tx.get(tables::CELL, &change.key.encode()).unwrap(),
+            live(tx.get(tables::CELL, &change.key.encode()).unwrap()),
             change.after.as_ref().map(|v| v.encoded_bytes().to_vec())
         );
     }
@@ -548,4 +572,113 @@ fn mdbx_key_limit_during_implicit_seal_leaves_branch_open() {
     assert_eq!(snapshot(&db), before);
     assert!(!branches.branch_info(branch).unwrap().sealed);
     branches.discard(branch).unwrap();
+}
+
+/// With pruning, a fault at every single mutation of a commit that rolls trie
+/// rows, drops a commit's trie rows and drops change rows and cell and
+/// container graves leaves storage (with the floors) unchanged, and the
+/// retry succeeds.
+fn pruned_fault_sweep<S: Store + Clone + 'static>(db: S) {
+    genesis(&db, &Keccak256Hasher);
+    {
+        let mut tx = db.begin_write().unwrap();
+        golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
+        tx.commit().unwrap();
+    }
+    const AGE: u64 = 2;
+    let pruning = Some(golemdb_pruning::PruningConfig::new(AGE).with_roll_age(AGE));
+    // Commit 13 rolls the trie rows of commit `rolled`.
+    let rolled = 13 - AGE;
+    let full = |db: &S2<S>| snapshot(&db.0);
+    let wrap = S2(db.clone());
+    let init = Branches::new(db.clone(), Keccak256Hasher, None, pruning.clone()).unwrap();
+    // Commits 1..=12: cells a..d created, deleted, re-created; their index
+    // containers emptied and refilled. Commit `rolled` also writes a second
+    // record, whose rows stay live until commit 13 rolls them.
+    let plan: [&[(&[u8], Option<&str>)]; 6] = [
+        &[(b"a", Some("x")), (b"b", Some("y")), (b"c", Some("z"))],
+        &[(b"a", None), (b"b", Some("x"))],
+        &[(b"c", None), (b"d", Some("y"))],
+        &[(b"a", Some("x")), (b"d", None)],
+        &[(b"b", None), (b"c", Some("q"))],
+        &[(b"a", Some("w"))],
+    ];
+    for (n, writes) in (1..).zip(plan.iter().chain(&plan)) {
+        let branch = init.begin().unwrap();
+        init.write(branch, |cells| {
+            for (name, v) in writes.iter() {
+                match v {
+                    Some(v) => cells.put(key(name), value(v)),
+                    None => cells.delete(key(name)),
+                }
+            }
+            if n == rolled {
+                for name in ["p", "q"] {
+                    cells.put(
+                        CellKey::new(65, CellNameRef::raw(name.as_bytes())),
+                        value(name),
+                    );
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        init.commit(branch).unwrap();
+    }
+    /// The oldest commit of a row the tries of `commit` reach, as its roots
+    /// row holds it.
+    fn reach(tx: &impl ReadTransaction, commit: u64) -> u64 {
+        let commit_id = golemdb_branch::CommitId::new(commit);
+        let roots = golemdb_branch::read_roots(tx, commit_id).unwrap().unwrap();
+        roots.reach(commit)
+    }
+    // The head reaches rows of commit `rolled`, which commit 13 rolls.
+    assert_eq!(reach(&db.begin_read().unwrap(), 12), rolled);
+    let before = full(&wrap);
+    let controlled = Controlled::new(db.clone());
+    let branches = Branches::new(controlled.clone(), Keccak256Hasher, None, pruning).unwrap();
+    let branch = branches.begin().unwrap();
+    branches
+        .write(branch, |cells| {
+            cells.delete(key(b"a"));
+            cells.put(key(b"e"), value("x"));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let mut n = 1;
+    loop {
+        *controlled.fault.lock().unwrap() = Fault::Write(n);
+        match branches.commit(branch) {
+            Err(BranchError::Storage(_) | BranchError::Pruning(_)) => {
+                assert_eq!(full(&wrap), before, "fault at mutation {n}");
+                assert_eq!(branches.head().unwrap(), golemdb_branch::CommitId::new(12));
+            }
+            Ok(head) => {
+                assert_eq!(head, golemdb_branch::CommitId::new(13));
+                break;
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+        n += 1;
+    }
+    assert!(n > 10, "only {n} mutations");
+    let tx = db.begin_read().unwrap();
+    assert_eq!(golemdb_pruning::Pruner::history_floor(&tx).unwrap(), 11);
+    // Commit 13 rolled what it reached of commit `rolled` and dropped the
+    // trie rows of the commits before the oldest one retained commit 11
+    // reaches.
+    assert!(reach(&tx, 13) > rolled);
+    let trie_floor = golemdb_pruning::Pruner::trie_floor(&tx).unwrap();
+    assert_eq!(trie_floor, reach(&tx, 11));
+    assert_ne!(full(&wrap), before);
+}
+struct S2<S>(S);
+#[test]
+fn rb_memory_pruned_fault_sweep() {
+    pruned_fault_sweep(MemoryStore::new());
+}
+#[test]
+fn rb_mdbx_pruned_fault_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    pruned_fault_sweep(golemdb_storage_mdbx::MdbxStore::open(dir.path()).unwrap());
 }

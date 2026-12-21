@@ -23,7 +23,7 @@ fn cell_batch_keeps_last_operation_and_reports_changes_in_key_order() {
     let update = cells
         .apply(
             &mut tx,
-            0,
+            1,
             initial.root,
             [
                 put(3, 0),
@@ -67,7 +67,7 @@ fn cell_batch_keeps_last_operation_and_reports_changes_in_key_order() {
     let fresh_db = MemoryStore::new();
     let mut fresh_tx = fresh_db.begin_write().unwrap();
     let fresh = cells
-        .apply(&mut fresh_tx, 0, RootRef::Empty, [put(1, 0), put(2, 0)])
+        .apply(&mut fresh_tx, 1, RootRef::Empty, [put(1, 0), put(2, 0)])
         .unwrap();
     assert_eq!(update.root, fresh.root);
 }
@@ -147,6 +147,19 @@ fn full_keys_encode_record_id_then_raw_name() {
             Err(CellKeyError::MissingRecordId { actual: len })
         );
     }
+}
+
+/// A grave's key is its cell's behind 0xFF, which no live key starts with:
+/// record IDs stay below `RECORD_ID_END`. So the graves follow every live
+/// key, whatever its name.
+#[test]
+fn graves_follow_every_live_key() {
+    let last = CellKey::new(RECORD_ID_END - 1, CellNameRef::raw(b"\xff\xff")).encode();
+    let first_grave = grave_key(&CellKey::new(0, CellNameRef::raw(b"")).encode());
+    assert!(last < first_grave);
+    assert!(is_grave(&first_grave) && !is_grave(&last));
+    assert_eq!(grave_key(&last), [&[0xFF][..], &last].concat());
+    assert_eq!(RECORD_ID_END.to_be_bytes()[0], 0xFF);
 }
 
 proptest! {

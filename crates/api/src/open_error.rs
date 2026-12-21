@@ -76,12 +76,13 @@ impl From<ModelError> for OpenError {
 impl From<PruningError> for OpenError {
     fn from(error: PruningError) -> Self {
         match error {
-            PruningError::InvalidHistoryMetadata(reason) => Self::CorruptState(reason),
+            PruningError::InvalidMetadata(reason) => Self::CorruptState(reason),
             error @ (PruningError::CommitInFuture { .. }
             | PruningError::CommitOutsideHistory { .. }
-            | PruningError::History(_)
             | PruningError::Storage(_)
-            | PruningError::UnversionedTable(_)) => Self::internal(error),
+            | PruningError::Cells(_)
+            | PruningError::Index(_)
+            | PruningError::Merkle(_)) => Self::internal(error),
         }
     }
 }
@@ -144,7 +145,6 @@ impl From<BranchError> for OpenError {
             | BranchError::InvalidHead { .. }
             | BranchError::MissingRoots(_)
             | BranchError::InvalidRoots(_)
-            | BranchError::InvalidRootsKey(_)
             | BranchError::CommitNotNewer { .. }
             | BranchError::HeadExists
             | BranchError::BranchNumberExhausted

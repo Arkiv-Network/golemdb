@@ -10,7 +10,7 @@ use crate::{
 use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix};
 use proptest::prelude::*;
 
-const TABLE: TrieTable = TrieTable::new(Table("TestBranches"));
+const TABLE: TrieTable = TrieTable::new(Table("TestBranches"), 0);
 const TEST_LEAF_DOMAIN: u8 = 0x04;
 const TEST_BRANCH_DOMAIN: u8 = 0x05;
 
@@ -97,19 +97,18 @@ fn exercise<const N: usize>(ops: &[(u8, u32, u8)]) {
         if action == 0 {
             root = trie
                 .remove(&mut tx, commit as u64 + 1, root, &path)
-                .unwrap()
-                .root;
+                .unwrap();
             expected.remove(&path);
         } else {
             let leaf = leaf(path, value);
             root = trie
                 .insert(&mut tx, commit as u64 + 1, root, &leaf.path, leaf.hash)
-                .unwrap()
-                .root;
+                .unwrap();
             expected.insert(path, leaf);
         }
         let sorted: Vec<_> = expected.values().copied().collect();
         assert_eq!(root.hash(&HASH), bulk(&sorted, 0));
+        checked_reach(&tx, root, &[]);
         assert_eq!(
             trie.walk(&tx, root).collect::<Result<Vec<_>, _>>().unwrap(),
             sorted
@@ -151,9 +150,8 @@ fn branches<const N: usize>(tx: &impl ReadTransaction, root: RootRef<N>) -> BTre
     while let Some((root, route)) = stack.pop() {
         if let RootRef::Branch(branch) = root {
             let key = trie.node_key(branch.commit, &route);
-            let node =
-                BranchNodeCompact::<N>::decode(&tx.get(TABLE.table(), &key).unwrap().unwrap())
-                    .unwrap();
+            let row = tx.get(TABLE.table(), &key).unwrap().unwrap();
+            let node = BranchNodeCompact::<N>::decode(&row, branch.commit, &route).unwrap();
             let base: Vec<u8> = route.iter().copied().chain(node.unpack_prefix()).collect();
             for slot in 0..crate::BRANCH_SLOTS as u8 {
                 if let Some(child) = node.child(slot) {
@@ -164,6 +162,29 @@ fn branches<const N: usize>(tx: &impl ReadTransaction, root: RootRef<N>) -> BTre
         }
     }
     seen
+}
+
+/// The oldest commit of a row under `root` at `route`, `None` without rows,
+/// asserting that every branch reference on the way carries exactly that
+/// reach for its own subtrie.
+fn checked_reach<const N: usize>(
+    tx: &impl ReadTransaction,
+    root: RootRef<N>,
+    route: &[u8],
+) -> Option<u64> {
+    let RootRef::Branch(branch) = root else {
+        return None;
+    };
+    let trie = Trie::<_, N>::new(TABLE, TEST_BRANCH_DOMAIN, &HASH);
+    let key = trie.node_key(branch.commit, route);
+    let row = tx.get(TABLE.table(), &key).unwrap().unwrap();
+    let node = BranchNodeCompact::<N>::decode(&row, branch.commit, route).unwrap();
+    let base = [route, &node.unpack_prefix()].concat();
+    let oldest = (0..crate::BRANCH_SLOTS as u8)
+        .filter_map(|slot| checked_reach(tx, node.child(slot)?, &[&base[..], &[slot]].concat()))
+        .fold(branch.commit, u64::min);
+    assert_eq!(branch.reach, oldest, "reach at {route:?}");
+    Some(oldest)
 }
 
 /// Every row of the test branch table.
@@ -195,8 +216,7 @@ fn batch<const N: usize>(base: &[([u8; N], u32)], edits: &[([u8; N], u32, bool)]
     for &(path, value) in base {
         old = trie
             .insert(&mut tx, 0, old, &path, leaf(path, value).hash)
-            .unwrap()
-            .root;
+            .unwrap();
         expected.insert(path, leaf(path, value));
     }
     tx.commit().unwrap();
@@ -214,7 +234,7 @@ fn batch<const N: usize>(base: &[([u8; N], u32)], edits: &[([u8; N], u32, bool)]
     }
     // The batch is the next commit; the base stays readable at its own.
     let mut tx = db.begin_write().unwrap();
-    let root = trie.apply(&mut tx, 1, old, changes).unwrap().root;
+    let root = trie.apply(&mut tx, 1, old, changes).unwrap();
     tx.commit().unwrap();
     let read = db.begin_read().unwrap();
     let sorted: Vec<_> = expected.values().copied().collect();
@@ -242,8 +262,7 @@ fn batch<const N: usize>(base: &[([u8; N], u32)], edits: &[([u8; N], u32, bool)]
         } else {
             trie.remove(&mut tx, 1, one_at_a_time, &path)
         }
-        .unwrap()
-        .root;
+        .unwrap();
     }
     tx.abort();
     // A net no-op batch keeps the old root's rows; edits that cancel out store
@@ -266,8 +285,7 @@ fn batch<const N: usize>(base: &[([u8; N], u32)], edits: &[([u8; N], u32, bool)]
     let mut tx = db.begin_write().unwrap();
     let checked_root = trie
         .apply_with_check(&mut tx, 1, old, checked.clone())
-        .unwrap()
-        .root;
+        .unwrap();
     assert_eq!(checked_root, root);
     tx.abort();
     for wrong in 0..checked.len() {
@@ -424,20 +442,18 @@ fn widest_paths_store_the_longest_prefix_and_route() {
     for leaf in &leaves[..2] {
         root = trie
             .insert(&mut tx, 0, root, &leaf.path, leaf.hash)
-            .unwrap()
-            .root;
+            .unwrap();
     }
     let RootRef::Branch(branch) = root else {
         panic!("two leaves need a branch");
     };
     let row = tx.get(TABLE.table(), &trie.node_key(branch.commit, &[]));
-    let node = BranchNodeCompact::<N>::decode(&row.unwrap().unwrap()).unwrap();
+    let node = BranchNodeCompact::<N>::decode(&row.unwrap().unwrap(), branch.commit, &[]).unwrap();
     assert_eq!(usize::from(node.prefix_len()), 2 * N - 1);
     let third = leaves[2];
     root = trie
         .insert(&mut tx, 0, root, &third.path, third.hash)
-        .unwrap()
-        .root;
+        .unwrap();
     let deepest = trie.node_key(0, &[0; 2 * N - 1]);
     assert!(tx.get(TABLE.table(), &deepest).unwrap().is_some());
     assert_eq!(root.hash(&HASH), bulk(&leaves, 0));
@@ -461,13 +477,12 @@ fn deepest<const N: usize>() {
     for leaf in &leaves {
         root = trie
             .insert(&mut tx, 0, root, &leaf.path, leaf.hash)
-            .unwrap()
-            .root;
+            .unwrap();
     }
     let original = root;
     // Removals are later commits, so the original root stays readable.
     for leaf in &leaves {
-        root = trie.remove(&mut tx, 1, root, &leaf.path).unwrap().root;
+        root = trie.remove(&mut tx, 1, root, &leaf.path).unwrap();
         let remaining = trie.walk(&tx, root).collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(root.hash(&HASH), bulk(&remaining, 0));
     }
@@ -515,8 +530,7 @@ fn insertion_order_does_not_change_root() {
                     for i in [a, b, c, d] {
                         root = trie
                             .insert(&mut tx, 0, root, &leaves[i].path, leaves[i].hash)
-                            .unwrap()
-                            .root;
+                            .unwrap();
                     }
                     assert_eq!(root.hash(&HASH), expected);
                 }
@@ -535,8 +549,7 @@ fn snapshots_commit_abort_and_missing_branches() {
     let mut tx = db.begin_write().unwrap();
     let root = trie
         .insert(&mut tx, 0, RootRef::Leaf(a), &b.path, b.hash)
-        .unwrap()
-        .root;
+        .unwrap();
     assert!(matches!(
         trie.get(&old_read, root, &a.path),
         Err(MerkleError::MissingBranch(_))
@@ -550,7 +563,7 @@ fn snapshots_commit_abort_and_missing_branches() {
     assert_eq!(trie.get(&read, root, &a.path).unwrap(), Some(a));
     let mut tx = db.begin_write().unwrap();
     let c = leaf(key(3), 3);
-    let aborted = trie.insert(&mut tx, 1, root, &c.path, c.hash).unwrap().root;
+    let aborted = trie.insert(&mut tx, 1, root, &c.path, c.hash).unwrap();
     tx.abort();
     let latest = db.begin_read().unwrap();
     assert!(matches!(
@@ -646,26 +659,23 @@ fn updates_touch_only_affected_branches_and_walk_is_lazy() {
         path[0] = i as u8;
         root = trie
             .insert(&mut tx, 0, root, &path, leaf(path, 0).hash)
-            .unwrap()
-            .root;
+            .unwrap();
     }
     tx.writes = 0;
     tx.reads.set(0);
     let unchanged = trie
         .insert(&mut tx, 0, root, &[0; 6], leaf([0; 6], 0).hash)
-        .unwrap()
-        .root;
+        .unwrap();
     assert_eq!(unchanged, root);
     assert_eq!(tx.writes, 0);
     let mut absent = [0; 6];
     absent[5] = 1;
-    assert_eq!(trie.remove(&mut tx, 0, root, &absent).unwrap().root, root);
+    assert_eq!(trie.remove(&mut tx, 0, root, &absent).unwrap(), root);
     assert_eq!(tx.writes, 0);
     tx.reads.set(0);
     root = trie
         .insert(&mut tx, 0, root, &[0; 6], leaf([0; 6], 1).hash)
-        .unwrap()
-        .root;
+        .unwrap();
     assert_eq!(tx.writes, 2);
     assert_eq!(tx.reads.get(), 2);
     tx.reads.set(0);
@@ -691,7 +701,7 @@ fn edits_off_a_prefix_cost_the_same_at_any_subtrie_size() {
         (path, Some(leaf(path, 0).hash))
     });
     let mut tx = db.begin_write().unwrap();
-    let root = trie.apply(&mut tx, 0, RootRef::Empty, leaves).unwrap().root;
+    let root = trie.apply(&mut tx, 0, RootRef::Empty, leaves).unwrap();
     tx.commit().unwrap();
     let mut tx = Counted {
         tx: db.begin_write().unwrap(),
@@ -702,24 +712,18 @@ fn edits_off_a_prefix_cost_the_same_at_any_subtrie_size() {
     };
     let off = leaf([0; 32], 1);
     // A removal off the prefix has nothing to remove.
-    let unchanged = trie
-        .apply(&mut tx, 0, root, [(off.path, None)])
-        .unwrap()
-        .root;
+    let unchanged = trie.apply(&mut tx, 0, root, [(off.path, None)]).unwrap();
     assert_eq!((unchanged, tx.reads.get(), tx.writes), (root, 1, 0));
     // An insertion there reads only the root, then writes the root moved one
     // level down with a shorter prefix, and its new parent.
     tx.reads.set(0);
     let split = trie
         .apply(&mut tx, 1, root, [(off.path, Some(off.hash))])
-        .unwrap()
-        .root;
+        .unwrap();
     assert_eq!((tx.reads.get(), tx.writes), (1, 2));
     assert_eq!(
         split,
-        trie.insert(&mut tx, 1, root, &off.path, off.hash)
-            .unwrap()
-            .root
+        trie.insert(&mut tx, 1, root, &off.path, off.hash).unwrap()
     );
 }
 
@@ -736,8 +740,7 @@ fn storage_errors_propagate_and_abort_discards_partial_branches() {
     let b = leaf([0, 0, 0, 0, 0, 1], 2);
     let root = trie
         .insert(&mut tx, 0, RootRef::Leaf(a), &b.path, b.hash)
-        .unwrap()
-        .root;
+        .unwrap();
     tx.commit().unwrap();
     let mut tx = Counted {
         tx: db.begin_write().unwrap(),
@@ -790,12 +793,8 @@ fn a_later_write_at_the_same_commit_replaces_the_row() {
     let mut tx = db.begin_write().unwrap();
     let first = trie
         .insert(&mut tx, 1, RootRef::Leaf(a), &b.path, b.hash)
-        .unwrap()
-        .root;
-    let second = trie
-        .insert(&mut tx, 1, first, &c.path, c.hash)
-        .unwrap()
-        .root;
+        .unwrap();
+    let second = trie.insert(&mut tx, 1, first, &c.path, c.hash).unwrap();
     let at_one = |root| matches!(root, RootRef::Branch(b) if b.commit == 1);
     assert!(at_one(first) && at_one(second));
     // Both roots live at position (1, []); only the latest stays readable.
@@ -814,12 +813,11 @@ fn aborted_rewrite_of_a_committed_row_leaves_it_intact() {
     let mut tx = db.begin_write().unwrap();
     let root = trie
         .insert(&mut tx, 0, RootRef::Leaf(a), &b.path, b.hash)
-        .unwrap()
-        .root;
+        .unwrap();
     tx.commit().unwrap();
     // Same commit, same position: the aborted write targets the committed key.
     let mut tx = db.begin_write().unwrap();
-    let aborted = trie.insert(&mut tx, 0, root, &c.path, c.hash).unwrap().root;
+    let aborted = trie.insert(&mut tx, 0, root, &c.path, c.hash).unwrap();
     let at_zero = |root| matches!(root, RootRef::Branch(b) if b.commit == 0);
     assert!(at_zero(aborted) && at_zero(root));
     tx.abort();
@@ -847,8 +845,13 @@ fn roots_with_32_byte_paths_and_the_empty_root_round_trip() {
     let branch = RootRef::<32>::Branch(crate::BranchRef {
         hash: [2; 32],
         commit: u64::MAX,
+        reach: 3,
     });
     assert_eq!(RootRef::<32>::decode(&branch.encode()).unwrap(), branch);
+    assert_eq!(branch.reach(), Some(3));
+    // A reach after the branch's commit.
+    let bytes = [&[2; 32][..], &3u64.to_be_bytes(), &4u64.to_be_bytes()].concat();
+    assert!(RootRef::<32>::decode(&bytes).is_err());
     let branch_bytes = crate::BRANCH_ROOT_BYTES;
     for len in [
         1,
@@ -862,6 +865,48 @@ fn roots_with_32_byte_paths_and_the_empty_root_round_trip() {
     }
 }
 
+/// A reach is stored outside the hash, so loading a branch checks it against
+/// the row: a reference whose reach is not the oldest commit under the row is
+/// an invalid node, whether a root's or a parent row's.
+#[test]
+fn reaches_that_differ_from_the_rows_are_invalid() {
+    let db = MemoryStore::new();
+    let trie = Trie::<_, 6>::new(TABLE, TEST_BRANCH_DOMAIN, &HASH);
+    let mut tx = db.begin_write().unwrap();
+    let path = |first| [first, 0, 0, 0, 0, 0];
+    let mut root = RootRef::Empty;
+    for (commit, first) in [(1, 0x00), (1, 0x01), (1, 0x10), (1, 0x11), (2, 0x12)] {
+        let hash = leaf(path(first), 0).hash;
+        root = trie
+            .insert(&mut tx, commit, root, &path(first), hash)
+            .unwrap();
+    }
+    let RootRef::Branch(branch) = root else {
+        panic!("five leaves make a branch");
+    };
+    assert_eq!((branch.commit, branch.reach), (2, 1));
+    // The root row ends with each child's age and reach span: the first
+    // child, of commit 1, then the second, of commit 2.
+    let key = trie.node_key(2, &[]);
+    let mut row = tx.get(TABLE.table(), &key).unwrap().unwrap();
+    assert_eq!(row[row.len() - 4..], [1, 0, 0, 0]);
+    let span = row.len() - 3;
+    row[span] = 1;
+    tx.put(TABLE.table(), &key, &row).unwrap();
+    let invalid = |root| {
+        matches!(
+            trie.get(&tx, root, &path(0x00)),
+            Err(MerkleError::InvalidNode(_))
+        )
+    };
+    assert!(invalid(root));
+    // A root claiming the row's new reach: the child's row has a later one.
+    assert!(invalid(RootRef::Branch(crate::BranchRef {
+        reach: 0,
+        ..branch
+    })));
+}
+
 /// Several writes in one commit leave no unreachable rows behind: a row the
 /// commit wrote and then merged away or collapsed is deleted, not orphaned.
 #[test]
@@ -873,15 +918,13 @@ fn repeated_writes_in_one_commit_store_only_reachable_rows() {
     for path in [[0x00, 0x00], [0x01, 0x00], [0x10, 0x00]] {
         root = trie
             .insert(&mut tx, 1, root, &path, leaf(path, 0).hash)
-            .unwrap()
-            .root;
+            .unwrap();
     }
     let update = trie.remove(&mut tx, 1, root, &[0x10, 0x00]).unwrap();
-    assert!(update.superseded.is_empty());
     let stored: BTreeSet<_> = (scan_prefix(&tx, TABLE.table(), vec![]).unwrap())
         .map(|row| row.unwrap().0)
         .collect();
-    assert_eq!(stored, branches(&tx, update.root));
+    assert_eq!(stored, branches(&tx, update));
 }
 
 proptest! {
@@ -896,9 +939,9 @@ proptest! {
         for (id, insert) in ops {
             let path = key::<6>(id);
             root = if insert {
-                trie.insert(&mut tx, 1, root, &path, leaf(path, 1).hash).unwrap().root
+                trie.insert(&mut tx, 1, root, &path, leaf(path, 1).hash).unwrap()
             } else {
-                trie.remove(&mut tx, 1, root, &path).unwrap().root
+                trie.remove(&mut tx, 1, root, &path).unwrap()
             };
         }
         let stored: BTreeSet<_> = (scan_prefix(&tx, TABLE.table(), vec![]).unwrap())
@@ -909,35 +952,72 @@ proptest! {
 }
 
 proptest! {
-    /// Over several commits, each write lists as superseded exactly the branch
-    /// rows its old root reached and its new root does not, once each.
+    /// Rolling at each commit, a random budget of rows at a time, towards
+    /// reaching no row older than `lag` commits: the root hash and leaves are
+    /// unchanged and every reach stays exact; a roll rewrites at most the
+    /// budget plus the trie's depth of rows and reads at most the depth more;
+    /// one that ends within its budget leaves no older row reached, and one
+    /// that does not still makes progress.
     #[test]
-    fn superseded_rows_are_those_only_the_old_root_reaches(
+    fn rolling_keeps_the_trie_and_reaches_no_older_row(
         commits in prop::collection::vec(
-            prop::collection::vec((any::<u8>(), any::<u32>(), any::<bool>()), 1..20),
-            1..12,
+            prop::collection::vec((any::<u8>(), any::<u32>(), any::<bool>()), 0..12),
+            1..16,
         ),
+        lag in 1u64..4,
+        budget in 1usize..6,
     ) {
+        const DEPTH: usize = 2 * 6;
         let db = MemoryStore::new();
         let trie = Trie::<_, 6>::new(TABLE, TEST_BRANCH_DOMAIN, &HASH);
         let mut root = RootRef::Empty;
         for (commit, edits) in (1..).zip(commits) {
-            let mut tx = db.begin_write().unwrap();
-            let before = branches(&tx, root);
+            let mut tx = Counted {
+                tx: db.begin_write().unwrap(),
+                reads: Cell::new(0),
+                writes: 0,
+                fail_reads: false,
+                fail_write: None,
+            };
             let edits: BTreeMap<_, _> = (edits.into_iter())
                 .map(|(id, value, insert)| {
                     let path = key::<6>(id);
                     (path, insert.then(|| leaf(path, value).hash))
                 })
                 .collect();
-            let update = trie.apply(&mut tx, commit, root, edits).unwrap();
-            prop_assert!(update.superseded.iter().all(|(table, _)| *table == TABLE.table()));
-            let listed: BTreeSet<_> = update.superseded.iter().map(|(_, key)| key.clone()).collect();
-            prop_assert_eq!(listed.len(), update.superseded.len(), "a row is listed twice");
-            let gone: BTreeSet<_> = before.difference(&branches(&tx, update.root)).cloned().collect();
-            prop_assert_eq!(listed, gone);
-            root = update.root;
+            root = trie.apply(&mut tx, commit, root, edits).unwrap();
+            checked_reach(&tx, root, &[]);
+            let leaves: Vec<_> = trie.walk(&tx, root).map(Result::unwrap).collect();
+            let below = (commit + 1).saturating_sub(lag);
+            let old = |tx: &Counted<_>, root| {
+                (branches(tx, root).iter()).filter(|key| commit_of(key) < below).count()
+            };
+            let old_before = old(&tx, root);
+            tx.reads.set(0);
+            tx.writes = 0;
+            let (rolled, rows) = trie.roll(&mut tx, commit, root, below, budget).unwrap();
+            prop_assert_eq!(rows, tx.writes);
+            prop_assert!(rows <= budget + DEPTH, "{} rows", rows);
+            prop_assert!(tx.reads.get() <= rows + DEPTH, "{} reads", tx.reads.get());
+            prop_assert_eq!(rolled.hash(&HASH), root.hash(&HASH));
+            prop_assert_eq!(checked_reach(&tx, rolled, &[]), rolled.reach());
+            let old_after = old(&tx, rolled);
+            prop_assert_eq!(old_after == 0, rolled.reach().is_none_or(|reach| reach >= below));
+            if rows < budget {
+                prop_assert_eq!(old_after, 0);
+            }
+            if old_before > 0 {
+                prop_assert!(old_after < old_before, "no progress");
+            }
+            root = rolled;
+            let rolled_leaves: Vec<_> = trie.walk(&tx, root).map(Result::unwrap).collect();
+            prop_assert_eq!(rolled_leaves, leaves);
             tx.commit().unwrap();
         }
     }
+}
+
+/// The commit of a row key.
+fn commit_of(key: &[u8]) -> u64 {
+    golemdb_storage::split_log_key(key).unwrap().0
 }

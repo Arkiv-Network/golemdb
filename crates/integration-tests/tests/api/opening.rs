@@ -224,7 +224,7 @@ fn lifecycle<S: Store + Clone + Send + Sync + 'static, H: HashProvider + Copy>(
             .as_bytes(),
         Some([genesis.state_root, genesis.index_root].concat().as_slice())
     );
-    // `#roots` commits the hashes; the Roots table locates both commits' tries.
+    // `#roots` commits the hashes; the roots rows in `Log` locate both commits' tries.
     let roots = |commit| golemdb_branch::read_roots(&tx, golemdb_branch::CommitId::new(commit));
     let first = roots(0).unwrap().unwrap();
     assert_eq!(first.state.hash(&hasher), genesis.state_root);
@@ -574,10 +574,10 @@ fn mdbx_modes_limits_and_shared_environment_concurrent_opening() {
         Err(OpenError::InvalidConfig(_))
     ));
     assert!(db.begin_write().unwrap().is_empty().unwrap());
-    // Changeset commit, name, separator, tag, the value, its terminator, hi48.
+    // Change row commit and kind, name, separator, tag, the value, its terminator, hi48.
     cfg.genesis.cell_limits.max_str_len = db.max_key_size() as u32
         - cfg.genesis.cell_limits.max_cell_name_len
-        - golemdb_history::CHANGESET_PREFIX_LEN as u32
+        - golemdb_storage::LOG_PREFIX_LEN as u32
         - 3
         - golemdb_index::ContainerId::BYTES as u32;
     Database::from_store(db.clone(), &cfg).unwrap();

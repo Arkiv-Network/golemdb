@@ -184,10 +184,11 @@ impl From<golemdb_pruning::PruningError> for ApiError {
                 earliest: CommitId::new(earliest),
                 head: CommitId::new(head),
             },
-            PruningError::InvalidHistoryMetadata(reason) => Self::InvalidHistoryMetadata { reason },
+            PruningError::InvalidMetadata(reason) => Self::InvalidHistoryMetadata { reason },
             error @ (PruningError::Storage(_)
-            | PruningError::History(_)
-            | PruningError::UnversionedTable(_)) => Self::internal(error),
+            | PruningError::Cells(_)
+            | PruningError::Index(_)
+            | PruningError::Merkle(_)) => Self::internal(error),
         }
     }
 }
@@ -211,7 +212,6 @@ impl From<BranchError> for ApiError {
             | BranchError::InvalidHead { .. }
             | BranchError::MissingRoots(_)
             | BranchError::InvalidRoots(_)
-            | BranchError::InvalidRootsKey(_)
             | BranchError::CommitNotNewer { .. }
             | BranchError::HeadExists
             | BranchError::Pruning(_)
@@ -348,7 +348,6 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 | BranchError::InvalidHead { .. }
                 | BranchError::MissingRoots(_)
                 | BranchError::InvalidRoots(_)
-                | BranchError::InvalidRootsKey(_)
                 | BranchError::CommitNotNewer { .. }
                 | BranchError::HeadExists
                 | BranchError::BranchNumberExhausted
@@ -392,7 +391,10 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 CellError::History(e) => Some(e),
                 CellError::Storage(e) => Some(e),
                 CellError::Merkle(e) => Some(e),
-                CellError::Key(_) | CellError::Value(_) | CellError::RootMismatch => None,
+                CellError::Key(_)
+                | CellError::Value(_)
+                | CellError::Corruption(_)
+                | CellError::RootMismatch => None,
             }
         } else if let Some(error) = error.downcast_ref::<IndexError>() {
             match error {
@@ -407,13 +409,10 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
         } else if let Some(error) = error.downcast_ref::<HistoryError>() {
             match error {
                 HistoryError::Storage(error) => Some(error),
-                HistoryError::EmptyPreimage
-                | HistoryError::InvalidChangesetKey { .. }
-                | HistoryError::MissingCommit { .. }
-                | HistoryError::InvalidCommits { .. }
-                | HistoryError::NonIncreasingCommit { .. }
-                | HistoryError::ExistingPreimage { .. }
-                | HistoryError::MissingPreimage { .. } => None,
+                HistoryError::NonIncreasingCommit { .. }
+                | HistoryError::ExistingChange { .. }
+                | HistoryError::InvalidChain { .. }
+                | HistoryError::MissingChange { .. } => None,
             }
         } else if let Some(error) = error.downcast_ref::<MerkleError>() {
             match error {
@@ -426,11 +425,12 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
         } else if let Some(error) = error.downcast_ref::<PruningError>() {
             match error {
                 PruningError::Storage(error) => Some(error),
-                PruningError::History(error) => Some(error),
+                PruningError::Cells(error) => Some(error),
+                PruningError::Merkle(error) => Some(error),
+                PruningError::Index(error) => Some(error),
                 PruningError::CommitInFuture { .. }
                 | PruningError::CommitOutsideHistory { .. }
-                | PruningError::UnversionedTable(_)
-                | PruningError::InvalidHistoryMetadata(_) => None,
+                | PruningError::InvalidMetadata(_) => None,
             }
         } else {
             error.source()
@@ -454,9 +454,9 @@ mod tests {
         let full = || HistoryError::Storage(StorageError::Full);
         for error in [
             ApiError::internal(full()),
-            ApiError::from(BranchError::Pruning(
-                golemdb_pruning::PruningError::History(full()),
-            )),
+            ApiError::from(BranchError::Pruning(golemdb_pruning::PruningError::Cells(
+                CellError::History(full()),
+            ))),
             ApiError::internal(CellError::History(full())),
             ApiError::internal(IndexError::History(full())),
             ApiError::internal(RecordError::ReadTarget(
@@ -482,9 +482,12 @@ mod tests {
     #[test]
     fn non_capacity_history_errors_keep_diagnostic_sources() {
         for history in [
-            HistoryError::EmptyPreimage,
-            HistoryError::MissingPreimage {
-                table: Table("CellChangeSet"),
+            HistoryError::InvalidChain {
+                table: Table("Log"),
+                key: b"item".to_vec(),
+            },
+            HistoryError::MissingChange {
+                table: Table("Log"),
                 key: b"item".to_vec(),
                 commit: 10,
             },

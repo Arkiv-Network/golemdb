@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{BranchError, BranchId, BranchInfo, Branches, OperationError};
-use golemdb_cells::{CellKey, CellNameRef, CellValue, tables};
+use golemdb_cells::{CellKey, CellNameRef, CellValue, RECORD_ID_END, tables};
 use golemdb_merkle::{HashProvider, Keccak256Hasher};
 use golemdb_storage::{MemoryStore, ReadTransaction, StorageError, Store, Table, WriteTransaction};
 
@@ -31,8 +31,12 @@ fn publish(db: &impl Store, commit: u64, text: &str) {
     row.extend_from_slice(&[0x22; 32]);
     let mut tx = db.begin_write().unwrap();
     tx.put(SUPERBLOCK, b"head", &row).unwrap();
-    tx.put(tables::CELL, &key().encode(), value(text).encoded_bytes())
-        .unwrap();
+    tx.put(
+        tables::CELL,
+        &key().encode(),
+        &golemdb_cells::row::created(value(text).encoded_bytes(), 0),
+    )
+    .unwrap();
     tx.commit().unwrap();
 }
 
@@ -530,11 +534,15 @@ fn prefix_scans_match_encoded_keys_through_both_public_views() {
         cell(64, b"nb"),
         cell(255, b"\xff"),
         cell(256, b""),
-        cell(u64::MAX, b""),
-        cell(u64::MAX, b"\xff\xff"),
+        cell(RECORD_ID_END - 1, b""),
+        cell(RECORD_ID_END - 1, b"\xff\xff"),
     ] {
-        tx.put(tables::CELL, &key.encode(), value("base").encoded_bytes())
-            .unwrap();
+        tx.put(
+            tables::CELL,
+            &key.encode(),
+            &golemdb_cells::row::created(value("base").encoded_bytes(), 0),
+        )
+        .unwrap();
         expected.insert(key, value("base"));
     }
     tx.commit().unwrap();
@@ -546,8 +554,8 @@ fn prefix_scans_match_encoded_keys_through_both_public_views() {
         cell(0, b"\x00"),
         cell(255, b"\xff\xff"),
         cell(256, b"\x00"),
-        cell(u64::MAX, b"\xff"),
-        cell(u64::MAX, b"\xff\xff\xff"),
+        cell(RECORD_ID_END - 1, b"\xff"),
+        cell(RECORD_ID_END - 1, b"\xff\xff\xff"),
     ];
     for key in &boundary_writes {
         expected.insert(key.clone(), value("boundary"));

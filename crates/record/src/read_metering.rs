@@ -172,8 +172,9 @@ where
     Ok(values)
 }
 
-/// The selected binding lookup has its own price; history discovery is ordinary
-/// cell work. Never charge both `read.key` and `read.cell` for the selected row.
+/// A binding's `Cell` lookups, its live row and, when that is absent, its
+/// grave, have their own price; the change rows a historical read follows in
+/// `Log` are ordinary cell work.
 #[derive(Clone, Copy, Debug)]
 pub enum LookupRole {
     Binding,
@@ -183,14 +184,13 @@ pub enum LookupRole {
 fn charge(meter: &mut ReadMeter<'_>, role: LookupRole, work: ReadOperation) -> Result<()> {
     let step = match work {
         ReadOperation::Lookup(table) => {
-            if matches!(role, LookupRole::Binding) && table != tables::CELL_HISTORY {
+            if matches!(role, LookupRole::Binding) && table == tables::CELL {
                 ReadStep::KeyResolve
             } else {
                 ReadStep::CellRead
             }
         }
         ReadOperation::Advance(_) => ReadStep::CellScan,
-        ReadOperation::CommitSet { encoded_bytes } => ReadStep::CommitSet { encoded_bytes },
     };
     Ok(meter.charge(step)?)
 }

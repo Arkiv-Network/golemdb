@@ -24,6 +24,8 @@ fn add(term: IndexTerm, id: u64) -> PostingChange {
 struct Counts {
     hits: BTreeMap<Table, usize>,
     writes: BTreeMap<Table, usize>,
+    /// `Log` writes by row kind, the byte after the commit.
+    log_writes: BTreeMap<u8, usize>,
 }
 struct Observed<T> {
     tx: T,
@@ -38,8 +40,14 @@ impl<T> Observed<T> {
             fail_table: None,
         }
     }
-    fn writing(&self, table: Table) -> Result<()> {
-        *self.counts.borrow_mut().writes.entry(table).or_default() += 1;
+    fn writing(&self, table: Table, key: &[u8]) -> Result<()> {
+        let mut counts = self.counts.borrow_mut();
+        *counts.writes.entry(table).or_default() += 1;
+        if table == tables::LOG {
+            let kind = golemdb_storage::split_log_key(key).unwrap().1;
+            *counts.log_writes.entry(kind).or_default() += 1;
+        }
+        drop(counts);
         if self.fail_table == Some(table) {
             return Err(StorageError::Backend(
                 std::io::Error::other("injected write failure").into(),
@@ -83,15 +91,15 @@ impl<T: ReadTransaction> ReadTransaction for Observed<T> {
 }
 impl<T: WriteTransaction> WriteTransaction for Observed<T> {
     fn put(&mut self, t: Table, k: &[u8], v: &[u8]) -> Result<()> {
-        self.writing(t)?;
+        self.writing(t, k)?;
         self.tx.put(t, k, v)
     }
     fn insert(&mut self, t: Table, k: &[u8], v: &[u8]) -> Result<()> {
-        self.writing(t)?;
+        self.writing(t, k)?;
         self.tx.insert(t, k, v)
     }
     fn delete(&mut self, t: Table, k: &[u8]) -> Result<bool> {
-        self.writing(t)?;
+        self.writing(t, k)?;
         self.tx.delete(t, k)
     }
     fn commit(self) -> Result<()> {
@@ -122,7 +130,7 @@ fn one_container_update_does_not_rebuild_256_container_postings() {
     let update = index
         .apply(
             &mut tx,
-            0,
+            1,
             update.root,
             [add(term(0), 1), add(term(0), 2), add(term(0), 1)],
         )
@@ -133,14 +141,18 @@ fn one_container_update_does_not_rebuild_256_container_postings() {
         update.changed_containers[0].key.container_id,
         ContainerId::new(0).unwrap()
     );
-    // One container row rewritten in place and the trie branches above it.
-    let writes = tx.counts.borrow().writes.clone();
-    assert_eq!(writes.get(&tables::INDEX), Some(&1));
-    assert!(writes[&tables::INDEX_TRIE.table()] >= 1);
-    assert_eq!(writes.len(), 2);
+    // One container row rewritten in place, the trie branches above it, and
+    // the container's one change row.
+    let counts = tx.counts.borrow();
+    assert_eq!(counts.writes.get(&tables::INDEX), Some(&1));
+    assert!(counts.log_writes[&tables::kind::INDEX_TRIE] >= 1);
+    assert_eq!(counts.log_writes.get(&tables::kind::INDEX_CHANGE), Some(&1));
+    assert_eq!(counts.log_writes.len(), 2);
+    assert_eq!(counts.writes.len(), 2);
+    drop(counts);
     tx.reset();
     let noop = index
-        .apply(&mut tx, 0, update.root, [add(term(0), 1), add(term(0), 2)])
+        .apply(&mut tx, 2, update.root, [add(term(0), 1), add(term(0), 2)])
         .unwrap();
     assert!(noop.changed_terms.is_empty());
     assert!(noop.changed_containers.is_empty());
@@ -165,7 +177,7 @@ fn reopened_singleton_loads_and_finalizes_its_container_once() {
         .root;
     tx.reset();
     index
-        .apply(&mut tx, 0, root, [add(term(0), 2), add(term(0), 3)])
+        .apply(&mut tx, 1, root, [add(term(0), 2), add(term(0), 3)])
         .unwrap();
     assert_eq!(tx.counts.borrow().hits.get(&tables::INDEX), Some(&1));
     assert_eq!(tx.counts.borrow().writes.get(&tables::INDEX), Some(&1));

@@ -253,8 +253,15 @@ fn immutable_parameters_must_match_enabled_or_disabled_genesis() {
                     if delete {
                         assert!(tx.delete(tables::CELL, &key).unwrap());
                     } else {
-                        tx.put(tables::CELL, &key, CellValue::from_u64(100).encoded_bytes())
-                            .unwrap();
+                        tx.put(
+                            tables::CELL,
+                            &key,
+                            &golemdb_cells::row::created(
+                                CellValue::from_u64(100).encoded_bytes(),
+                                0,
+                            ),
+                        )
+                        .unwrap();
                     }
                     tx.commit().unwrap();
                     let before = super::opening::snapshot(&store);

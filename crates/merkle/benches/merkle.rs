@@ -12,7 +12,7 @@ const BENCH_LEAF_DOMAIN: u8 = 0x04;
 const BENCH_BRANCH_DOMAIN: u8 = 0x05;
 const BENCH_NODE_DOMAIN: u8 = 0x03;
 
-const TABLE: TrieTable = TrieTable::new(Table("BenchBranches"));
+const TABLE: TrieTable = TrieTable::new(Table("BenchBranches"), 0);
 
 fn branches(c: &mut Criterion) {
     let mut group = c.benchmark_group("merkle/branch");
@@ -37,16 +37,21 @@ fn branches(c: &mut Criterion) {
             let mask = ((1u32 << count) - 1) as u16;
             let node =
                 BranchNodeCompact::new(prefix, prefix_len, mask, 0, hashes, paths, vec![]).unwrap();
-            let bytes = node.encode();
-            assert_eq!(BranchNodeCompact::<32>::decode(&bytes).unwrap(), node);
+            let bytes = node.encode(0, &[]).unwrap();
+            assert_eq!(
+                BranchNodeCompact::<32>::decode(&bytes, 0, &[]).unwrap(),
+                node
+            );
             let parameter = format!("children={count}/prefix={prefix_len}");
             group.bench_with_input(BenchmarkId::new("encode", &parameter), &node, |b, node| {
-                b.iter(|| black_box(node).encode())
+                b.iter(|| black_box(node).encode(0, &[]).unwrap())
             });
             group.bench_with_input(
                 BenchmarkId::new("decode", &parameter),
                 &bytes,
-                |b, bytes| b.iter(|| BranchNodeCompact::<32>::decode(black_box(bytes)).unwrap()),
+                |b, bytes| {
+                    b.iter(|| BranchNodeCompact::<32>::decode(black_box(bytes), 0, &[]).unwrap())
+                },
             );
             fn hash_node<H: HashProvider>(
                 group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
@@ -93,10 +98,7 @@ fn tries<const N: usize>(c: &mut Criterion, algorithm: &str, hasher: &impl HashP
             let mut root = RootRef::Empty;
             for i in 0..count {
                 let new = leaf(i, clustered, hasher);
-                root = trie
-                    .insert(&mut tx, 0, root, &new.path, new.hash)
-                    .unwrap()
-                    .root;
+                root = trie.insert(&mut tx, 0, root, &new.path, new.hash).unwrap();
             }
             tx.commit().unwrap();
             let read = db.begin_read().unwrap();
@@ -138,7 +140,7 @@ fn tries<const N: usize>(c: &mut Criterion, algorithm: &str, hasher: &impl HashP
                     _ => trie.remove(&mut check, 1, root, &existing.path),
                 }
                 .unwrap();
-                assert_ne!(changed.root, root);
+                assert_ne!(changed, root);
                 check.abort();
                 group.bench_function(BenchmarkId::new(operation, &parameter), |b| {
                     // One live writer at a time. Setup copies memory state outside

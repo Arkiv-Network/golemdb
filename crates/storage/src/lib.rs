@@ -40,7 +40,7 @@ pub use error::StorageError;
 pub use memory::{MemoryCursor, MemoryReadTransaction, MemoryStore, MemoryWriteTransaction};
 pub use scan::{Scan, scan, scan_prefix};
 pub use stats::StoreStats;
-pub use table::Table;
+pub use table::{LOG, LOG_PREFIX_LEN, Table, kind, log_key, split_log_key};
 
 pub type Entry = (Vec<u8>, Vec<u8>);
 pub type Result<T> = std::result::Result<T, StorageError>;

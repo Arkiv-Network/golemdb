@@ -77,6 +77,8 @@ pub enum CellError {
     Value(#[from] CellValueParseError),
     #[error("cell state does not match the supplied root")]
     RootMismatch,
+    #[error("corrupt cell row: {0}")]
+    Corruption(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, CellError>;

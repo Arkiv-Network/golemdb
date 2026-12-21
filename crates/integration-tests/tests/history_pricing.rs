@@ -1,12 +1,16 @@
-//! Pricing on the original per-item history layout, including upfront failures.
+//! Pricing on the chained history layout, including upfront failures.
 use std::{cell::RefCell, collections::BTreeMap};
 
-use golemdb_cells::{CellError, CellKey, CellNameRef, CellReader, CellValue, tables};
-use golemdb_history::{ReadOperation, changeset_key};
+use golemdb_cells::{
+    CellChange, CellError, CellKey, CellNameRef, CellReader, CellValue, Cells, grave_key, row,
+    tables::{self, kind},
+};
+use golemdb_history::{ReadOperation, parse_change};
 use golemdb_index::{
-    BitmapContainer, ContainerId, IndexError, IndexKey, IndexReader, IndexTerm, TermRange,
+    ContainerId, Index, IndexError, IndexKey, IndexReader, IndexTerm, PostingChange, TermRange,
     tables as index,
 };
+use golemdb_merkle::{Keccak256Hasher, RootRef};
 use golemdb_metering::{
     Accounting, Budget, Ledger, ReadMeter, Schedule, WRITE_CODE_VERSION, WeightName as W,
 };
@@ -15,7 +19,7 @@ use golemdb_record::{
     read_metering::{self, LookupRole, MeteredCellFetcher, RecordPrepayment},
 };
 use golemdb_storage::{
-    MemoryStore, ReadCursor, ReadTransaction, StorageError, Store, Table, WriteTransaction,
+    MemoryStore, ReadCursor, ReadTransaction, StorageError, Store, Table, WriteTransaction, log_key,
 };
 use golemdb_storage_mdbx::MdbxStore;
 
@@ -157,42 +161,65 @@ fn observed<R>(inner: R) -> Observed<R> {
     }
 }
 
-fn point_contract(store: &impl Store) {
-    let value = CellValue::from_u64(7);
-    let k = key(b"a").encode();
+type Root = RootRef<{ golemdb_cells::CELL_TRIE_PATH_BYTES }>;
+/// Apply each commit's cell changes in turn on `root`; the last root.
+fn published(
+    store: &impl Store,
+    mut root: Root,
+    commits: impl IntoIterator<Item = (u64, Vec<CellChange>)>,
+) -> Root {
     let mut tx = store.begin_write().unwrap();
-    tx.put(tables::CELL, &k, value.encoded_bytes()).unwrap();
-    let (_, missing) = point(&tx, b"a", 0, Budget::Unlimited);
-    assert_eq!(
-        ledger(&missing.ledger),
-        counts([(W::READ_CELL, 2), (W::READ_BYTE, 18)])
-    );
-    tables::HISTORY
-        .record(&mut tx, &k, 10, Some(value.encoded_bytes()))
-        .unwrap();
+    for (commit, changes) in commits {
+        root = Cells::new(&Keccak256Hasher)
+            .apply(&mut tx, commit, root, changes)
+            .unwrap()
+            .root;
+    }
     tx.commit().unwrap();
-    // The singleton bitmap is 30 bytes. Lookup1 + (flat5 + bytes30) + lookup1
-    // + returned bytes18 = 55. Refusal retains only fully admitted packages.
-    for budget in 0..=55 {
+    root
+}
+fn put(name: &[u8], value: u64) -> CellChange {
+    CellChange::Put {
+        key: key(name),
+        value: CellValue::from_u64(value),
+    }
+}
+fn delete(name: &[u8]) -> CellChange {
+    CellChange::Delete { key: key(name) }
+}
+/// The change row of `a` at commit 10.
+fn change_of_a() -> Vec<u8> {
+    log_key(10, kind::CELL_CHANGE, &key(b"a").encode())
+}
+
+fn point_contract(store: &impl Store) {
+    let root = published(store, RootRef::Empty, [(0, vec![put(b"a", 7)])]);
+    let tx = store.begin_read().unwrap();
+    let (_, created) = point(&tx, b"a", 0, Budget::Unlimited);
+    assert_eq!(
+        ledger(&created.ledger),
+        counts([(W::READ_CELL, 1), (W::READ_BYTE, 18)])
+    );
+    drop(tx);
+    published(store, root, [(10, vec![put(b"a", 8)])]);
+    // Lookup1 (live row) + lookup1 (change row at 10) + returned bytes18 = 20.
+    // Refusal retains only fully admitted packages.
+    for budget in 0..=20 {
         let tx = observed(store.begin_read().unwrap());
         let (result, accounting) = point(&tx, b"a", 9, Budget::Limited(budget));
         let (cost, accesses) = match budget {
             0 => (0, vec![]),
-            1..=35 => (1, vec![Access::Lookup(tables::CELL_HISTORY)]),
-            36 => (36, vec![Access::Lookup(tables::CELL_HISTORY)]),
-            37..=55 => (
-                if budget == 55 { 55 } else { 37 },
-                vec![
-                    Access::Lookup(tables::CELL_HISTORY),
-                    Access::Lookup(tables::CELL_CHANGE_SET),
-                ],
+            1 => (1, vec![Access::Lookup(tables::CELL)]),
+            2..=20 => (
+                if budget == 20 { 20 } else { 2 },
+                vec![Access::Lookup(tables::CELL), Access::Lookup(tables::LOG)],
             ),
             _ => unreachable!(),
         };
         assert_eq!(accounting.cost, cost, "budget {budget}");
         assert_eq!(*tx.accesses.borrow(), accesses, "budget {budget}");
-        if budget == 55 {
-            assert_eq!(result.unwrap(), Some(value.clone()));
+        if budget == 20 {
+            assert_eq!(result.unwrap(), Some(CellValue::from_u64(7)));
         } else {
             assert!(matches!(result, Err(RecordError::Metering(_))));
         }
@@ -200,30 +227,23 @@ fn point_contract(store: &impl Store) {
     for target in [0, 9, 10, u64::MAX] {
         let tx = observed(store.begin_read().unwrap());
         let (result, accounting) = point(&tx, b"a", target, Budget::Unlimited);
-        assert_eq!(result.unwrap(), Some(value.clone()));
+        let before = target < 10;
+        let value = if before { 7 } else { 8 };
+        assert_eq!(result.unwrap(), Some(CellValue::from_u64(value)));
+        let lookups = if before { 2 } else { 1 };
         assert_eq!(
             ledger(&accounting.ledger),
-            counts([
-                (W::READ_CELL, 2),
-                (W::READ_COMMIT_SET, 1),
-                (W::READ_BYTE, 48)
-            ])
+            counts([(W::READ_CELL, lookups), (W::READ_BYTE, 18)])
         );
-        let selected = if target < 10 {
-            tables::CELL_CHANGE_SET
-        } else {
-            tables::CELL
-        };
-        assert_eq!(
-            *tx.accesses.borrow(),
-            [
-                Access::Lookup(tables::CELL_HISTORY),
-                Access::Lookup(selected)
-            ]
-        );
+        let mut accesses = vec![Access::Lookup(tables::CELL)];
+        if before {
+            accesses.push(Access::Lookup(tables::LOG));
+        }
+        assert_eq!(*tx.accesses.borrow(), accesses);
     }
-    // The binding's selected lookup pays read.key, with no ordinary cell or
-    // returned-byte charge for internal binding materialization.
+    // The binding's live-row lookup pays read.key, the change row ordinary
+    // cell work, with no returned-byte charge for internal binding
+    // materialization.
     let tx = store.begin_read().unwrap();
     let schedule = schedule();
     let mut meter = ReadMeter::new(&schedule, Budget::Unlimited);
@@ -234,30 +254,30 @@ fn point_contract(store: &impl Store) {
         .unwrap();
     assert_eq!(
         ledger(&meter.into_accounting().ledger),
-        counts([
-            (W::READ_CELL, 1),
-            (W::READ_KEY, 1),
-            (W::READ_COMMIT_SET, 1),
-            (W::READ_BYTE, 30)
-        ])
+        counts([(W::READ_CELL, 1), (W::READ_KEY, 1)])
     );
     drop(tx);
     let mut tx = store.begin_write().unwrap();
-    tx.put(tables::CELL_CHANGE_SET, &changeset_key(10, &k), &[])
-        .unwrap();
+    let logged = tx.get(tables::LOG, &change_of_a()).unwrap().unwrap();
+    let preimage = parse_change(10, &logged).unwrap().1.len();
+    tx.put(
+        tables::LOG,
+        &change_of_a(),
+        &logged[..logged.len() - preimage],
+    )
+    .unwrap();
     let (result, accounting) = point(&tx, b"a", 9, Budget::Unlimited);
     assert!(result.unwrap().is_none());
-    assert_eq!(accounting.cost, 37);
-    tx.delete(tables::CELL_CHANGE_SET, &changeset_key(10, &k))
-        .unwrap();
+    assert_eq!(accounting.cost, 2);
+    tx.delete(tables::LOG, &change_of_a()).unwrap();
     let (result, accounting) = point(&tx, b"a", 9, Budget::Unlimited);
     assert!(matches!(
         result,
         Err(RecordError::Cells(CellError::History(
-            golemdb_history::HistoryError::MissingPreimage { .. }
+            golemdb_history::HistoryError::MissingChange { .. }
         )))
     ));
-    assert_eq!(accounting.cost, 37);
+    assert_eq!(accounting.cost, 2);
 }
 #[test]
 fn point_charges_and_every_budget_boundary_on_memory_and_mdbx() {
@@ -266,26 +286,20 @@ fn point_charges_and_every_budget_boundary_on_memory_and_mdbx() {
     point_contract(&MdbxStore::open(dir.path()).unwrap());
 }
 
+/// `a` live throughout; `b` deleted at 10; `c` created at 10; a malformed
+/// dead row of the next record, which scans of record 64 never read.
 fn scan_fixture(store: &impl Store) {
+    published(
+        store,
+        RootRef::Empty,
+        [
+            (0, vec![put(b"a", 7), put(b"b", 7)]),
+            (10, vec![delete(b"b"), put(b"c", 7)]),
+        ],
+    );
     let mut tx = store.begin_write().unwrap();
-    let value = CellValue::from_u64(7);
-    tx.put(tables::CELL, &key(b"a").encode(), value.encoded_bytes())
-        .unwrap();
-    tables::HISTORY
-        .record(
-            &mut tx,
-            &key(b"b").encode(),
-            10,
-            Some(value.encoded_bytes()),
-        )
-        .unwrap();
-    tx.put(tables::CELL, &key(b"c").encode(), value.encoded_bytes())
-        .unwrap();
-    tables::HISTORY
-        .record(&mut tx, &key(b"c").encode(), 10, None)
-        .unwrap();
     let outside = CellKey::new(65, CellNameRef::raw(b"bad")).encode();
-    tx.put(tables::CELL_HISTORY, &outside, b"bad bitmap")
+    tx.put(tables::CELL, &grave_key(&outside), b"bad node")
         .unwrap();
     tx.commit().unwrap();
 }
@@ -304,10 +318,10 @@ fn scan_contract(store: &impl Store) {
         key(b"a")
     );
     let first = meter.into_accounting();
-    // b's history bitmap was already paid before copying it into lookahead,
-    // although the first emitted cell is the live-only a.
-    assert_eq!(first.cost, 60);
-    assert_eq!(first.ledger.count("read.commit_set"), 1);
+    // b's dead row was already paid before copying it into lookahead,
+    // although the first emitted cell is the live a: two advances, a's
+    // lookup and its bytes.
+    assert_eq!(first.cost, 25);
     let mut meter = ReadMeter::new(&schedule, Budget::Unlimited);
     assert_eq!(
         read_metering::next_cell(&mut cells, &mut meter, None)
@@ -316,37 +330,45 @@ fn scan_contract(store: &impl Store) {
             .0,
         key(b"b")
     );
+    // The live side's advance to c, b's change row and its bytes.
     let second = meter.into_accounting();
     assert_eq!(second.cost, 22);
-    assert_eq!(second.ledger.count("read.commit_set"), 0);
     let mut meter = ReadMeter::new(&schedule, Budget::Unlimited);
     assert!(
         read_metering::next_cell(&mut cells, &mut meter, None)
             .unwrap()
             .is_none()
     );
-    assert_eq!(meter.into_accounting().cost, 45);
-    assert!(
-        !tx.accesses
-            .borrow()
-            .contains(&Access::Lookup(tables::CELL_HISTORY)),
-        "reuse scanned history rows"
+    // The dead side's end and the live side's: c is absent at 0 without a
+    // lookup.
+    assert_eq!(meter.into_accounting().cost, 6);
+    let accesses = tx.accesses.borrow();
+    let lookups = |table| {
+        accesses
+            .iter()
+            .filter(|a| **a == Access::Lookup(table))
+            .count()
+    };
+    assert_eq!(
+        (lookups(tables::CELL), lookups(tables::LOG)),
+        (1, 1),
+        "dead rows are read by the scan's cursor, not looked up"
     );
+    drop(accesses);
     drop(cells);
     drop(tx);
-    for budget in 0..=127 {
+    for budget in 0..=53 {
         let tx = store.begin_read().unwrap();
         let (result, accounting) = scan(&tx, 0, Budget::Limited(budget));
         assert!(accounting.cost <= budget);
-        if budget == 127 {
+        if budget == 53 {
             assert_eq!(result.unwrap().len(), 2);
             assert_eq!(
                 ledger(&accounting.ledger),
                 counts([
-                    (W::READ_CELL, 3),
-                    (W::READ_CELL_SCAN, 6),
-                    (W::READ_COMMIT_SET, 2),
-                    (W::READ_BYTE, 96)
+                    (W::READ_CELL, 2),
+                    (W::READ_CELL_SCAN, 5),
+                    (W::READ_BYTE, 36)
                 ])
             );
         } else {
@@ -355,7 +377,7 @@ fn scan_contract(store: &impl Store) {
     }
 }
 #[test]
-fn scans_charge_lookahead_once_count_both_cursors_and_skip_boundary_bitmaps() {
+fn scans_charge_lookahead_once_count_both_cursors_and_skip_boundary_rows() {
     scan_contract(&MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     scan_contract(&MdbxStore::open(dir.path()).unwrap());
@@ -364,17 +386,12 @@ fn scans_charge_lookahead_once_count_both_cursors_and_skip_boundary_bitmaps() {
 fn deleted_cell_pricing(store: &impl Store) {
     let cell = key(b"age");
     let value = CellValue::from_u64(7);
-    let mut tx = store.begin_write().unwrap();
-    tables::HISTORY
-        .record(&mut tx, &cell.encode(), 8, Some(value.encoded_bytes()))
-        .unwrap();
-    tx.commit().unwrap();
+    published(
+        store,
+        RootRef::Empty,
+        [(0, vec![put(b"age", 7)]), (8, vec![delete(b"age")])],
+    );
     let tx = store.begin_read().unwrap();
-    let bitmap_bytes = tx
-        .get(tables::CELL_HISTORY, &cell.encode())
-        .unwrap()
-        .unwrap()
-        .len() as u64;
     let returned_bytes = (cell.encode().len() + value.encoded_bytes().len()) as u64;
     let tx = observed(tx);
 
@@ -382,19 +399,11 @@ fn deleted_cell_pricing(store: &impl Store) {
     assert!(rows.unwrap().is_empty());
     assert_eq!(
         *tx.accesses.borrow(),
-        [
-            Access::Advance(tables::CELL),
-            Access::Advance(tables::CELL_HISTORY),
-            Access::Advance(tables::CELL_HISTORY)
-        ]
+        [const { Access::Advance(tables::CELL) }; 3]
     );
     assert_eq!(
         ledger(&at_deletion.ledger),
-        counts([
-            (W::READ_CELL_SCAN, 3),
-            (W::READ_COMMIT_SET, 1),
-            (W::READ_BYTE, bitmap_bytes),
-        ])
+        counts([(W::READ_CELL_SCAN, 3)])
     );
 
     tx.accesses.borrow_mut().clear();
@@ -404,18 +413,17 @@ fn deleted_cell_pricing(store: &impl Store) {
         *tx.accesses.borrow(),
         [
             Access::Advance(tables::CELL),
-            Access::Advance(tables::CELL_HISTORY),
-            Access::Lookup(tables::CELL_CHANGE_SET),
-            Access::Advance(tables::CELL_HISTORY)
+            Access::Advance(tables::CELL),
+            Access::Lookup(tables::LOG),
+            Access::Advance(tables::CELL)
         ]
     );
     assert_eq!(
         ledger(&before_deletion.ledger),
         counts([
             (W::READ_CELL_SCAN, 3),
-            (W::READ_COMMIT_SET, 1),
             (W::READ_CELL, 1),
-            (W::READ_BYTE, bitmap_bytes + returned_bytes),
+            (W::READ_BYTE, returned_bytes),
         ])
     );
 }
@@ -446,11 +454,10 @@ fn every_scan_event_precedes_its_storage_operation_and_rejection_fuses() {
                             return Err(CellError::Storage(StorageError::Full));
                         }
                         seen += 1;
-                        match event {
-                            ReadOperation::Advance(t) => authorized.push(Access::Advance(t)),
-                            ReadOperation::Lookup(t) => authorized.push(Access::Lookup(t)),
-                            ReadOperation::CommitSet { .. } => {}
-                        }
+                        authorized.push(match event {
+                            ReadOperation::Advance(t) => Access::Advance(t),
+                            ReadOperation::Lookup(t) => Access::Lookup(t),
+                        });
                         Ok(())
                     },
                     |_, _, _| Ok(()),
@@ -474,9 +481,14 @@ fn every_scan_event_precedes_its_storage_operation_and_rejection_fuses() {
 #[test]
 fn processing_and_returned_bytes_are_authorized_before_decode() {
     let store = MemoryStore::new();
+    published(
+        &store,
+        RootRef::Empty,
+        [(0, vec![put(b"a", 7)]), (10, vec![put(b"a", 8)])],
+    );
     let mut tx = store.begin_write().unwrap();
-    let k = key(b"a").encode();
-    tx.put(tables::CELL_HISTORY, &k, &[0]).unwrap();
+    // A change row that does not parse is refused before it is read.
+    tx.put(tables::LOG, &change_of_a(), &[0]).unwrap();
     let (result, accounting) = point(&tx, b"a", 0, Budget::Limited(1));
     assert!(matches!(result, Err(RecordError::Metering(_))));
     assert_eq!(accounting.cost, 1);
@@ -484,7 +496,7 @@ fn processing_and_returned_bytes_are_authorized_before_decode() {
         point(&tx, b"a", 0, Budget::Unlimited).0,
         Err(RecordError::Cells(CellError::History(_)))
     ));
-    // The same malformed row must be refused at the scan's pre-copy checkpoint.
+    // The same malformed row must be refused at the scan's checkpoint.
     let (result, accounting) = scan(&tx, 0, Budget::Limited(6));
     assert!(matches!(result, Err(RecordError::Metering(_))));
     assert_eq!(accounting.cost, 6);
@@ -492,14 +504,17 @@ fn processing_and_returned_bytes_are_authorized_before_decode() {
         scan(&tx, 0, Budget::Unlimited).0,
         Err(RecordError::Cells(CellError::History(_)))
     ));
-    tx.delete(tables::CELL_HISTORY, &k).unwrap();
-    tx.put(tables::CELL, &k, &[0]).unwrap();
+    // A live value that does not parse is refused before its bytes return.
+    let k = key(b"a").encode();
+    let live = tx.get(tables::CELL, &k).unwrap().unwrap();
+    let node = row::split(&live).unwrap().1;
+    tx.put(tables::CELL, &k, &row::join(&[0], &node)).unwrap();
     assert!(matches!(
-        point(&tx, b"a", 0, Budget::Limited(2)).0,
+        point(&tx, b"a", 10, Budget::Limited(1)).0,
         Err(RecordError::Metering(_))
     ));
     assert!(matches!(
-        point(&tx, b"a", 0, Budget::Unlimited).0,
+        point(&tx, b"a", 10, Budget::Unlimited).0,
         Err(RecordError::Cells(CellError::Value(_)))
     ));
 }
@@ -508,9 +523,10 @@ fn processing_and_returned_bytes_are_authorized_before_decode() {
 fn storage_failures_keep_only_admitted_charges() {
     let store = MemoryStore::new();
     scan_fixture(&store);
+    // b's live row, then its dead row, then its change row.
     for (access, cost) in [
-        (Access::Lookup(tables::CELL_HISTORY), 1),
-        (Access::Lookup(tables::CELL_CHANGE_SET), 37),
+        (Access::Lookup(tables::CELL), 1),
+        (Access::Lookup(tables::LOG), 3),
     ] {
         let mut tx = observed(store.begin_read().unwrap());
         tx.fail = Some(access);
@@ -569,48 +585,46 @@ fn full_record_prepays_only_returned_bytes_and_checks_counters_before_copying() 
 }
 
 fn retention_contract(store: &impl Store) {
-    let mut tx = store.begin_write().unwrap();
-    let k = key(b"a").encode();
-    let value = CellValue::from_u64(7);
-    for commit in [1, 100, 1000] {
-        tables::HISTORY
-            .record(&mut tx, &k, commit, Some(value.encoded_bytes()))
-            .unwrap();
-    }
-    tables::HISTORY
-        .record(&mut tx, &key(b"old").encode(), 100, None)
-        .unwrap();
-    tx.put(tables::CELL, &k, value.encoded_bytes()).unwrap();
-    tx.commit().unwrap();
+    published(
+        store,
+        RootRef::Empty,
+        [
+            (0, vec![put(b"a", 7), put(b"old", 7)]),
+            (1, vec![put(b"a", 8)]),
+            (100, vec![put(b"a", 9), delete(b"old")]),
+            (1000, vec![put(b"a", 10)]),
+        ],
+    );
     let old = store.begin_read().unwrap();
     let (old_value, old_point) = point(&old, b"a", 500, Budget::Unlimited);
     let (old_rows, old_scan) = scan(&old, 500, Budget::Unlimited);
+    // Test-only cleanup below T, as pruning drops history below its floor.
+    let k = key(b"a").encode();
+    let gone = key(b"old").encode();
     let mut tx = store.begin_write().unwrap();
-    assert_eq!(
-        tables::HISTORY
-            .prune_batch(&mut tx, 100, 3, |_, _| true)
-            .unwrap(),
-        Some(100)
-    );
+    for commit in [1, 100] {
+        tx.delete(tables::LOG, &log_key(commit, kind::CELL_CHANGE, &k))
+            .unwrap();
+    }
+    tx.delete(tables::LOG, &log_key(100, kind::CELL_CHANGE, &gone))
+        .unwrap();
+    tx.delete(tables::CELL, &grave_key(&gone)).unwrap();
     tx.commit().unwrap();
     let tx = store.begin_read().unwrap();
     let (value, new_point) = point(&tx, b"a", 500, Budget::Unlimited);
     let (rows, new_scan) = scan(&tx, 500, Budget::Unlimited);
     assert_eq!(value.unwrap(), old_value.unwrap());
     assert_eq!(rows.unwrap(), old_rows.unwrap());
-    assert_eq!(old_point.ledger.count("read.commit_set"), 1);
-    assert_eq!(new_point.ledger.count("read.commit_set"), 1);
-    assert_eq!(
-        old_point.ledger.count("read.byte") - new_point.ledger.count("read.byte"),
-        4
-    );
+    // A point read walks the same rows; a scan no longer passes the pruned
+    // dead row.
+    assert_eq!(ledger(&old_point.ledger), ledger(&new_point.ledger));
     assert!(old_scan.cost > new_scan.cost);
     assert!(old_scan.ledger.count("read.cell_scan") > new_scan.ledger.count("read.cell_scan"));
     assert!(scan(&tx, 500, Budget::Limited(new_scan.cost)).0.is_ok());
     assert!(scan(&old, 500, Budget::Limited(new_scan.cost)).0.is_err());
 }
 #[test]
-fn retention_changes_quantities_and_totals_but_not_the_flat_processing_unit() {
+fn retention_changes_scan_totals_but_not_point_reads() {
     retention_contract(&MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     retention_contract(&MdbxStore::open(dir.path()).unwrap());
@@ -619,20 +633,26 @@ fn retention_changes_quantities_and_totals_but_not_the_flat_processing_unit() {
 #[test]
 fn index_point_container_and_term_hooks_authorize_each_operation() {
     let store = MemoryStore::new();
-    let mut tx = store.begin_write().unwrap();
     let term = IndexTerm::new("color", golemdb_cells::CellType::Str, b"blue").unwrap();
-    for hi in 0..2 {
-        let k = IndexKey {
-            term: term.clone(),
-            container_id: ContainerId::new(hi).unwrap(),
-        };
-        let bytes = BitmapContainer::from_values(k.container_id, [1])
-            .encode()
-            .unwrap();
-        index::HISTORY
-            .record(&mut tx, &k.encode(), 10, Some(&bytes))
-            .unwrap();
-    }
+    let postings = |add| {
+        (0..2)
+            .map(|hi: u64| {
+                let (term, record_id) = (term.clone(), (hi << 16) + 1);
+                match add {
+                    true => PostingChange::Add { term, record_id },
+                    false => PostingChange::Remove { term, record_id },
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    // Both containers deleted at 10.
+    let mut tx = store.begin_write().unwrap();
+    let index = Index::new(&Keccak256Hasher);
+    let root = index
+        .apply(&mut tx, 0, RootRef::Empty, postings(true))
+        .unwrap()
+        .root;
+    index.apply(&mut tx, 10, root, postings(false)).unwrap();
     tx.commit().unwrap();
     let k = IndexKey {
         term: term.clone(),
@@ -651,12 +671,13 @@ fn index_point_container_and_term_hooks_authorize_each_operation() {
             |_, raw| Ok(raw.unwrap().len()),
         )
         .unwrap();
+    // The live row, absent; the dead row; the deletion's change row.
     assert_eq!(
         events,
         [
-            ReadOperation::Lookup(index::INDEX_HISTORY),
-            ReadOperation::CommitSet { encoded_bytes: 30 },
-            ReadOperation::Lookup(index::INDEX_CHANGE_SET)
+            ReadOperation::Lookup(index::INDEX),
+            ReadOperation::Lookup(index::INDEX),
+            ReadOperation::Lookup(index::LOG)
         ]
     );
     // Rejection at every generic event, including term assembly lookahead.
@@ -672,11 +693,10 @@ fn index_point_container_and_term_hooks_authorize_each_operation() {
                     return Err(IndexError::Storage(StorageError::Full));
                 }
                 seen += 1;
-                match event {
-                    ReadOperation::Lookup(t) => authorized.push(Access::Lookup(t)),
-                    ReadOperation::Advance(t) => authorized.push(Access::Advance(t)),
-                    ReadOperation::CommitSet { .. } => {}
-                }
+                authorized.push(match event {
+                    ReadOperation::Lookup(t) => Access::Lookup(t),
+                    ReadOperation::Advance(t) => Access::Advance(t),
+                });
                 Ok(())
             },
             |_, _, _| Ok(()),
