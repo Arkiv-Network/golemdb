@@ -581,7 +581,7 @@ fn reads_before_the_pruning_window_are_refused() {
 #[test]
 fn publication_prunes_rows_before_the_history_floor() {
     use golemdb_immutable_data::metadata;
-    use golemdb_pruning::{MAX_WAIT_COMMITS, Pruner};
+    use golemdb_pruning::Pruner;
 
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new();
@@ -589,9 +589,8 @@ fn publication_prunes_rows_before_the_history_floor() {
         .with_immutable_data_directory(dir.path())
         .with_pruning(PruningConfig::new(1));
     let db = Database::from_store(store.clone(), &config).unwrap();
-    // Every commit adds history, so the history sweep moves the floor once the
-    // oldest due row has waited MAX_WAIT_COMMITS commits.
-    let head = MAX_WAIT_COMMITS + 3;
+    // Every commit adds history, so every commit's history sweep moves the floor.
+    let head = 8;
     for n in 1..=head {
         let id = db.begin().unwrap();
         db.immutable_data_append(id, "events", Some(key(n as u8)), row(n as u8))
@@ -600,7 +599,7 @@ fn publication_prunes_rows_before_the_history_floor() {
     }
     let tx = store.begin_read().unwrap();
     let floor = Pruner::history_floor(&tx, head).unwrap();
-    assert!(floor > 2, "{floor}");
+    assert_eq!(floor, head - 1);
     // Commit n appended row n - 1. The last range before the floor stays.
     assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
     assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), None);

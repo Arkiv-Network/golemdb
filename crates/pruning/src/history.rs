@@ -2,7 +2,7 @@
 
 use golemdb_storage::{ReadTransaction, Table, WriteTransaction};
 
-use crate::{Batch, PruningConfig, PruningError, Result};
+use crate::{PruningConfig, PruningError, Result};
 
 const SUPERBLOCK: Table = Table("Superblock");
 const HISTORY_FLOOR: &[u8] = b"history_floor";
@@ -28,17 +28,14 @@ pub(super) fn sweep(
     tx: &mut impl WriteTransaction,
     head: u64,
     cutoff: u64,
-    batch: Batch,
+    max_rows: usize,
 ) -> Result<()> {
     let mut highest = None;
     for tables in [
         golemdb_cells::tables::HISTORY,
         golemdb_index::tables::HISTORY,
     ] {
-        let removed = tables.prune_batch(tx, cutoff, batch.max, |rows, oldest| {
-            batch.ready(rows, oldest, cutoff)
-        })?;
-        highest = highest.max(removed);
+        highest = highest.max(tables.prune(tx, cutoff, max_rows)?);
     }
     if let Some(highest) = highest
         && highest > read_floor(tx, head)?
@@ -204,7 +201,6 @@ mod sweep_tests {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().unwrap();
         initialize(&mut tx).unwrap();
-        // Split the cell changes at commit 5 across batches.
         for (commit, key) in [
             (1, b"a"),
             (2, b"a"),
@@ -216,51 +212,43 @@ mod sweep_tests {
             CELLS.record(&mut tx, key, commit, None).unwrap();
         }
         INDEX.record(&mut tx, b"i", 3, None).unwrap();
-        let batch = Batch {
-            min: 3,
-            max: 3,
-            max_wait: 4,
-        };
-        sweep(&mut tx, 10, 4, batch).unwrap();
-        assert_eq!(read_floor(&tx, 10).unwrap(), 0);
-        sweep(&mut tx, 10, 5, batch).unwrap();
+        // Two rows per table and sweep: the index drains at once, the cells
+        // over four sweeps, and commit 5's changes are split between two.
+        sweep(&mut tx, 10, 5, 2).unwrap();
+        assert_eq!(read_floor(&tx, 10).unwrap(), 3);
+        assert!(tx.get(INDEX.history, b"i").unwrap().is_none());
+        sweep(&mut tx, 10, 5, 2).unwrap();
         assert_eq!(read_floor(&tx, 10).unwrap(), 5);
         assert_eq!(
             CELLS.read_commits(&tx, b"a").unwrap(),
             [9].into_iter().collect()
         );
         assert!(
-            tx.get(CELLS.changeset, &changeset_key(5, b"b"))
+            tx.get(CELLS.changeset, &changeset_key(5, b"c"))
                 .unwrap()
                 .is_some()
         );
-        assert!(tx.get(INDEX.history, b"i").unwrap().is_some());
-        sweep(&mut tx, 11, 7, batch).unwrap(); // Index is old enough, cells still wait.
+        sweep(&mut tx, 11, 5, 2).unwrap();
         assert_eq!(read_floor(&tx, 11).unwrap(), 5);
-        assert!(tx.get(INDEX.history, b"i").unwrap().is_none());
-        sweep(&mut tx, 12, 9, batch).unwrap();
+        assert!(tx.get(CELLS.history, b"c").unwrap().is_none());
+        sweep(&mut tx, 12, 9, 2).unwrap();
         assert_eq!(read_floor(&tx, 12).unwrap(), 9);
-        assert!(tx.get(CELLS.history, b"b").unwrap().is_none());
-        sweep(&mut tx, 100, 100, batch).unwrap();
+        assert!(tx.get(CELLS.history, b"a").unwrap().is_none());
+        sweep(&mut tx, 100, 100, 2).unwrap();
         assert_eq!(read_floor(&tx, 100).unwrap(), 9);
     }
 
     #[test]
-    fn malformed_keys_and_bitmaps_abort_the_batch() {
+    fn malformed_keys_and_bitmaps_abort_the_sweep() {
         let db = MemoryStore::new();
         let mut tx = db.begin_write().unwrap();
         initialize(&mut tx).unwrap();
         INDEX.record(&mut tx, b"i", 1, None).unwrap();
         tx.commit().unwrap();
-        let batch = Batch {
-            min: 1,
-            max: 10,
-            max_wait: 0,
-        };
         let mut tx = db.begin_write().unwrap();
         tx.put(INDEX.changeset, &[0; 7], b"").unwrap();
         assert!(matches!(
-            sweep(&mut tx, 2, 2, batch),
+            sweep(&mut tx, 2, 2, 10),
             Err(PruningError::History(
                 HistoryError::InvalidChangesetKey { .. }
             ))
@@ -269,12 +257,12 @@ mod sweep_tests {
         let mut tx = db.begin_write().unwrap();
         tx.put(INDEX.history, b"i", b"malformed").unwrap();
         assert!(matches!(
-            sweep(&mut tx, 2, 2, batch),
+            sweep(&mut tx, 2, 2, 10),
             Err(PruningError::History(HistoryError::InvalidCommits { .. }))
         ));
         tx.abort();
         let mut tx = db.begin_write().unwrap();
-        sweep(&mut tx, 2, 2, batch).unwrap();
+        sweep(&mut tx, 2, 2, 10).unwrap();
         assert_eq!(read_floor(&tx, 2).unwrap(), 1);
     }
 }

@@ -3,12 +3,12 @@
 //! [`Pruner::register_tries`] and [`Pruner::sweep_tries`] run inside each
 //! commit's transaction. They garbage-collect superseded trie rows: a row
 //! superseded at commit `s` is reached only by roots before `s`, so it may be
-//! deleted once `s ≤ head − window`. Due rows are deleted in batches, sorted by
-//! table and key, so rows sharing a page are deleted together.
-//! [`Pruner::prune_commit_keyed_rows`] drops a caller's own rows keyed by
-//! commit, such as `Roots`, outside the window. [`Pruner::sweep_history`] groups
-//! eligible pre-images by item to update each bitmap once, then deletes the
-//! pre-images in changeset order in the same transaction.
+//! deleted once `s ≤ head − window`. [`Pruner::prune_commit_keyed_rows`] drops
+//! a caller's own rows keyed by commit, such as `Roots`, outside the window.
+//! [`Pruner::sweep_history`] groups eligible pre-images by item to update each
+//! bitmap once, then deletes the pre-images in changeset order in the same
+//! transaction. Both sweeps run every commit, capped by [`MAX_SWEEP_ROWS`]; the
+//! rest wait for the next commits.
 
 mod error;
 mod gc;
@@ -21,39 +21,9 @@ use std::ops::Bound;
 
 use golemdb_storage::{ReadTransaction, Table, WriteTransaction, scan};
 
-/// Due rows a sweep waits for before deleting a batch, so each batch is large
-/// enough for rows sharing a page to be deleted together.
-pub const MIN_BATCH_ROWS: usize = 10_000;
-
-/// Maximum rows selected per batch, independently for trie GC and each changeset table.
-pub const MAX_BATCH_ROWS: usize = 40_000;
-
-/// Commits a due row waits at most: past this, a sweep deletes a smaller batch,
-/// so a quiet node still drains.
-pub const MAX_WAIT_COMMITS: u64 = 50;
-
-/// When a sweep deletes a batch, and how large one may be.
-#[derive(Clone, Copy)]
-struct Batch {
-    /// Due rows to wait for.
-    min: usize,
-    /// Most rows to delete.
-    max: usize,
-    /// Commits the oldest due row may wait before a smaller batch goes.
-    max_wait: u64,
-}
-
-impl Batch {
-    const DEFAULT: Self = Self {
-        min: MIN_BATCH_ROWS,
-        max: MAX_BATCH_ROWS,
-        max_wait: MAX_WAIT_COMMITS,
-    };
-
-    fn ready(self, rows: usize, oldest: u64, cutoff: u64) -> bool {
-        rows >= self.min || cutoff - oldest >= self.max_wait
-    }
-}
+/// Most rows one commit deletes, independently for trie GC and each changeset
+/// table. Due rows past it wait for the next commits.
+pub const MAX_SWEEP_ROWS: usize = 40_000;
 
 /// Node-local pruning settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,17 +112,15 @@ impl Pruner {
     }
 
     /// Delete the oldest rows superseded at or before `head − window`, at most
-    /// [`MAX_BATCH_ROWS`], once at least [`MIN_BATCH_ROWS`] are due or the
-    /// oldest has been due for [`MAX_WAIT_COMMITS`] commits; otherwise delete
-    /// nothing. Commits that delete a batch take longer than the others.
+    /// [`MAX_SWEEP_ROWS`].
     pub fn sweep_tries(&self, tx: &mut impl WriteTransaction, head: u64) -> Result<()> {
-        gc::sweep(tx, self.cutoff(head), Batch::DEFAULT)
+        gc::sweep(tx, self.cutoff(head), MAX_SWEEP_ROWS)
     }
 
-    /// Prune due cell and index-container pre-images. Each table has its own
-    /// batch under the trie GC thresholds. Abort the writer on error.
+    /// Prune the oldest due cell and index-container pre-images, at most
+    /// [`MAX_SWEEP_ROWS`] per table. Abort the writer on error.
     pub fn sweep_history(&self, tx: &mut impl WriteTransaction, head: u64) -> Result<()> {
-        history::sweep(tx, head, self.cutoff(head), Batch::DEFAULT)
+        history::sweep(tx, head, self.cutoff(head), MAX_SWEEP_ROWS)
     }
 
     /// Delete every row of `table` keyed by a big-endian commit before
