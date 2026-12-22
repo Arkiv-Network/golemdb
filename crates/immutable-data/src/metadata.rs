@@ -86,8 +86,10 @@ pub fn bind_key(
 
 /// Delete a segment's key bindings below the first ordinal kept by `floor`
 /// and its ranges before the last range before `floor`, oldest first, at most
-/// `max_rows` rows, ranges first with at most half. The last range stays, as
-/// recovery and reads start from it.
+/// `max_rows` rows, ranges first with at most half. Shares round up, so a call
+/// that finds anything due deletes at least one range or binding, even if that
+/// takes one row more than `max_rows`. The last range stays, as recovery and
+/// reads start from it.
 /// Returns the number of rows deleted.
 pub fn prune(
     tx: &mut impl WriteTransaction,
@@ -107,7 +109,7 @@ pub fn prune(
         Bound::Included(range_key(segment, 0)),
         Bound::Excluded(range_key(segment, last)),
     )?
-    .take(max_rows / 2)
+    .take(max_rows.div_ceil(2))
     .map(|row| row.map(|(key, _)| key))
     .collect::<golemdb_storage::Result<Vec<_>>>()?;
     let bindings = scan(
@@ -116,7 +118,7 @@ pub fn prune(
         Bound::Included(reverse(segment, 0)),
         Bound::Excluded(reverse(segment, kept.end)),
     )?
-    .take((max_rows - ranges.len()) / 2)
+    .take((max_rows - ranges.len()).div_ceil(2))
     .map(|row| {
         let (reverse_key, key) = row?;
         let key = ImmutableDataKey::try_from(key.as_slice())
