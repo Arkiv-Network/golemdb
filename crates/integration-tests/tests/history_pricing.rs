@@ -586,12 +586,7 @@ fn retention_contract(store: &impl Store) {
     let (old_value, old_point) = point(&old, b"a", 500, Budget::Unlimited);
     let (old_rows, old_scan) = scan(&old, 500, Budget::Unlimited);
     let mut tx = store.begin_write().unwrap();
-    assert_eq!(
-        tables::HISTORY
-            .prune_batch(&mut tx, 100, 3, |_, _| true)
-            .unwrap(),
-        Some(100)
-    );
+    assert_eq!(tables::HISTORY.prune(&mut tx, 100, 3).unwrap(), Some(100));
     tx.commit().unwrap();
     let tx = store.begin_read().unwrap();
     let (value, new_point) = point(&tx, b"a", 500, Budget::Unlimited);
