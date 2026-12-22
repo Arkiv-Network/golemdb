@@ -1096,6 +1096,23 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
     ));
 }
 
+/// A one-row cap still makes progress: a range, or a binding's two rows, per call.
+#[test]
+fn prune_with_a_one_row_cap_still_drains() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    for (commit, range) in [(1, 0..2), (2, 2..3), (5, 3..4)] {
+        for ordinal in range.clone() {
+            metadata::bind_key(&mut tx, 0, ImmutableDataKey([ordinal as u8; 32]), ordinal).unwrap();
+        }
+        metadata::record_commit_range(&mut tx, 0, commit, range).unwrap();
+    }
+    let deleted: Vec<_> = (0..7)
+        .map(|_| metadata::prune(&mut tx, 0, 9, 1).unwrap())
+        .collect();
+    assert_eq!(deleted, [1, 1, 2, 2, 2, 2, 0]);
+}
+
 #[test]
 fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
     let store = MemoryStore::new();
