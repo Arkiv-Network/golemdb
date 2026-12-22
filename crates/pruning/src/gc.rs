@@ -166,6 +166,20 @@ mod tests {
         assert!(keys_of(&tx, CELL_TRIE).is_empty());
     }
 
+    /// The pruner sweeps at most its configured rows per call.
+    #[test]
+    fn sweep_tries_takes_the_configured_max_rows() {
+        let db = MemoryStore::new();
+        let max_rows = std::num::NonZeroUsize::new(2).unwrap();
+        let pruner = Pruner::new(PruningConfig::new(0).with_max_sweep_rows(max_rows));
+        let mut tx = db.begin_write().unwrap();
+        supersede(&mut tx, 1, &[[1], [2], [3]]);
+        pruner.sweep_tries(&mut tx, 1).unwrap();
+        assert_eq!(keys_of(&tx, CELL_TRIE), [[3]]);
+        pruner.sweep_tries(&mut tx, 1).unwrap();
+        assert!(keys_of(&tx, CELL_TRIE).is_empty());
+    }
+
     /// Registering alone deletes nothing, even of rows already due.
     #[test]
     fn registering_does_not_sweep() {

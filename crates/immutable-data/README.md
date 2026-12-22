@@ -174,8 +174,8 @@ readers and recovery depend on it.
 
 `metadata::prune(tx, segment_id, floor, max_rows)` deletes a segment's key
 bindings below the first ordinal the floor keeps, and its ranges before the last
-range before `floor`, oldest first, at most `max_rows` rows. The last range stays;
-its keys go.
+range before `floor`, oldest first, at most `max_rows` rows, or one row more so
+a call with anything due always makes progress. The last range stays; its keys go.
 With pruning on, publication raises each segment's floor (`metadata::raise_floor`)
 to the start of its retention window, then runs it with that floor. A segment kept
 in full is never pruned further.
