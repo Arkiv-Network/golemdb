@@ -1,5 +1,121 @@
 use super::*;
 
+#[test]
+fn empty_current_shard_follows_head_even_when_no_ordinals_change() {
+    let _files = FILE_TESTS.read().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStore::open(dir.path().join("kv")).unwrap();
+    seed(&store);
+    let files = dir.path().join("files");
+    let open = || {
+        let storage = ImmutableDataStorage::open(config(), [7; 32], &files).unwrap();
+        Branches::new(store.clone(), Keccak256Hasher, Some(storage), None).unwrap()
+    };
+    let shard =
+        |name: &str, start: u64| files.join(format!("segment-{name}-{start}-{}.jar", start + 2));
+    let mut branches = open();
+    assert!(shard("events", 0).is_file());
+    assert!(shard("receipts", 0).is_file());
+    commit_row(&branches, 1);
+    for n in 2..=6 {
+        assert_eq!(branches.commit(branches.begin().unwrap()).unwrap().get(), n);
+        let current = n / 2 * 2;
+        for start in (0..=current).step_by(2) {
+            assert_eq!(
+                shard("events", start).exists(),
+                start == 0 || start == current
+            );
+            assert_eq!(shard("receipts", start).exists(), start == current);
+        }
+    }
+    // Both segments need a new current file, even though neither lost rows.
+    branches.rewind(CommitId::new(3)).unwrap();
+    for name in ["events", "receipts"] {
+        assert!(!shard(name, 6).exists());
+        assert_eq!(shard(name, 2).metadata().unwrap().len(), 0);
+    }
+    drop(branches);
+    let branches = open();
+    let id = branches.begin().unwrap();
+    for (name, ordinal) in [("events", 1), ("receipts", 0)] {
+        assert_eq!(
+            branches
+                .immutable_data_append(id, name, None, row(4))
+                .unwrap(),
+            ordinal
+        );
+    }
+    branches.commit(id).unwrap();
+    assert!(shard("events", 0).is_file());
+    for name in ["events", "receipts"] {
+        assert!(!shard(name, 2).exists());
+        assert!(shard(name, 4).is_file());
+    }
+}
+
+#[test]
+fn rewind_to_empty_span_after_pruning_preserves_nonzero_ordinal() {
+    use golemdb_pruning::{PruningConfig, SegmentRetention};
+
+    let _files = FILE_TESTS.read().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStore::open(dir.path().join("kv")).unwrap();
+    seed(&store);
+    let files = dir.path().join("files");
+    let open = || {
+        let mut cfg = config();
+        cfg.shard_span = 50;
+        let storage = ImmutableDataStorage::open(cfg, [7; 32], &files).unwrap();
+        let reader = storage.reader();
+        // Only events can lose the predecessor shard. State still covers genesis.
+        let pruning = Some(
+            PruningConfig::new(100).with_segment_retention("events", SegmentRetention::Window(20)),
+        );
+        let branches =
+            Branches::new(store.clone(), Keccak256Hasher, Some(storage), pruning).unwrap();
+        (branches, reader)
+    };
+    let (mut branches, mut reader) = open();
+    for n in 1..=49 {
+        commit_row(&branches, n);
+    }
+    for _ in 50..=70 {
+        branches.commit(branches.begin().unwrap()).unwrap();
+    }
+    assert_eq!(commit_row(&branches, 71).get(), 71);
+    assert!(!files.join("segment-events-0-50.jar").exists());
+    let current = files.join("segment-events-50-100.jar");
+    assert!(current.metadata().unwrap().len() > 0);
+    branches.rewind(CommitId::new(70)).unwrap();
+    assert_eq!(current.metadata().unwrap().len(), 0);
+    let tx = store.begin_read().unwrap();
+    assert_eq!(metadata::floor(&tx, 0, 70).unwrap(), 51);
+    assert_eq!(metadata::floor(&tx, 1, 70).unwrap(), 0);
+    assert_eq!(metadata::end_ordinal_at(&tx, 0, 70).unwrap(), 49);
+    assert_eq!(metadata::commit_range(&tx, 0, 70).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(71)).unwrap(), None);
+    drop(tx);
+    // Reuse the ordinal both immediately and after recovering the empty shard.
+    for reopen in [false, true] {
+        if reopen {
+            drop(branches);
+            drop(reader);
+            (branches, reader) = open();
+        }
+        let id = branches.begin().unwrap();
+        assert_eq!(
+            branches
+                .immutable_data_append(id, "events", Some(key(71)), row(99))
+                .unwrap(),
+            49
+        );
+        assert_eq!(branches.commit(id).unwrap().get(), 71);
+        assert_eq!(number(&store, &reader, 49), 99);
+        branches.rewind(CommitId::new(70)).unwrap();
+        assert_eq!(current.metadata().unwrap().len(), 0);
+    }
+}
+
 fn sparse_rewind(store: impl Store + Clone, directory: Option<&Path>) {
     seed(&store);
     let mut config = config();
@@ -403,6 +519,15 @@ fn rewind_restart_before_and_after_database_publication() {
                 Branches::new(store.clone(), Keccak256Hasher, Some(storage), None).unwrap();
             let head = if mode == 6 { 3 } else { 1 };
             assert_eq!(branches.head().unwrap().get(), head);
+            // Receipts never had any rows. After a durable rewind the old
+            // empty span is gone, and recovery must recreate the target one.
+            for start in [0, 2] {
+                let path = dir
+                    .path()
+                    .join("files")
+                    .join(format!("segment-receipts-{start}-{}.jar", start + 2));
+                assert_eq!(path.is_file(), start == head / 2 * 2);
+            }
             for n in 1..=head {
                 assert_eq!(number(&store, &reader, n - 1), n);
             }

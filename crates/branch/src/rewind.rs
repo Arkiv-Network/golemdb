@@ -63,7 +63,9 @@ pub(super) fn publish(
     golemdb_index::history::rewind(&mut tx, to.get(), head.commit_id.get())?;
     Pruner::rewind_versions(&mut tx, ROOTS, to.get())?;
     let truncations = match &immutable {
-        Some(writer) => writer.storage.rewind_metadata(&mut tx, to.get())?,
+        Some(writer) => writer
+            .storage
+            .rewind_metadata(&mut tx, head.commit_id.get(), to.get())?,
         None => Vec::new(),
     };
 
@@ -79,11 +81,13 @@ pub(super) fn publish(
     }
     let Err(error) = tx.commit() else {
         // The manager still holds exclusive publication rights. The staged
-        // boundaries are durable, so only segments that lost rows need work.
+        // boundaries are durable, including span changes without discarded rows.
         if let Some(writer) = immutable {
-            truncate(writer, truncations).map_err(|source| BranchError::RewindRecovery {
-                commit: to,
-                source: Box::new(source),
+            writer.storage.rewind_files(truncations).map_err(|source| {
+                BranchError::RewindRecovery {
+                    commit: to,
+                    source: Box::new(source.into()),
+                }
             })?;
             writer.storage.set_recovery_required(false);
             writer.recovery_required = false;
@@ -116,17 +120,6 @@ pub(super) fn publish(
         return Err(error.into());
     }
     Err(BranchError::RecoveryRequired)
-}
-
-fn truncate(writer: &mut ImmutableWriter, truncations: Vec<(String, u64)>) -> Result<()> {
-    if truncations.is_empty() {
-        return Ok(());
-    }
-    for (segment, end) in truncations {
-        writer.storage.truncate(&segment, end)?;
-    }
-    writer.storage.sync()?;
-    Ok(())
 }
 
 fn recover(

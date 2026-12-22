@@ -207,17 +207,36 @@ pub fn end_ordinal_at(tx: &impl ReadTransaction, segment: u32, commit: u64) -> S
     Ok(last_range_at(tx, segment, commit)?.map_or(0, |(_, range)| range.end))
 }
 
+/// Physical work to perform only after the new head is durable. A segment
+/// can move to another span even if its exclusive end ordinal doesn't change.
+#[derive(Debug)]
+pub struct SegmentRewind {
+    pub(crate) segment: u32,
+    pub(crate) current: u64,
+    pub(crate) end: u64,
+    /// Last span with published rows that pruning could not have removed.
+    pub(crate) last_required: Option<u64>,
+}
+
 /// Discard a segment's metadata after `commit`, in the caller's publication
-/// transaction. Return the exclusive end to truncate to after publication,
-/// or `None` if no rows were discarded.
+/// transaction. Return the target file state if the span or ordinal changes.
 /// Removed bindings are not restored to older rows: key uniqueness is the
 /// host's responsibility, and rebinding deliberately keeps no history.
 pub(crate) fn rewind(
     tx: &mut impl WriteTransaction,
     segment: u32,
+    head: u64,
     commit: u64,
-) -> StorageResult<Option<u64>> {
-    let end = end_ordinal_at(tx, segment, commit)?;
+    span: u64,
+    floor: u64,
+) -> StorageResult<Option<SegmentRewind>> {
+    let current = crate::backend::span_start(commit, span)?;
+    let last = last_range_at(tx, segment, commit)?;
+    let end = last.as_ref().map_or(0, |(_, range)| range.end);
+    let last_required = last
+        .map(|(id, _)| crate::backend::span_start(id, span))
+        .transpose()?
+        .filter(|&start| start + span > floor);
     let start = reverse(segment, end);
     loop {
         // Release the cursor before editing either direction of the binding.
@@ -285,7 +304,13 @@ pub(crate) fn rewind(
         }
         drop(cursor);
         if keys.is_empty() {
-            return Ok((next_ordinal != end).then_some(end));
+            let moved = next_ordinal != end || head >= current + span;
+            return Ok(moved.then_some(SegmentRewind {
+                segment,
+                current,
+                end,
+                last_required,
+            }));
         }
         for key in keys {
             tx.delete(COMMIT_RANGES, &key)?;
@@ -370,7 +395,8 @@ fn decode_range(bytes: &[u8]) -> StorageResult<Range<u64>> {
 
 /// Recovery inventory, grouped by file span. Reject gaps and future metadata
 /// rather than guessing a truncation boundary. A first range before `floor` may
-/// start above ordinal 0; spans wholly before it are left out, except the newest.
+/// start above ordinal 0. An empty range marks the current file only in this
+/// inventory. Empty batches are never stored in COMMIT_RANGES.
 pub(crate) fn recovery_ranges(
     tx: &impl ReadTransaction,
     segment: u32,
@@ -412,8 +438,10 @@ pub(crate) fn recovery_ranges(
             .and_modify(|r| r.end = range.end)
             .or_insert(range);
     }
-    let newest = ranges.keys().next_back().copied();
-    ranges.retain(|&start, _| Some(start) == newest || start + span > floor);
+    let current = crate::backend::span_start(commit, span)?;
+    ranges.retain(|&start, _| start == current || start + span > floor);
+    let end = end.unwrap_or_default();
+    ranges.entry(current).or_insert(end..end);
     Ok(ranges)
 }
 
@@ -431,7 +459,7 @@ mod tests {
         // A missing range for commit 2 would incorrectly cut the file at 1.
         record_commit_range(&mut tx, 0, 3, 2..3).unwrap();
         assert!(matches!(
-            rewind(&mut tx, 0, 2),
+            rewind(&mut tx, 0, 3, 2, 4, 0),
             Err(Error::Corrupt("noncontiguous published ranges"))
         ));
     }
@@ -455,15 +483,18 @@ mod tests {
         tx.delete(KEYS, &forward(1, binding(599))).unwrap();
         tx.commit().unwrap();
         let mut tx = store.begin_write().unwrap();
-        assert!(matches!(rewind(&mut tx, 1, 1), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            rewind(&mut tx, 1, 600, 1, 1000, 0),
+            Err(Error::Corrupt(_))
+        ));
         tx.abort();
         let mut tx = store.begin_write().unwrap();
         assert_eq!(ordinal_for_key(&tx, 1, binding(1)).unwrap(), Some(1));
         assert_eq!(commit_range(&tx, 1, 600).unwrap(), Some(599..600));
         tx.put(KEYS, &forward(1, binding(599)), &599u64.to_be_bytes())
             .unwrap();
-        assert_eq!(rewind(&mut tx, 1, 1).unwrap(), Some(1));
-        assert_eq!(rewind(&mut tx, 1, 1).unwrap(), None);
+        assert_eq!(rewind(&mut tx, 1, 600, 1, 1000, 0).unwrap().unwrap().end, 1);
+        assert!(rewind(&mut tx, 1, 600, 1, 1000, 0).unwrap().is_none());
         assert_eq!(end_ordinal_at(&tx, 1, 600).unwrap(), 1);
         assert_eq!(ordinal_for_key(&tx, 1, binding(0)).unwrap(), Some(0));
         assert_eq!(ordinal_for_key(&tx, 2, binding(0)).unwrap(), Some(0));
