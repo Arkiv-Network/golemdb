@@ -104,7 +104,7 @@ impl MdbxStore {
         }
         let max_size = isize::try_from(options.max_map_size).map_err(|_| invalid())?;
         let growth_step = isize::try_from(options.growth_step).map_err(|_| invalid())?;
-        std::fs::create_dir_all(path.as_ref()).map_err(|e| StorageError::Backend(e.into()))?;
+        std::fs::create_dir_all(path.as_ref()).map_err(StorageError::Io)?;
         let inner = libmdbx::Database::open_with_options(
             path,
             libmdbx::DatabaseOptions {
@@ -119,7 +119,7 @@ impl MdbxStore {
                 ..Default::default()
             },
         )
-        .map_err(backend)?;
+        .map_err(open_error)?;
         // The wrapper does not expose these limits.
         // Requested as a safe accessor upstream: https://github.com/vorot93/libmdbx-rs/issues/64
         // SAFETY: the environment is successfully opened and remains alive;
@@ -149,6 +149,17 @@ impl MdbxStore {
     /// Physical value limit for normal (non-DUPSORT) tables.
     pub fn max_value_size(&self) -> usize {
         self.limits.value
+    }
+}
+
+/// Opening fails on the path with an OS error code; MDBX's own codes are negative.
+fn open_error(error: libmdbx::Error) -> StorageError {
+    match error {
+        libmdbx::Error::Access => StorageError::Io(std::io::ErrorKind::PermissionDenied.into()),
+        libmdbx::Error::Other(code) if code > 0 => {
+            StorageError::Io(std::io::Error::from_raw_os_error(code))
+        }
+        error => backend(error),
     }
 }
 

@@ -21,6 +21,8 @@ pub enum StorageError {
         max: usize,
     },
     Poisoned(&'static str),
+    /// The OS refused the store's path while opening it.
+    Io(std::io::Error),
     Backend(Box<dyn Error + Send + Sync>),
 }
 
@@ -37,6 +39,7 @@ impl fmt::Display for StorageError {
             Self::KeyTooLarge { actual, max } => write!(f, "key size {actual} exceeds {max}"),
             Self::ValueTooLarge { actual, max } => write!(f, "value size {actual} exceeds {max}"),
             Self::Poisoned(lock) => write!(f, "storage {lock} lock poisoned"),
+            Self::Io(source) => write!(f, "storage I/O error: {source}"),
             Self::Backend(source) => write!(f, "storage backend error: {source}"),
         }
     }
@@ -45,6 +48,7 @@ impl fmt::Display for StorageError {
 impl Error for StorageError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Io(source) => Some(source),
             Self::Backend(source) => Some(source.as_ref()),
             _ => None,
         }

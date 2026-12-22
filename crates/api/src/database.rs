@@ -3,7 +3,9 @@ use crate::open::OpenedStore;
 use std::sync::Arc;
 
 use golemdb_branch::{Branches, read_head};
-use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
+use golemdb_immutable_data::{
+    ImmutableDataReader, ImmutableDataStorage, ImmutableDataStorageError,
+};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot, PricingState};
 use golemdb_pruning::{Pruner, PruningConfig};
@@ -109,10 +111,17 @@ impl Database {
             .immutable_data
             .as_ref()
             .map(|config| match immutable_data_directory {
+                // Opening touches only the directory, so its I/O errors are path failures.
                 Some(directory) => {
-                    ImmutableDataStorage::open(config.clone(), info.genesis_id, directory)
+                    ImmutableDataStorage::open(config.clone(), info.genesis_id, directory).map_err(
+                        |error| match error {
+                            ImmutableDataStorageError::Io(error) => crate::OpenError::Io(error),
+                            error => error.into(),
+                        },
+                    )
                 }
-                None => ImmutableDataStorage::in_memory(config.clone(), info.genesis_id),
+                None => ImmutableDataStorage::in_memory(config.clone(), info.genesis_id)
+                    .map_err(Into::into),
             })
             .transpose()?;
         let pricing = WritePricing::new(
