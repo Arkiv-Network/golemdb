@@ -17,7 +17,7 @@ mod history;
 pub use error::{PruningError, Result};
 pub use gc::STALE;
 
-use std::ops::Bound;
+use std::{collections::BTreeMap, ops::Bound};
 
 use golemdb_storage::{ReadTransaction, Table, WriteTransaction, scan};
 
@@ -56,25 +56,73 @@ impl Batch {
 }
 
 /// Node-local pruning settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruningConfig {
     window: u64,
+    segments: BTreeMap<String, SegmentRetention>,
 }
 
 impl PruningConfig {
     /// Keep every root of the last `window` commits, and the head, readable.
     pub const fn new(window: u64) -> Self {
-        Self { window }
+        Self {
+            window,
+            segments: BTreeMap::new(),
+        }
+    }
+
+    /// Keep immutable-data segment `name` for `retention` instead of `window`.
+    pub fn with_segment_retention(
+        mut self,
+        name: impl Into<String>,
+        retention: SegmentRetention,
+    ) -> Self {
+        self.segments.insert(name.into(), retention);
+        self
     }
 
     /// Number of previous commits retained in addition to the head.
     pub const fn window(&self) -> u64 {
         self.window
     }
+
+    /// Immutable-data segment `name`'s retention: its override, else `window`.
+    pub fn segment_retention(&self, name: &str) -> SegmentRetention {
+        self.segments
+            .get(name)
+            .copied()
+            .unwrap_or(SegmentRetention::Window(self.window))
+    }
+
+    /// The immutable-data segment overrides, by name.
+    pub fn segment_retentions(&self) -> impl Iterator<Item = (&str, SegmentRetention)> {
+        self.segments
+            .iter()
+            .map(|(name, retention)| (name.as_str(), *retention))
+    }
+}
+
+/// How long an immutable-data segment's rows are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentRetention {
+    /// Rows of the last `n` commits, and the head.
+    Window(u64),
+    /// Never pruned.
+    All,
+}
+
+impl SegmentRetention {
+    /// Commits before this may be pruned at `head`; 0 keeps every commit.
+    pub const fn cutoff(self, head: u64) -> u64 {
+        match self {
+            Self::Window(window) => head.saturating_sub(window),
+            Self::All => 0,
+        }
+    }
 }
 
 /// Prunes inside each commit's transaction, by its configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pruner {
     config: PruningConfig,
 }
@@ -85,8 +133,8 @@ impl Pruner {
         Self { config }
     }
 
-    pub const fn config(&self) -> PruningConfig {
-        self.config
+    pub const fn config(&self) -> &PruningConfig {
+        &self.config
     }
 
     /// Initialize pruning metadata in a new database's genesis transaction,
@@ -113,7 +161,7 @@ impl Pruner {
     pub fn earliest(
         tx: &impl ReadTransaction,
         head: u64,
-        config: Option<PruningConfig>,
+        config: Option<&PruningConfig>,
     ) -> Result<u64> {
         history::earliest(tx, head, config)
     }
@@ -125,7 +173,7 @@ impl Pruner {
         tx: &impl ReadTransaction,
         head: u64,
         requested: u64,
-        config: Option<PruningConfig>,
+        config: Option<&PruningConfig>,
     ) -> Result<()> {
         history::validate_target(tx, head, requested, config)
     }

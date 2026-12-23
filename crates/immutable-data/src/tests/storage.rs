@@ -584,8 +584,8 @@ fn recovery_trims_partial_and_synced_tails_and_is_idempotent() {
             let mut storage =
                 ImmutableDataStorage::open(config(compression), [7; 32], dir.path()).unwrap();
             let tx = db.begin_read().unwrap();
-            storage.recover(&tx, 3, 0).unwrap();
-            storage.recover(&tx, 3, 0).unwrap();
+            storage.recover(&tx, 3).unwrap();
+            storage.recover(&tx, 3).unwrap();
             assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1, "{damage}");
             assert_eq!(number(&storage, 0), 42);
             assert!(!path(dir.path(), 4).exists());
@@ -651,7 +651,7 @@ fn recovery_resets_a_failed_active_writer_after_transient_sync_failure() {
             .unwrap(),
         row(42)
     );
-    storage.recover(&tx, 1, 0).unwrap();
+    storage.recover(&tx, 1).unwrap();
     assert_eq!(number(&storage, 0), 42);
     assert_eq!(storage.append("events_v1", 2, &row(44)).unwrap(), 1);
     storage.sync().unwrap();
@@ -683,7 +683,7 @@ fn recovery_never_discards_missing_committed_data_or_future_metadata() {
                 .unwrap();
         }
         let conf = fs::read(path(dir.path(), 0).with_extension("conf")).unwrap();
-        let result = storage.recover(&db.begin_read().unwrap(), 1, 0);
+        let result = storage.recover(&db.begin_read().unwrap(), 1);
         match damage {
             "missing" => assert!(
                 matches!(result,
@@ -798,7 +798,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
             fs::read(path(dir.path(), 0).with_extension("conf")).unwrap(),
             conf
         );
-        storage.recover(&tx, 9, 0).unwrap();
+        storage.recover(&tx, 9).unwrap();
         assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1);
         assert_eq!(
             reader
@@ -903,6 +903,23 @@ fn committed_reader_decodes_high_expansion_columns_and_preserves_projection_orde
 }
 
 #[test]
+fn segment_floors_never_decrease_or_exceed_the_head() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    assert_eq!(metadata::floor(&tx, 0, 0).unwrap(), 0);
+    assert_eq!(metadata::raise_floor(&mut tx, 0, 5).unwrap(), 5);
+    assert_eq!(metadata::raise_floor(&mut tx, 0, 3).unwrap(), 5);
+    assert_eq!(metadata::floor(&tx, 0, 5).unwrap(), 5);
+    assert_eq!(metadata::floor(&tx, 1, 9).unwrap(), 0);
+    assert!(matches!(
+        metadata::floor(&tx, 0, 4),
+        Err(ImmutableDataStorageError::Corrupt(
+            "segment floor exceeds published head"
+        ))
+    ));
+}
+
+#[test]
 fn rebinding_a_key_moves_it_to_the_newer_row() {
     let store = MemoryStore::new();
     let mut tx = store.begin_write().unwrap();
@@ -947,7 +964,7 @@ fn recovery_ranges_may_start_above_zero_only_before_the_floor() {
 fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
     // Each step appends rows at a commit; the shard span is 4 commits.
     let steps = [(1, 2), (2, 1), (5, 1), (9, 1)];
-    let head = 9;
+    let head = 13;
     // (floor, kept shard starts, whether metadata was pruned first). Pruning
     // removes the ranges before the last one before the floor: commit 1 for
     // floor 3, commits 1 and 2 for floor 9, commits 1, 2 and 5 for floor 13.
@@ -978,6 +995,7 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
                 .unwrap();
         }
         storage.sync().unwrap();
+        metadata::raise_floor(&mut tx, 0, floor).unwrap();
         if pruned {
             metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
         }
@@ -987,9 +1005,7 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
         let mut storage =
             ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
                 .unwrap();
-        storage
-            .recover(&db.begin_read().unwrap(), head, floor)
-            .unwrap();
+        storage.recover(&db.begin_read().unwrap(), head).unwrap();
         for start in [0, 4, 8] {
             assert_eq!(
                 path(dir.path(), start).exists(),
@@ -1072,15 +1088,14 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
     // range as the last before the floor, then let recovery delete the files of
     // spans 0 and 4.
     let mut tx = db.begin_write().unwrap();
+    metadata::raise_floor(&mut tx, 0, floor).unwrap();
     metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
     tx.commit().unwrap();
     drop(storage);
     let mut storage =
         ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
             .unwrap();
-    storage
-        .recover(&db.begin_read().unwrap(), head, floor)
-        .unwrap();
+    storage.recover(&db.begin_read().unwrap(), head).unwrap();
     assert!(!path(dir.path(), 0).exists() && !path(dir.path(), 4).exists());
     check(&storage);
     // Here a read below `earliest` reaches the deleted file, and gets `Pruned`.
@@ -1178,7 +1193,15 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
     };
     assert_eq!(get(0).unwrap(), row(0));
     // Floor 13 puts every span before it; the newest file stays, unread.
-    assert_eq!(storage.delete_pruned_files(13).unwrap(), 2);
+    let mut write = db.begin_write().unwrap();
+    metadata::raise_floor(&mut write, 0, 13).unwrap();
+    write.commit().unwrap();
+    assert_eq!(
+        storage
+            .delete_pruned_files(&db.begin_read().unwrap(), 13)
+            .unwrap(),
+        2
+    );
     for (start, kept) in [(0, false), (4, false), (8, true)] {
         assert_eq!(path(dir.path(), start).exists(), kept);
     }
