@@ -110,6 +110,8 @@ impl MdbxStore {
             libmdbx::DatabaseOptions {
                 max_tables: Some(options.max_tables),
                 page_size: Some(libmdbx::PageSize::Set(options.page_size)),
+                // Reuse recently freed pages first.
+                liforeclaim: true,
                 mode: libmdbx::Mode::ReadWrite(libmdbx::ReadWriteOptions {
                     sync_mode: libmdbx::SyncMode::Durable,
                     max_size: Some(max_size),
