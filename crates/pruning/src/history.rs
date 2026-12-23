@@ -13,17 +13,6 @@ pub(crate) fn initialize(tx: &mut impl WriteTransaction) -> Result<()> {
     Ok(tx.insert(SUPERBLOCK, HISTORY_FLOOR, &0u64.to_be_bytes())?)
 }
 
-/// Validate persisted history pruning state against this snapshot's head.
-/// This checks metadata, not the contents of every history row.
-pub(crate) fn validate(tx: &impl ReadTransaction, head: u64, min_retention: u64) -> Result<()> {
-    if read_floor(tx, head)? > head.saturating_sub(min_retention) {
-        return Err(PruningError::InvalidHistoryMetadata(
-            "history floor violates genesis minimum retention",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn sweep(
     tx: &mut impl WriteTransaction,
     head: u64,
@@ -141,6 +130,47 @@ mod tests {
     }
 
     #[test]
+    fn rewind_requires_both_history_and_roots_within_the_local_window() {
+        use crate::Pruner;
+        let store = MemoryStore::new();
+        let mut tx = store.begin_write().unwrap();
+        initialize(&mut tx).unwrap();
+        for (head, floor, root, window, earliest) in [
+            (0, 0, 0, None, 0),
+            (10, 0, 0, Some(0), 10),
+            (10, 0, 0, Some(u64::MAX), 0),
+            (10, 6, 8, None, 8),
+            (10, 8, 6, Some(100), 8),
+            (10, 5, 6, Some(2), 8),
+            (8, 8, 8, Some(2), 8),
+        ] {
+            tx.put(SUPERBLOCK, HISTORY_FLOOR, &u64::to_be_bytes(floor))
+                .unwrap();
+            let config = window.map(PruningConfig::new);
+            let check =
+                |requested| Pruner::validate_rewind(&tx, head, requested, root, config.as_ref());
+            check(earliest).unwrap();
+            check(head).unwrap();
+            assert!(matches!(
+                check(head + 1),
+                Err(PruningError::CommitInFuture { .. })
+            ));
+            if earliest > 0 {
+                let error = check(earliest - 1).unwrap_err();
+                if earliest > floor.max(root) {
+                    assert!(
+                        matches!(error, PruningError::CommitOutsideHistory { earliest: limit, .. } if limit == earliest)
+                    );
+                } else {
+                    assert!(
+                        matches!(error, PruningError::RewindPruned { earliest: limit, .. } if limit == earliest)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn target_validation_never_infers_coverage_from_missing_or_invalid_metadata() {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().unwrap();
@@ -160,20 +190,20 @@ mod tests {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().unwrap();
         assert!(matches!(
-            validate(&tx, 0, 0),
+            read_floor(&tx, 0),
             Err(PruningError::InvalidHistoryMetadata(_))
         ));
         initialize(&mut tx).unwrap();
-        validate(&tx, 0, 0).unwrap();
+        assert_eq!(read_floor(&tx, 0).unwrap(), 0);
         assert_eq!(
             tx.get(SUPERBLOCK, HISTORY_FLOOR).unwrap(),
             Some(0u64.to_be_bytes().to_vec())
         );
         tx.put(SUPERBLOCK, HISTORY_FLOOR, &5u64.to_be_bytes())
             .unwrap();
-        validate(&tx, 5, 0).unwrap();
+        assert_eq!(read_floor(&tx, 5).unwrap(), 5);
         assert!(matches!(
-            validate(&tx, 4, 0),
+            read_floor(&tx, 4),
             Err(PruningError::InvalidHistoryMetadata(_))
         ));
         assert!(matches!(
@@ -186,7 +216,7 @@ mod tests {
         );
         tx.put(SUPERBLOCK, HISTORY_FLOOR, &[0; 7]).unwrap();
         assert!(matches!(
-            validate(&tx, 5, 0),
+            read_floor(&tx, 5),
             Err(PruningError::InvalidHistoryMetadata(_))
         ));
     }

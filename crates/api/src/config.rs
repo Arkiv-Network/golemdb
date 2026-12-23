@@ -25,7 +25,7 @@ pub struct Genesis {
     pub hash_function: HashAlgorithm,
     pub cell_limits: CellLimits,
     pub record_limits: RecordLimits,
-    /// Minimum number of previous commits every node must retain for the host.
+    /// Minimum pruning window in previous commits. A reorg can consume this window.
     pub min_retention: u64,
     /// Initial model 1 and explicit weights; missing weights remain unpriced.
     pub metering: PricingConfig,

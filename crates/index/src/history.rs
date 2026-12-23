@@ -38,7 +38,22 @@
 use golemdb_history::{CommitSet, HistoryError};
 use golemdb_storage::WriteTransaction;
 
-use crate::{BitmapError, ContainerValueChange, Result, tables};
+use crate::{BitmapContainer, BitmapError, ContainerValueChange, IndexKey, Result, tables};
+
+/// Restore each changed container at `target` and discard its later history.
+/// The caller restores the target's trie and must abort on any error.
+pub fn rewind(tx: &mut impl WriteTransaction, target: u64, head: u64) -> Result<()> {
+    tables::HISTORY.rewind(tx, target, head, |tx, key, preimage| {
+        let container = IndexKey::decode(key)?;
+        if let Some(bytes) = preimage {
+            BitmapContainer::decode(container.container_id, bytes)?;
+            tx.put(tables::INDEX, key, bytes)?;
+        } else {
+            tx.delete(tables::INDEX, key)?;
+        }
+        Ok(())
+    })
+}
 
 /// The commit whose pre-image of container `key` is its value at `target`,
 /// from the key's encoded `commits`: the first to change it after `target`.

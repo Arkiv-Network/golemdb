@@ -144,10 +144,53 @@ impl Pruner {
         history::initialize(tx)
     }
 
-    /// Validate persisted pruning metadata against the snapshot head and genesis minimum,
-    /// including when pruning is disabled. Does not repair metadata or scan history.
-    pub fn validate(tx: &impl ReadTransaction, head: u64, min_retention: u64) -> Result<()> {
-        history::validate(tx, head, min_retention)
+    /// Validate persisted pruning metadata even when pruning is disabled.
+    /// Rewind may have consumed the entire configured window.
+    pub fn validate(tx: &impl ReadTransaction, head: u64) -> Result<()> {
+        history::read_floor(tx, head).map(|_| ())
+    }
+
+    /// A rewind needs both retained history and a walkable pair of roots.
+    /// The caller reads the oldest root in this same transaction. Root pruning
+    /// and trie GC use the same cutoff, even when history cleanup lags behind.
+    pub fn validate_rewind(
+        tx: &impl ReadTransaction,
+        head: u64,
+        requested: u64,
+        oldest_root: u64,
+        config: Option<&PruningConfig>,
+    ) -> Result<()> {
+        if requested > head {
+            return Err(PruningError::CommitInFuture { requested, head });
+        }
+        let floor = history::read_floor(tx, head)?.max(oldest_root);
+        let cutoff = config.map_or(0, |config| head.saturating_sub(config.window()));
+        if requested < cutoff && cutoff > floor {
+            return Err(PruningError::CommitOutsideHistory {
+                requested,
+                earliest: cutoff,
+                head,
+            });
+        }
+        if requested < floor {
+            return Err(PruningError::RewindPruned {
+                requested,
+                earliest: floor,
+            });
+        }
+        Ok(())
+    }
+
+    /// Drop later roots, trie versions and supersession notices together.
+    /// Cancel each discarded notice without deleting the node it names.
+    /// Required even when the node has since disabled pruning.
+    /// The caller must validate that the target is strictly before the current head.
+    pub fn rewind_versions(
+        tx: &mut impl WriteTransaction,
+        roots: Table,
+        target: u64,
+    ) -> Result<()> {
+        gc::rewind_versions(tx, roots, target)
     }
 
     /// The history floor in this snapshot: reads before it are refused. 0 until

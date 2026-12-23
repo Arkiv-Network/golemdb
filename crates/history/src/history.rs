@@ -35,6 +35,38 @@ impl HistoryTables {
         Self { history, changeset }
     }
 
+    pub(crate) fn changeset_commit(&self, key: &[u8]) -> Result<u64> {
+        let prefix = key
+            .first_chunk()
+            .ok_or_else(|| HistoryError::InvalidChangesetKey {
+                table: self.changeset,
+                key: key.to_vec(),
+            })?;
+        Ok(u64::from_be_bytes(*prefix))
+    }
+
+    /// Store the item's commit set, deleting its history row if the set is empty.
+    pub(crate) fn write_commits(
+        &self,
+        tx: &mut impl WriteTransaction,
+        item: &[u8],
+        commits: &CommitSet,
+    ) -> Result<()> {
+        if commits.is_empty() {
+            tx.delete(self.history, item)?;
+        } else {
+            let bytes = commits
+                .encode()
+                .map_err(|source| HistoryError::InvalidCommits {
+                    table: self.history,
+                    key: item.to_vec(),
+                    source,
+                })?;
+            tx.put(self.history, item, &bytes)?;
+        }
+        Ok(())
+    }
+
     /// Read/decode the commit set without work callbacks. Missing history is an
     /// empty set; malformed stored history is an error.
     pub fn read_commits(&self, tx: &impl ReadTransaction, item: &[u8]) -> Result<CommitSet> {
