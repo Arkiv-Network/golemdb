@@ -158,13 +158,13 @@ impl Pruner {
         head: u64,
         requested: u64,
         oldest_root: u64,
-        config: Option<PruningConfig>,
+        config: Option<&PruningConfig>,
     ) -> Result<()> {
         if requested > head {
             return Err(PruningError::CommitInFuture { requested, head });
         }
         let floor = history::read_floor(tx, head)?.max(oldest_root);
-        let cutoff = config.map_or(0, |config| Self::new(config).cutoff(head));
+        let cutoff = config.map_or(0, |config| head.saturating_sub(config.window()));
         if requested < cutoff && cutoff > floor {
             return Err(PruningError::CommitOutsideHistory {
                 requested,

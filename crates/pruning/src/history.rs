@@ -146,9 +146,9 @@ mod tests {
         ] {
             tx.put(SUPERBLOCK, HISTORY_FLOOR, &u64::to_be_bytes(floor))
                 .unwrap();
-            let check = |requested| {
-                Pruner::validate_rewind(&tx, head, requested, root, window.map(PruningConfig::new))
-            };
+            let config = window.map(PruningConfig::new);
+            let check =
+                |requested| Pruner::validate_rewind(&tx, head, requested, root, config.as_ref());
             check(earliest).unwrap();
             check(head).unwrap();
             assert!(matches!(

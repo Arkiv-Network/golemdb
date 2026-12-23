@@ -107,7 +107,8 @@ fn round_trip<S: Store + Clone + Send + Sync + 'static>(store: S) {
 
     let old = store.begin_read().unwrap();
     let original = snapshot(&old);
-    let mut branches = Branches::new(store.clone(), Keccak256Hasher, None, cfg.pruning).unwrap();
+    let mut branches =
+        Branches::new(store.clone(), Keccak256Hasher, None, cfg.pruning.clone()).unwrap();
     let sealed = branches.begin().unwrap();
     branches.seal(sealed).unwrap();
     let head = branches.head().unwrap();

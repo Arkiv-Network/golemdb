@@ -206,7 +206,7 @@ fn rewind_cancels_supersessions_before_reusing_the_suffix() {
     seed(&db, &Keccak256Hasher, 0, &[]);
     let open = |config| Branches::new(db.clone(), Keccak256Hasher, None, config).unwrap();
     let config = Some(PruningConfig::new(2));
-    let branches = open(config);
+    let branches = open(config.clone());
     // The same term spans three containers. Keep an older pending queue
     // entry from commit 2 while undoing the supersessions from commit 3.
     branches
