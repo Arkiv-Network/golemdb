@@ -11,7 +11,7 @@ use golemdb_storage::{
 #[cfg(test)]
 mod tests;
 
-/// Backend capacity settings, not table declarations or logical storage quotas.
+/// Backend settings, not table declarations or logical storage quotas.
 #[derive(Clone, Copy, Debug)]
 pub struct MdbxOptions {
     pub max_tables: u64,
@@ -22,6 +22,8 @@ pub struct MdbxOptions {
     pub page_size: usize,
     /// Fail to open while another process has the environment open.
     pub exclusive: bool,
+    /// Reuse the most recently freed pages first, instead of the oldest.
+    pub liforeclaim: bool,
 }
 
 impl Default for MdbxOptions {
@@ -32,6 +34,7 @@ impl Default for MdbxOptions {
             growth_step: 16 * 1024 * 1024,
             page_size: DEFAULT_PAGE_SIZE,
             exclusive: false,
+            liforeclaim: false,
         }
     }
 }
@@ -114,6 +117,7 @@ impl MdbxStore {
                 max_tables: Some(options.max_tables),
                 page_size: Some(libmdbx::PageSize::Set(options.page_size)),
                 exclusive: options.exclusive,
+                liforeclaim: options.liforeclaim,
                 mode: libmdbx::Mode::ReadWrite(libmdbx::ReadWriteOptions {
                     sync_mode: libmdbx::SyncMode::Durable,
                     max_size: Some(max_size),
