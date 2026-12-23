@@ -1,13 +1,17 @@
 use crate::{
     ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey, ImmutableDataReadOptions,
     ImmutableDataRow, ImmutableDataSchema, ImmutableDataStorageError as Error, StorageResult,
-    backend::Backend, files::NippyJarStorage, memory::MemoryStorage, metadata,
+    backend::{Backend, span_start},
+    files::NippyJarStorage,
+    memory::MemoryStorage,
+    metadata,
 };
 use golemdb_storage::{ReadTransaction, WriteTransaction};
 use std::{
     collections::BTreeMap,
     ops::Range,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex, MutexGuard, RwLock},
 };
 
@@ -39,6 +43,7 @@ pub(crate) struct Catalogue {
     pub config: ImmutableDataConfig,
     pub segments: Vec<Segment>,
     names: BTreeMap<String, usize>,
+    pub recovery_required: AtomicBool,
 }
 impl Catalogue {
     pub(crate) fn segment(&self, name: &str) -> StorageResult<&Segment> {
@@ -86,6 +91,7 @@ impl ImmutableDataStorage {
                 config,
                 segments,
                 names,
+                recovery_required: AtomicBool::new(false),
             }),
             reader: backend.reader(),
             backend: Mutex::new(backend),
@@ -105,16 +111,106 @@ impl ImmutableDataStorage {
         Ok(&self.catalogue.segment(segment)?.schema)
     }
 
+    /// Earliest commit still covered by every segment, including when
+    /// pruning was disabled or a window was widened after an earlier sweep.
+    pub fn rewind_floor(&self, tx: &impl ReadTransaction, head: u64) -> StorageResult<u64> {
+        let mut floor = 0;
+        for segment in &self.catalogue.segments {
+            floor = floor.max(metadata::floor(tx, segment.id, head)?);
+        }
+        Ok(floor)
+    }
+
     pub fn config(&self) -> &ImmutableDataConfig {
         &self.catalogue.config
+    }
+
+    /// Finish staging a commit, including rotation of segments with no appends.
+    /// Returns whether files need syncing even if no rows were staged.
+    pub fn advance_shards(
+        &mut self,
+        tx: &impl ReadTransaction,
+        origin: u64,
+        commit: u64,
+    ) -> StorageResult<bool> {
+        let span = self.catalogue.config.shard_span;
+        if origin / span == commit / span || self.catalogue.segments.is_empty() {
+            return Ok(false);
+        }
+        let Backend::NippyJar(files) = self
+            .backend
+            .get_mut()
+            .map_err(|_| Error::Invalid("physical storage lock poisoned"))?
+        else {
+            return Ok(false);
+        };
+        let start = span_start(commit, span)?;
+        for segment in &self.catalogue.segments {
+            let end = metadata::end_ordinal_at(tx, segment.id, commit)?;
+            files.advance(segment, start, end)?;
+        }
+        Ok(true)
+    }
+
+    /// Stage range and binding removal for every declared segment. The caller
+    /// must check the target against all segment floors before replay and
+    /// apply the returned work only after publishing the new head.
+    pub fn rewind_metadata(
+        &self,
+        tx: &mut impl WriteTransaction,
+        head: u64,
+        commit: u64,
+    ) -> StorageResult<Vec<metadata::SegmentRewind>> {
+        let span = self.catalogue.config.shard_span;
+        let mut truncations = Vec::new();
+        for segment in &self.catalogue.segments {
+            let floor = metadata::floor(tx, segment.id, head)?;
+            if let Some(target) = metadata::rewind(tx, segment.id, head, commit, span, floor)? {
+                truncations.push(target);
+            }
+        }
+        Ok(truncations)
+    }
+
+    /// Restore the published current shards and sync before resuming use.
+    pub fn rewind_files(&mut self, targets: Vec<metadata::SegmentRewind>) -> StorageResult<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let backend = self
+            .backend
+            .get_mut()
+            .map_err(|_| Error::Invalid("physical storage lock poisoned"))?;
+        for target in targets {
+            let segment = self
+                .catalogue
+                .segments
+                .get(target.segment as usize)
+                .ok_or(Error::NotFound)?;
+            match backend {
+                Backend::NippyJar(files) => files.rewind(segment, &target)?,
+                Backend::Memory(_) => backend.truncate(segment, target.end)?,
+            }
+        }
+        backend.sync()
+    }
+
+    /// Block new committed reads while a destructive publication is unresolved.
+    /// The caller excludes ongoing reads and publishers. Clear only when files
+    /// agree with durable metadata; successful `recover` also clears this flag.
+    pub fn set_recovery_required(&self, required: bool) {
+        self.catalogue
+            .recovery_required
+            .store(required, Ordering::Release);
     }
 
     /// Restore physical tails to the supplied durable publication snapshot.
     /// The caller must exclude other publishers and supply the current published
     /// commit. Cleanup waits for active readers internally. Missing committed data
-    /// is an error, never repaired away. Files wholly before a segment's floor
-    /// are deleted, except its newest; pruning must keep each segment's last
-    /// range before its floor, which never decreases. Repeated recovery is safe,
+    /// is an error, never repaired away. Each segment keeps a current shard
+    /// even when empty. Recovery drops shards wholly before that segment's
+    /// floor. Pruning must preserve the last range before each floor so the
+    /// next ordinal survives file deletion. Repeated recovery is safe,
     /// including after interrupted recovery. This method does not inspect or
     /// modify database head or metadata.
     pub fn recover(&mut self, tx: &impl ReadTransaction, commit: u64) -> StorageResult<()> {
@@ -140,7 +236,9 @@ impl ImmutableDataStorage {
         for (segment, ranges) in self.catalogue.segments.iter().zip(&ranges) {
             backend.recover(segment, ranges)?;
         }
-        backend.sync()
+        backend.sync()?;
+        self.set_recovery_required(false);
+        Ok(())
     }
 
     /// Delete each segment's files wholly before its floor in the published

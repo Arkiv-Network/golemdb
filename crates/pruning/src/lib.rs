@@ -150,20 +150,20 @@ impl Pruner {
         history::read_floor(tx, head).map(|_| ())
     }
 
-    /// A rewind needs both retained history and a walkable pair of roots.
-    /// The caller reads the oldest root in this same transaction. Root pruning
-    /// and trie GC use the same cutoff, even when history cleanup lags behind.
+    /// Check the history floor and local window alongside the caller's lower
+    /// bound from the oldest retained root and all immutable segment floors.
+    /// All bounds must come from the same transaction.
     pub fn validate_rewind(
         tx: &impl ReadTransaction,
         head: u64,
         requested: u64,
-        oldest_root: u64,
+        retained_from: u64,
         config: Option<&PruningConfig>,
     ) -> Result<()> {
         if requested > head {
             return Err(PruningError::CommitInFuture { requested, head });
         }
-        let floor = history::read_floor(tx, head)?.max(oldest_root);
+        let floor = history::read_floor(tx, head)?.max(retained_from);
         let cutoff = config.map_or(0, |config| head.saturating_sub(config.window()));
         if requested < cutoff && cutoff > floor {
             return Err(PruningError::CommitOutsideHistory {

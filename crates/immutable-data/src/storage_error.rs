@@ -16,6 +16,8 @@ pub enum ImmutableDataStorageError {
     Corrupt(&'static str),
     #[error("invalid immutable storage operation: {0}")]
     Invalid(&'static str),
+    #[error("immutable data recovery is required before reading")]
+    RecoveryRequired,
     #[error("immutable ordinal or commit range is already recorded")]
     AlreadyExists,
     #[error("immutable row is pruned")]
