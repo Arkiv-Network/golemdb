@@ -109,7 +109,18 @@ impl From<ImmutableDataStorageError> for OpenError {
 
 impl From<StorageError> for OpenError {
     fn from(error: StorageError) -> Self {
-        Self::internal(error)
+        match error {
+            StorageError::Io(error) => Self::Io(error),
+            error @ (StorageError::AlreadyExists
+            | StorageError::OutOfOrder
+            | StorageError::Full
+            | StorageError::InvalidTableName(_)
+            | StorageError::InvalidRange
+            | StorageError::KeyTooLarge { .. }
+            | StorageError::ValueTooLarge { .. }
+            | StorageError::Poisoned(_)
+            | StorageError::Backend(_)) => Self::internal(error),
+        }
     }
 }
 

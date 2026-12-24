@@ -309,7 +309,8 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 | StorageError::InvalidRange
                 | StorageError::KeyTooLarge { .. }
                 | StorageError::ValueTooLarge { .. }
-                | StorageError::Poisoned(_) => None,
+                | StorageError::Poisoned(_)
+                | StorageError::Io(_) => None,
             }
         } else if let Some(error) = error.downcast_ref::<RecordError>() {
             match error {
