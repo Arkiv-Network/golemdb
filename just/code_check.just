@@ -15,3 +15,9 @@ clippy args="":
 check_code:
     just fmt "--check"
     just clippy "-- -D warnings"
+
+
+# Checks dependency licences, bans and sources against deny.toml
+[group('code_check')]
+deny:
+  cargo deny check licenses bans sources
