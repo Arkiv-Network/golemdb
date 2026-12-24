@@ -3,6 +3,7 @@
 //! Each test quotes the statement it checks.
 
 mod api_shape;
+mod branches;
 mod data_model;
 mod errors;
 mod query;
