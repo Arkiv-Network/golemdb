@@ -35,6 +35,15 @@ impl ImmutableDataCompression {
             Self::Zstd => 2,
         }
     }
+
+    fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::None),
+            1 => Some(Self::Lz4),
+            2 => Some(Self::Zstd),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -84,6 +93,8 @@ pub enum ImmutableDataConfigError {
     Schema(#[from] ImmutableDataError),
     #[error("encoded immutable schema needs {size} bytes; maximum is {MAX_SCHEMA_BYTES}")]
     SchemaTooLarge { size: usize },
+    #[error("malformed #immutableDataSegments payload")]
+    Malformed,
 }
 
 impl ImmutableDataConfig {
@@ -168,6 +179,40 @@ impl ImmutableDataConfig {
         Ok(bytes)
     }
 
+    /// Inverse of [`encode_segments`](Self::encode_segments), with `shard_span`
+    /// from its own parameter cell. Segments come back in ID order. A payload
+    /// that does not re-encode to the same bytes is [`Malformed`].
+    ///
+    /// [`Malformed`]: ImmutableDataConfigError::Malformed
+    pub fn decode_segments(
+        shard_span: u64,
+        bytes: &[u8],
+    ) -> Result<Self, ImmutableDataConfigError> {
+        let mut decoder = Decoder(bytes);
+        if decoder.u8()? != 1 {
+            return Err(ImmutableDataConfigError::Malformed);
+        }
+        let segments = decoder.list(|d| {
+            Ok(ImmutableDataSegment {
+                name: d.name()?,
+                compression: ImmutableDataCompression::from_id(d.u8()?)
+                    .ok_or(ImmutableDataConfigError::Malformed)?,
+                columns: d.list(|d| {
+                    Ok(ImmutableDataColumn {
+                        name: d.name()?,
+                        value_type: CellType::from_id(d.u8()?)
+                            .map_err(|_| ImmutableDataConfigError::Malformed)?,
+                    })
+                })?,
+            })
+        })?;
+        let config = Self::new(shard_span, segments);
+        if config.encode_segments()? != bytes {
+            return Err(ImmutableDataConfigError::Malformed);
+        }
+        Ok(config)
+    }
+
     fn sorted_segments(&self) -> Vec<&ImmutableDataSegment> {
         let mut segments: Vec<_> = self.segments.iter().collect();
         segments.sort_by(|a, b| a.name.cmp(&b.name));
@@ -188,6 +233,47 @@ fn validate_column_name(name: &str) -> Result<(), ImmutableDataConfigError> {
 fn encode_name(bytes: &mut Vec<u8>, name: &str) {
     bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
     bytes.extend_from_slice(name.as_bytes());
+}
+
+/// Reads the `encode_segments` layout front to back.
+struct Decoder<'a>(&'a [u8]);
+
+impl<'a> Decoder<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], ImmutableDataConfigError> {
+        let (head, rest) =
+            (self.0.split_at_checked(len)).ok_or(ImmutableDataConfigError::Malformed)?;
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], ImmutableDataConfigError> {
+        let (head, rest) =
+            (self.0.split_first_chunk()).ok_or(ImmutableDataConfigError::Malformed)?;
+        self.0 = rest;
+        Ok(*head)
+    }
+
+    fn u8(&mut self) -> Result<u8, ImmutableDataConfigError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, ImmutableDataConfigError> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+
+    fn name(&mut self) -> Result<String, ImmutableDataConfigError> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| ImmutableDataConfigError::Malformed)
+    }
+
+    /// A `count:u32`-prefixed list.
+    fn list<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T, ImmutableDataConfigError>,
+    ) -> Result<Vec<T>, ImmutableDataConfigError> {
+        (0..self.u32()?).map(|_| item(self)).collect()
+    }
 }
 
 pub(crate) fn bytes_type() -> CellType {

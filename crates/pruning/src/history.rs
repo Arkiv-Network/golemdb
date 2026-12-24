@@ -29,7 +29,7 @@ pub(super) fn sweep(
     head: u64,
     cutoff: u64,
     batch: Batch,
-) -> Result<()> {
+) -> Result<bool> {
     let mut highest = None;
     for tables in [
         golemdb_cells::tables::HISTORY,
@@ -45,7 +45,7 @@ pub(super) fn sweep(
     {
         tx.put(SUPERBLOCK, HISTORY_FLOOR, &highest.to_be_bytes())?;
     }
-    Ok(())
+    Ok(highest.is_some())
 }
 
 pub(crate) fn validate_target(
