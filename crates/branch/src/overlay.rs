@@ -41,11 +41,9 @@ impl CellOverlay {
     ) -> Result<Option<CellValue>> {
         match self.entries.get(key) {
             Some(value) => Ok(value.clone()),
-            None => origin
-                .get(tables::CELL, &key.encode())?
-                .map(CellValue::parse)
-                .transpose()
-                .map_err(Into::into),
+            None => golemdb_cells::CellReader::new(origin)
+                .get(key)
+                .map_err(crate::BranchError::from_cell_read),
         }
     }
 
@@ -55,7 +53,7 @@ impl CellOverlay {
         &'a self,
         origin: &'a R,
         prefix: &[u8],
-    ) -> Result<CellScan<'a, R::Cursor<'a>>> {
+    ) -> Result<CellScan<'a, R>> {
         CellScan::new(origin, &self.entries, prefix)
     }
 
@@ -157,8 +155,8 @@ impl<'a, R: ReadTransaction> CellRead<'a, R> {
     /// runs before each origin cursor attempt (including the terminating probe)
     /// and each overlay-only entry, including tombstones. A shadowed origin row
     /// shares its attempt with its overlay replacement. Returning an error from
-    /// either callback stops immediately. User records with known counts should
-    /// use `scan_user_cells` to skip hidden runs instead.
+    /// either callback stops immediately. User records with known counts
+    /// should use `scan_user_cells` to skip hidden runs instead.
     pub fn visit_record<C, E: From<crate::BranchError>>(
         &self,
         record: u64,
@@ -203,11 +201,11 @@ impl<'a, R: ReadTransaction> CellRead<'a, R> {
                         shadowed |= same;
                         overlay.next();
                     }
-                    if let Some((key, value)) = row.filter(|_| !shadowed) {
+                    if let Some((key, row)) = row.filter(|_| !shadowed) {
                         visit(
                             context,
                             &CellKey::decode(key).map_err(crate::BranchError::from)?,
-                            value,
+                            golemdb_cells::row::value(row).map_err(crate::BranchError::from)?,
                         )?;
                     }
                     Ok(row.is_some())
@@ -252,7 +250,7 @@ impl<'a, R: ReadTransaction> CellRead<'a, R> {
     /// Scan cells in encoded key order, including staged writes and excluding
     /// tombstones. An empty prefix matches all cells. The prefix is copied and
     /// may end anywhere in the encoded key, including inside its record ID.
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Result<CellScan<'_, R::Cursor<'_>>> {
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Result<CellScan<'_, R>> {
         self.overlay.scan_prefix(self.origin, prefix)
     }
 }
@@ -286,7 +284,7 @@ impl<R: ReadTransaction> CellWrite<'_, R> {
     /// Scan cells in encoded key order, including staged writes and excluding
     /// tombstones. An empty prefix matches all cells. The prefix is copied and
     /// may end anywhere in the encoded key, including inside its record ID.
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Result<CellScan<'_, R::Cursor<'_>>> {
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Result<CellScan<'_, R>> {
         self.overlay.scan_prefix(self.origin, prefix)
     }
 

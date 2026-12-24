@@ -1,5 +1,7 @@
 use golemdb_branch::CellRead;
-use golemdb_cells::{CellKey, CellNameRef, CellValue, CellValueRef, reserved, system};
+use golemdb_cells::{
+    CellKey, CellNameRef, CellValue, CellValueRef, RECORD_ID_END, reserved, system,
+};
 use golemdb_storage::ReadTransaction;
 
 use crate::{RecordError, RecordKey, Result};
@@ -81,6 +83,9 @@ pub(crate) fn next_id<R: ReadTransaction>(cell_reader: &CellRead<'_, R>) -> Resu
     if id < system::FIRST_USER_RECORD_ID {
         return Err(RecordError::CorruptState("allocator points to reserved ID"));
     }
-    let next = id.checked_add(1).ok_or(RecordError::RecordIdExhausted)?;
-    Ok((id, next))
+    // Live cell keys start with their record ID, below the `Cell` graves.
+    if id >= RECORD_ID_END {
+        return Err(RecordError::RecordIdExhausted);
+    }
+    Ok((id, id + 1))
 }

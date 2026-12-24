@@ -4,18 +4,19 @@
 //! A confined read walks index keys in order. At each key of a term it either
 //! takes the container, when its region is wanted, or passes over it unread
 //! and then seeks to the next wanted region. At the head the keys are the
-//! live table's rows, read in place. At a historical target they are the live
-//! and history tables' keys merged, each a container that may have existed
-//! then, and resolved at the target only when taken.
+//! live rows, read in place. At a historical target they are the live rows
+//! merged with the same terms' graves, each a container that may have
+//! existed then, and resolved at the target only when taken.
 
-use std::{iter::FusedIterator, ops::Bound};
+use std::iter::FusedIterator;
 
-use golemdb_storage::{ReadCursor, ReadTransaction};
+use golemdb_storage::ReadTransaction;
 
 use crate::{
-    Bitmap, BitmapContainer, ContainerId, IndexKey, IndexTerm, Regions, Result, TermRange, history,
+    Bitmap, BitmapContainer, ContainerId, ContainerScan, IndexKey, IndexTerm, Regions, Result,
+    TermRange,
     key::{self, ScanBounds},
-    scan, tables,
+    scan::Row,
 };
 
 /// The postings of `term` in `regions` at `target` (`None` for the head),
@@ -36,13 +37,17 @@ pub(crate) fn postings_within(
     let &[first, ..] = read.rest else {
         return Ok(Bitmap::default());
     };
-    let mut rows = Rows::new(tx, target, &key::encode(term, first))?;
+    let bounds = ScanBounds {
+        start_key: key::encode(term, first),
+        ..ScanBounds::for_term(term)
+    };
+    let mut rows = ContainerScan::new(tx, target, bounds)?;
     while let &[want, ..] = read.rest {
         if read.behind {
             rows.seek(&key::encode(term, want))?;
             read.behind = false;
         }
-        let of_term = rows.with_next(|row| {
+        let of_term = rows.with_next_row(|row| {
             // No term is a prefix of another: a key it does not prefix is
             // past it.
             match row.and_then(|row| Some((row.key.strip_prefix(term.as_bytes())?, row))) {
@@ -64,8 +69,7 @@ pub(crate) fn postings_within(
 /// range, seeking only to skip keys; the key that ends a term starts the
 /// next. Any storage or decoding error ends iteration.
 pub struct TermsWithin<'t, 'r, T: ReadTransaction> {
-    rows: Rows<'t, T>,
-    upper: Bound<Vec<u8>>,
+    rows: ContainerScan<'t, T>,
     regions: &'r [ContainerId],
     /// The term being read, from its first key on.
     current: Option<(IndexTerm, ConfinedTermRead<'r>)>,
@@ -80,10 +84,8 @@ impl<'t, 'r, T: ReadTransaction> TermsWithin<'t, 'r, T> {
         range: TermRange,
         regions: &'r Regions,
     ) -> Result<Self> {
-        let ScanBounds { start_key, upper } = ScanBounds::from_term_range(&range);
         Ok(Self {
-            rows: Rows::new(tx, target, &start_key)?,
-            upper,
+            rows: ContainerScan::for_range(tx, target, range)?,
             regions: regions.as_slice(),
             current: None,
             ended: false,
@@ -102,10 +104,10 @@ impl<'t, 'r, T: ReadTransaction> TermsWithin<'t, 'r, T> {
                 self.rows.seek(&target)?;
                 read.behind = false;
             }
-            let (current, upper, regions) = (&mut self.current, &self.upper, self.regions);
+            let (current, regions) = (&mut self.current, self.regions);
             let next = self
                 .rows
-                .with_next(|row| next_row(row, current.as_mut(), upper, regions))?;
+                .with_next_row(|row| next_row(row, current.as_mut(), regions))?;
             match next {
                 Next::Same => {}
                 Next::Term(term, read) => {
@@ -150,12 +152,10 @@ enum Next<'r> {
 }
 
 /// Classify `row` for a confined scan, and read it into the term it belongs
-/// to: `current`, or the next term, with `regions` wanted, while it is below
-/// `upper`.
+/// to: `current`, or the next term, with `regions` wanted.
 fn next_row<'r, T: ReadTransaction>(
     row: Option<Row<'_, T>>,
     current: Option<&mut (IndexTerm, ConfinedTermRead<'r>)>,
-    upper: &Bound<Vec<u8>>,
     regions: &'r [ContainerId],
 ) -> Result<Next<'r>> {
     let Some(row) = row else {
@@ -167,9 +167,6 @@ fn next_row<'r, T: ReadTransaction>(
     {
         read.read(key::container_id(hi48)?, &row)?;
         return Ok(Next::Same);
-    }
-    if !scan::within(row.key, upper) {
-        return Ok(Next::End);
     }
     let IndexKey { term, container_id } = IndexKey::decode(row.key)?;
     let read = ConfinedTermRead::starting_at(regions, container_id, &row)?;
@@ -229,7 +226,12 @@ impl<'r> ConfinedTermRead<'r> {
         let (_, rest) = rest.split_at(rest.partition_point(|wanted| *wanted < region));
         match rest {
             [wanted, past @ ..] if *wanted == region => {
-                self.found.extend(row.load(region)?);
+                let decode = |bytes: Option<&[u8]>| -> Result<_> {
+                    Ok(bytes
+                        .map(|bytes| BitmapContainer::decode(region, bytes))
+                        .transpose()?)
+                };
+                self.found.extend(row.resolve(decode)?);
                 self.rest = past;
                 self.behind = false;
             }
@@ -242,222 +244,9 @@ impl<'r> ConfinedTermRead<'r> {
     }
 }
 
-/// Index keys in order from one snapshot, each read in place with where its
-/// container at the walk's target lies. Seeks only move forward.
-struct Rows<'t, T: ReadTransaction> {
-    tx: &'t T,
-    live: T::Cursor<'t>,
-    /// At a historical target, the history table's side of the walk.
-    history: Option<Merge<T::Cursor<'t>>>,
-}
-
-impl<'t, T: ReadTransaction> Rows<'t, T> {
-    /// The keys at or past `start`, at `target` (`None` for the head).
-    fn new(tx: &'t T, target: Option<u64>, start: &[u8]) -> Result<Self> {
-        let history = target
-            .map(|target| -> Result<_> {
-                Ok(Merge {
-                    target,
-                    cursor: tx.cursor(tables::INDEX_HISTORY, start)?,
-                    live: Ahead::Unread,
-                    history: Ahead::Unread,
-                })
-            })
-            .transpose()?;
-        Ok(Self {
-            tx,
-            live: tx.cursor(tables::INDEX, start)?,
-            history,
-        })
-    }
-
-    /// Move on to the first key at or past `key`, which lies past every key
-    /// walked so far. At a historical target, a table whose key read ahead
-    /// already lies there, or that has none left, is not sought again.
-    fn seek(&mut self, key: &[u8]) -> Result<()> {
-        let Some(merge) = &mut self.history else {
-            self.live = self.tx.cursor(tables::INDEX, key)?;
-            return Ok(());
-        };
-        if merge.live.short_of(key, |live| live) {
-            self.live = self.tx.cursor(tables::INDEX, key)?;
-            merge.live = Ahead::Unread;
-        }
-        if merge.history.short_of(key, |(history, _)| history) {
-            merge.cursor = self.tx.cursor(tables::INDEX_HISTORY, key)?;
-            merge.history = Ahead::Unread;
-        }
-        Ok(())
-    }
-
-    /// Inspect the next key, `None` past the last, then move past it.
-    fn with_next<O>(&mut self, inspect: impl FnOnce(Option<Row<'_, T>>) -> Result<O>) -> Result<O> {
-        let tx = self.tx;
-        let Some(merge) = &mut self.history else {
-            return self.live.with_next(|row| {
-                inspect(row.map(|(key, bytes)| Row {
-                    key,
-                    stored: Stored::Live(bytes),
-                }))
-            })?;
-        };
-        let Some(Candidate { key, commits }) = merge.next(&mut self.live)? else {
-            return inspect(None);
-        };
-        inspect(Some(Row {
-            key: &key,
-            stored: Stored::At {
-                tx,
-                target: merge.target,
-                commits: commits.as_deref(),
-            },
-        }))
-    }
-}
-
-/// The merge of the live and history tables' keys at a historical target:
-/// the history cursor, and each table's next key not yet walked.
-struct Merge<C> {
-    target: u64,
-    cursor: C,
-    /// The live table's next key.
-    live: Ahead<Vec<u8>>,
-    /// The history table's next key, with its encoded commits.
-    history: Ahead<(Vec<u8>, Vec<u8>)>,
-}
-
-/// A key of the merge, copied out of its table, with its encoded commits
-/// when history has it.
-struct Candidate {
-    key: Vec<u8>,
-    commits: Option<Vec<u8>>,
-}
-
-impl<C: ReadCursor> Merge<C> {
-    /// The next key of either table, with its commits when history has it,
-    /// moving past it in both. Copies the key and commits it reads ahead,
-    /// never a live container.
-    fn next(&mut self, live: &mut C) -> Result<Option<Candidate>> {
-        self.live
-            .fill(|| live.with_next(|row| row.map(|(key, _)| key.to_vec())))?;
-        self.history.fill(|| {
-            self.cursor
-                .with_next(|row| row.map(|(key, commits)| (key.to_vec(), commits.to_vec())))
-        })?;
-        let (take_live, take_history) = match (self.live.row(), self.history.row()) {
-            (Some(live), Some((history, _))) => (live <= history, history <= live),
-            (live, history) => (live.is_some(), history.is_some()),
-        };
-        let live = take_live.then(|| self.live.take()).flatten();
-        let history = take_history.then(|| self.history.take()).flatten();
-        Ok(match (live, history) {
-            (_, Some((key, commits))) => Some(Candidate {
-                key,
-                commits: Some(commits),
-            }),
-            (key, None) => key.map(|key| Candidate { key, commits: None }),
-        })
-    }
-}
-
-/// A table's next row in a merge, read ahead of the walk.
-enum Ahead<V> {
-    /// Not read yet: the cursor is at it.
-    Unread,
-    /// Read, and not walked yet.
-    Row(V),
-    /// None is left.
-    End,
-}
-
-impl<V> Ahead<V> {
-    fn fill(&mut self, read: impl FnOnce() -> golemdb_storage::Result<Option<V>>) -> Result<()> {
-        if let Ahead::Unread = self {
-            *self = read()?.map_or(Ahead::End, Ahead::Row);
-        }
-        Ok(())
-    }
-
-    fn row(&self) -> Option<&V> {
-        match self {
-            Ahead::Row(row) => Some(row),
-            Ahead::Unread | Ahead::End => None,
-        }
-    }
-
-    /// The row read ahead, leaving the table to read on.
-    fn take(&mut self) -> Option<V> {
-        match std::mem::replace(self, Ahead::Unread) {
-            Ahead::Row(row) => Some(row),
-            ahead @ (Ahead::Unread | Ahead::End) => {
-                *self = ahead;
-                None
-            }
-        }
-    }
-
-    /// Whether the table must be sought to reach `key`: its next row may
-    /// lie below it. A table with none left has none past it either.
-    fn short_of(&self, key: &[u8], key_of: impl FnOnce(&V) -> &Vec<u8>) -> bool {
-        match self {
-            Ahead::Unread => true,
-            Ahead::Row(row) => key_of(row).as_slice() < key,
-            Ahead::End => false,
-        }
-    }
-}
-
-/// An index key read in place, and where its container at the walk's
-/// target lies.
-struct Row<'a, T> {
-    key: &'a [u8],
-    stored: Stored<'a, T>,
-}
-
-enum Stored<'a, T> {
-    /// At the head: the live row's container bytes.
-    Live(&'a [u8]),
-    /// At a historical target: the key's commits, when history has any.
-    At {
-        tx: &'a T,
-        target: u64,
-        commits: Option<&'a [u8]>,
-    },
-}
-
-impl<T: ReadTransaction> Row<'_, T> {
-    /// The key's container, in `region`, at the walk's target; `None` when
-    /// it was absent then. At a historical target this resolves the key: a
-    /// pre-image lookup when it changed after the target, else a live one.
-    fn load(&self, region: ContainerId) -> Result<Option<BitmapContainer>> {
-        let decode = |bytes: Option<&[u8]>| -> Result<_> {
-            Ok(bytes
-                .map(|bytes| BitmapContainer::decode(region, bytes))
-                .transpose()?)
-        };
-        match self.stored {
-            Stored::Live(bytes) => decode(Some(bytes)),
-            Stored::At {
-                tx,
-                target,
-                commits,
-            } => {
-                let successor = commits
-                    .map(|commits| history::successor(self.key, commits, target))
-                    .transpose()?
-                    .flatten();
-                match successor {
-                    Some(commit) => tables::HISTORY.with_preimage(tx, self.key, commit, decode)?,
-                    None => tx.with_value(tables::INDEX, self.key, decode)?,
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, ops::Bound};
 
     use proptest::prelude::*;
 
@@ -465,7 +254,7 @@ mod tests {
     use crate::{Index, IndexReader, PostingChange, TermScan};
     use golemdb_cells::{CellNameRef, CellType, CellValue};
     use golemdb_merkle::{Keccak256Hasher, RootRef};
-    use golemdb_storage::{Entry, MemoryStore, Store, Table, WriteTransaction};
+    use golemdb_storage::{Entry, MemoryStore, ReadCursor, Store, Table, WriteTransaction};
 
     fn tag(value: u8) -> IndexTerm {
         IndexTerm::new("tag", CellType::Str, &[b'a' + value]).unwrap()
@@ -529,17 +318,14 @@ mod tests {
             .collect()
     }
 
-    /// A store whose index applies `commits`, one per commit from 1, with
-    /// the history of each.
+    /// A store whose index applies `commits`, one per commit from 1.
     fn store_of_commits(commits: impl IntoIterator<Item = Vec<PostingChange>>) -> MemoryStore {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().unwrap();
         let index = Index::new(&Keccak256Hasher);
         let mut root = RootRef::Empty;
         for (commit, changes) in (1..).zip(commits) {
-            let update = index.apply(&mut tx, commit, root, changes).unwrap();
-            crate::history::record_changes(&mut tx, commit, &update.changed_containers).unwrap();
-            root = update.root;
+            root = index.apply(&mut tx, commit, root, changes).unwrap().root;
         }
         tx.commit().unwrap();
         store
@@ -709,9 +495,10 @@ mod tests {
         }
     }
 
-    /// At a historical target the walk is the head's, over the history
-    /// table's keys: the two tables' cursors open once each, and past that
-    /// a table with no key left is not sought again.
+    /// At a historical target the walk is the head's, over the live rows and
+    /// graves merged: the two sides' cursors open once each, the live side
+    /// reads the row past its range, here the first grave, and past that a
+    /// side with no key left is not sought again.
     #[test]
     fn a_historical_confined_read_seeks_only_to_the_wanted_regions() {
         // One container in each of 150 regions at commit 1, none at commit 2:
@@ -720,10 +507,18 @@ mod tests {
         let store = store_of_deleted(&[(0, ids.clone())]);
         let read = store.begin_read().unwrap();
         for (wanted, seeks, rows) in [
-            (vec![77 << 16], 2, 1),
-            ((10..20).map(|region| region << 16).collect(), 2, 10),
-            ((0..75).map(|region| region << 17).collect(), 1 + 75, 149),
-            (vec![0, 50 << 16, 100 << 16, 149 << 16, 500 << 16], 1 + 4, 7),
+            (vec![77 << 16], 2, 1 + 1),
+            ((10..20).map(|region| region << 16).collect(), 2, 1 + 10),
+            (
+                (0..75).map(|region| region << 17).collect(),
+                1 + 75,
+                1 + 149,
+            ),
+            (
+                vec![0, 50 << 16, 100 << 16, 149 << 16, 500 << 16],
+                1 + 4,
+                1 + 7,
+            ),
             (vec![], 0, 0),
         ] {
             let regions = regions_of(wanted.iter().copied());
@@ -785,14 +580,15 @@ mod tests {
     }
 
     /// A historical scan carries its position across terms as the head's
-    /// does, here over the history table alone once the live one is spent.
+    /// does, here over terms with graves alone: the live side reads the
+    /// first grave, past its range, and only the graves' side seeks.
     #[test]
     fn a_historical_confined_scan_carries_its_position_across_its_terms() {
         let regions: Vec<u64> = (0..150).map(|region| region << 16).collect();
         let dense: Vec<_> = (0..3).map(|value| (value, regions.clone())).collect();
         let store = store_of_deleted(&dense);
         let read = store.begin_read().unwrap();
-        for (wanted, seeks, rows) in [(0, 2 + 3, 3 * 2), (149 << 16, 2 + 3, 3 * 3)] {
+        for (wanted, seeks, rows) in [(0, 2 + 3, 1 + 3 * 2), (149 << 16, 2 + 3, 1 + 3 * 3)] {
             let regions = regions_of([wanted]);
             let (confined, counted_seeks, counted_rows) = counted(&read, |tx| {
                 IndexReader::at(tx, 1)

@@ -603,8 +603,6 @@ name = "golemdb-history"
 version = "0.1.0"
 dependencies = [
  "golemdb-storage",
- "proptest",
- "roaring",
  "thiserror",
 ]
 
@@ -686,6 +684,7 @@ dependencies = [
  "golemdb-cells",
  "golemdb-history",
  "golemdb-index",
+ "golemdb-merkle",
  "golemdb-storage",
  "thiserror",
 ]

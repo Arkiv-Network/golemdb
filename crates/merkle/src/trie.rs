@@ -3,7 +3,7 @@ use crate::{
     node::{BRANCH_SLOTS, check_path_width},
     path::{self, NIBBLES_PER_BYTE},
 };
-use golemdb_storage::{ReadTransaction, Table, WriteTransaction};
+use golemdb_storage::{ReadTransaction, WriteTransaction, log_key};
 
 /// The owner supplies a hash binding the complete path and its leaf payload.
 /// `N` is the full routing path width in bytes, not the trie depth.
@@ -20,24 +20,22 @@ impl<const N: usize> LeafRef<N> {
     }
 }
 
-/// A stored branch: its hash, and the commit that stored its row.
+/// A stored branch: its hash, the commit that stored its row, and its reach,
+/// the oldest commit of any row in its subtrie (its own included), at most
+/// `commit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BranchRef {
     pub hash: Hash,
     pub commit: u64,
+    pub reach: u64,
 }
 
-/// Bytes of a big-endian commit number: the start of every row key, and the
-/// field after the hash in an encoded root.
+/// Bytes of a big-endian commit number: the start of every row key, and each
+/// field after the hash in an encoded branch root.
 pub const COMMIT_BYTES: usize = size_of::<u64>();
 
-/// An encoded branch root, `hash ‖ commit`.
-pub const BRANCH_ROOT_BYTES: usize = HASH_BYTES + COMMIT_BYTES;
-
-/// Row key: the writing commit first, so each commit's rows are contiguous.
-fn version_key(commit: u64, position: &[u8]) -> Vec<u8> {
-    [&commit.to_be_bytes()[..], position].concat()
-}
+/// An encoded branch root, `hash ‖ commit ‖ reach`.
+pub const BRANCH_ROOT_BYTES: usize = HASH_BYTES + 2 * COMMIT_BYTES;
 
 /// `N` is the full routing path width in bytes, not the trie depth.
 /// Keep this metadata with retained roots. A bare singleton hash cannot recover
@@ -60,12 +58,25 @@ impl<const N: usize> RootRef<N> {
         }
     }
 
+    /// The oldest commit of any row the root reaches; `None` without rows.
+    pub fn reach(&self) -> Option<u64> {
+        match self {
+            Self::Branch(branch) => Some(branch.reach),
+            _ => None,
+        }
+    }
+
     /// Everything needed to reopen the root: nothing for an empty root,
-    /// `hash ‖ commit` for a branch, `hash ‖ path` for a leaf.
+    /// `hash ‖ commit ‖ reach` for a branch, `hash ‖ path` for a leaf.
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Empty => Vec::new(),
-            Self::Branch(branch) => [&branch.hash[..], &branch.commit.to_be_bytes()].concat(),
+            Self::Branch(branch) => [
+                &branch.hash[..],
+                &branch.commit.to_be_bytes(),
+                &branch.reach.to_be_bytes(),
+            ]
+            .concat(),
             Self::Leaf(leaf) => [&leaf.hash[..], &leaf.path].concat(),
         }
     }
@@ -73,6 +84,9 @@ impl<const N: usize> RootRef<N> {
     /// Reverse [`RootRef::encode`]: empty bytes are the empty root,
     /// [`BRANCH_ROOT_BYTES`] a branch, and `HASH_BYTES + N` a leaf.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        // A leaf's path after the hash must not have a branch's commit and
+        // reach's length, or the two would not tell apart.
+        const { assert!(N != 2 * COMMIT_BYTES) };
         if bytes.is_empty() {
             return Ok(Self::Empty);
         }
@@ -80,11 +94,17 @@ impl<const N: usize> RootRef<N> {
         let (hash, rest) = bytes
             .split_first_chunk::<HASH_BYTES>()
             .ok_or_else(invalid)?;
-        if let Ok(commit) = <[u8; COMMIT_BYTES]>::try_from(rest) {
-            let commit = u64::from_be_bytes(commit);
+        if let Ok(fields) = <[u8; 2 * COMMIT_BYTES]>::try_from(rest) {
+            let (commit, reach) = fields.split_at(COMMIT_BYTES);
+            let commit = u64::from_be_bytes(commit.try_into().unwrap());
+            let reach = u64::from_be_bytes(reach.try_into().unwrap());
+            if reach > commit {
+                return Err(invalid());
+            }
             return Ok(Self::Branch(BranchRef {
                 hash: *hash,
                 commit,
+                reach,
             }));
         }
         let path = rest.try_into().map_err(|_| invalid())?;
@@ -94,16 +114,17 @@ impl<const N: usize> RootRef<N> {
 
 /// Branch-only compressed hexary trie over the caller's storage transaction.
 /// Each table fixes a path width, domain, hash algorithm and canonical codec.
-/// Branches are stored under `commit ‖ route` and never overwritten
+/// Branches are stored under `commit ‖ kind ‖ route` and never overwritten
 /// by later commits. Every write names the commit that owns its new rows, which
 /// must be newer than every commit already in the trie: rows of an equal commit
 /// count as the write's own, and those it replaces are deleted. Rows rewritten
 /// within one commit replace each other, so only that commit's final root stays
-/// valid.
+/// valid. Every branch reference carries its subtrie's reach (see
+/// [`BranchRef`]), checked whenever the branch is loaded.
 /// No operation commits or opens a transaction. Abort the enclosing write
 /// transaction after a mutation error: intermediate branches may be stored.
 pub struct Trie<'h, H: HashProvider, const N: usize> {
-    table: Table,
+    table: TrieTable,
     domain: u8,
     hasher: &'h H,
 }
@@ -117,7 +138,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
     /// use golemdb_merkle::{Keccak256Hasher, Trie, TrieTable};
     /// use golemdb_storage::Table;
     /// const EXAMPLE_BRANCH_DOMAIN: u8 = 0x03;
-    /// const BRANCHES: TrieTable = TrieTable::new(Table("Branches"));
+    /// const BRANCHES: TrieTable = TrieTable::new(Table("Branches"), 0);
     /// let _ = Trie::<_, 0>::new(BRANCHES, EXAMPLE_BRANCH_DOMAIN, &Keccak256Hasher);
     /// ```
     ///
@@ -125,44 +146,42 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
     /// use golemdb_merkle::{Keccak256Hasher, MAX_PATH_BYTES, Trie, TrieTable};
     /// use golemdb_storage::Table;
     /// const EXAMPLE_BRANCH_DOMAIN: u8 = 0x03;
-    /// const BRANCHES: TrieTable = TrieTable::new(Table("Branches"));
+    /// const BRANCHES: TrieTable = TrieTable::new(Table("Branches"), 0);
     /// type TooWide<'h> = Trie<'h, Keccak256Hasher, { MAX_PATH_BYTES + 1 }>;
     /// let _ = TooWide::new(BRANCHES, EXAMPLE_BRANCH_DOMAIN, &Keccak256Hasher);
     /// ```
     pub fn new(table: TrieTable, domain: u8, hasher: &'h H) -> Self {
         const { check_path_width::<N>() };
         Self {
-            table: table.table(),
+            table,
             domain,
             hasher,
         }
     }
 
     /// Row key of the branch at `route` (nibbles from the root) written at
-    /// `commit`.
+    /// `commit`: the writing commit first, so each commit's rows are contiguous.
     pub fn node_key(&self, commit: u64, route: &[u8]) -> Vec<u8> {
         // A route has at most `N` bytes of nibbles, so its length fits the byte.
         const { assert!(NIBBLES_PER_BYTE * N <= u8::MAX as usize) };
         let position = [&[route.len() as u8][..], &path::pack(route)].concat();
-        version_key(commit, &position)
+        log_key(commit, self.table.kind(), &position)
     }
 
     /// Record that `write` replaces the row of `branch` at `route`. A row the
-    /// same commit wrote is not listed: no published root reaches it, so it is
-    /// deleted at the end of the write unless the write stores it again.
-    fn supersede(&self, write: &mut Write, branch: BranchRef, route: &[u8]) {
-        let key = self.node_key(branch.commit, route);
+    /// same commit wrote is reached by no published root, so it is deleted at
+    /// the end of the write unless the write stores it again; an older row
+    /// stays for the roots that reach it.
+    fn orphan(&self, write: &mut Write, branch: BranchRef, route: &[u8]) {
         if branch.commit == write.commit {
-            write.orphans.push(key);
-        } else {
-            write.superseded.push((self.table, key));
+            write.orphans.push(self.node_key(branch.commit, route));
         }
     }
 
     /// Delete this commit's rows the write replaced and did not store again.
     fn drop_orphans(&self, tx: &mut impl WriteTransaction, write: &mut Write) -> Result<()> {
         for key in std::mem::take(&mut write.orphans) {
-            tx.delete(self.table, &key)?;
+            tx.delete(self.table.table(), &key)?;
         }
         Ok(())
     }
@@ -203,6 +222,32 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         }
     }
 
+    /// The branches on the way from `root` toward `path`, top-down, each
+    /// loaded and checked against its hash as [`Self::get`] does: what a
+    /// proof of `path` shows. The last one ends the descent: `path` leaves
+    /// its prefix, or its slot for `path` is empty or a leaf.
+    pub fn descend(
+        &self,
+        tx: &impl ReadTransaction,
+        mut root: RootRef<N>,
+        path: &[u8; N],
+    ) -> Result<Vec<BranchNodeCompact<N>>> {
+        let target = path::nibbles(path);
+        let mut route = Vec::new();
+        let mut nodes = Vec::new();
+        while let RootRef::Branch(branch) = root {
+            let node = self.load(tx, branch, &route)?;
+            route.extend(node.unpack_prefix());
+            let slot = target.starts_with(&route).then(|| target[route.len()]);
+            root = slot
+                .and_then(|slot| node.child(slot))
+                .unwrap_or(RootRef::Empty);
+            route.extend(slot);
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
     /// Insert or replace the leaf hash at `path`.
     pub fn insert(
         &self,
@@ -211,12 +256,12 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         root: RootRef<N>,
         path: &[u8; N],
         hash: Hash,
-    ) -> Result<TrieUpdate<N>> {
+    ) -> Result<RootRef<N>> {
         let mut write = Write::new(commit);
         let leaf = LeafRef::new(*path, hash);
         let root = self.edit(tx, &mut write, root, path, Some(leaf), &[])?;
         self.drop_orphans(tx, &mut write)?;
-        Ok(write.finish(root))
+        Ok(root)
     }
 
     /// Remove the leaf at `path`, if present, merging a branch left with one
@@ -227,11 +272,11 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         commit: u64,
         root: RootRef<N>,
         path: &[u8; N],
-    ) -> Result<TrieUpdate<N>> {
+    ) -> Result<RootRef<N>> {
         let mut write = Write::new(commit);
         let root = self.edit(tx, &mut write, root, path, None, &[])?;
         self.drop_orphans(tx, &mut write)?;
-        Ok(write.finish(root))
+        Ok(root)
     }
 
     /// Set the leaf hash at each path, or remove the path for `None`; the last
@@ -244,7 +289,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         commit: u64,
         root: RootRef<N>,
         edits: impl IntoIterator<Item = ([u8; N], Option<Hash>)>,
-    ) -> Result<TrieUpdate<N>> {
+    ) -> Result<RootRef<N>> {
         let edits = edits.into_iter().map(|(path, hash)| Edit {
             path,
             hash,
@@ -264,7 +309,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         commit: u64,
         root: RootRef<N>,
         edits: impl IntoIterator<Item = CheckedEdit<N>>,
-    ) -> Result<TrieUpdate<N>> {
+    ) -> Result<RootRef<N>> {
         let edits = edits.into_iter().map(|edit| Edit {
             path: edit.path,
             hash: edit.after,
@@ -279,7 +324,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         commit: u64,
         root: RootRef<N>,
         mut edits: Vec<Edit<N>>,
-    ) -> Result<TrieUpdate<N>> {
+    ) -> Result<RootRef<N>> {
         // Stable sorting preserves input order for each path: the last edit wins.
         edits.sort_by_key(|edit| edit.path);
         edits.dedup_by(|later, earlier| {
@@ -297,7 +342,66 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         let edited = self.apply_at(tx, &mut write, Edited::Stored(root), &edits, &[])?;
         let root = self.store_edited(tx, &mut write, edited, &[])?;
         self.drop_orphans(tx, &mut write)?;
-        Ok(write.finish(root))
+        Ok(root)
+    }
+
+    /// Rewrite under `commit` every row `root` reaches that a commit before
+    /// `below` stored, and every row above one, so the new root reaches no
+    /// row older than `below`. The walk descends only into subtries whose
+    /// reach is before `below`, in slot order, and descends no further once
+    /// `budget` rows are rewritten: the rest keep their reach for a later
+    /// roll. Hashes are unchanged; child commits and reaches are updated. A
+    /// row of `commit` is rewritten in place; a replaced older row stays for
+    /// the roots that reach it. Returns the new root and the rows rewritten,
+    /// at most `budget` plus the trie's depth.
+    pub fn roll(
+        &self,
+        tx: &mut impl WriteTransaction,
+        commit: u64,
+        root: RootRef<N>,
+        below: u64,
+        budget: usize,
+    ) -> Result<(RootRef<N>, usize)> {
+        let mut roll = Roll {
+            commit,
+            below,
+            budget,
+            rows: 0,
+        };
+        let root = self.roll_at(tx, &mut roll, root, &[])?;
+        Ok((root, roll.rows))
+    }
+
+    /// [`Self::roll`] at `route`, counting rewritten rows in `roll`.
+    fn roll_at(
+        &self,
+        tx: &mut impl WriteTransaction,
+        roll: &mut Roll,
+        root: RootRef<N>,
+        route: &[u8],
+    ) -> Result<RootRef<N>> {
+        let RootRef::Branch(branch) = root else {
+            return Ok(root);
+        };
+        if branch.reach >= roll.below || roll.rows >= roll.budget {
+            return Ok(root);
+        }
+        let node = self.load(tx, branch, route)?;
+        let prefix = node.unpack_prefix();
+        let mut child_route = [route, &prefix].concat();
+        let old = node.children();
+        let mut children = old;
+        for (slot, child) in children.iter_mut().enumerate() {
+            child_route.push(slot as u8);
+            *child = self.roll_at(tx, roll, *child, &child_route)?;
+            child_route.pop();
+        }
+        if branch.commit >= roll.below && children == old {
+            return Ok(root);
+        }
+        roll.rows += 1;
+        let node = BranchNodeCompact::from_children(&prefix, &children)?;
+        self.put(tx, roll.commit, branch.hash, &node, route)
     }
 
     /// Lazy ascending path traversal. Storage/corruption errors are yielded once
@@ -321,11 +425,14 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         route: &[u8],
     ) -> Result<BranchNodeCompact<N>> {
         let bytes = tx
-            .get(self.table, &self.node_key(branch.commit, route))?
+            .get(self.table.table(), &self.node_key(branch.commit, route))?
             .ok_or(MerkleError::MissingBranch(branch.hash))?;
-        let node = BranchNodeCompact::decode(&bytes)?;
+        let node = BranchNodeCompact::decode(&bytes, branch.commit, route)?;
         if node.hash(self.domain, self.hasher) != branch.hash {
             return Err(MerkleError::HashMismatch);
+        }
+        if node.reach(branch.commit) != branch.reach {
+            return Err(MerkleError::InvalidNode("reach differs from the row's"));
         }
         node.validate_at(route)?;
         Ok(node)
@@ -343,13 +450,30 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
         let node = BranchNodeCompact::from_children(prefix, children)?;
         node.validate_at(route)?;
         let hash = node.hash(self.domain, self.hasher);
-        let commit = write.commit;
-        let key = self.node_key(commit, route);
         if !write.orphans.is_empty() {
+            let key = self.node_key(write.commit, route);
             write.orphans.retain(|orphan| *orphan != key);
         }
-        tx.put(self.table, &key, &node.encode())?;
-        Ok(RootRef::Branch(BranchRef { hash, commit }))
+        self.put(tx, write.commit, hash, &node, route)
+    }
+
+    /// Write `node`, whose hash is `hash`, at `route` under `commit`, and
+    /// return its reference: its reach is `commit` or an older child's.
+    fn put(
+        &self,
+        tx: &mut impl WriteTransaction,
+        commit: u64,
+        hash: Hash,
+        node: &BranchNodeCompact<N>,
+        route: &[u8],
+    ) -> Result<RootRef<N>> {
+        let key = self.node_key(commit, route);
+        tx.put(self.table.table(), &key, &node.encode(commit, route)?)?;
+        Ok(RootRef::Branch(BranchRef {
+            hash,
+            commit,
+            reach: node.reach(commit),
+        }))
     }
 
     fn edit(
@@ -419,7 +543,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
             let Some(new) = replacement else {
                 return Ok(RootRef::Branch(branch));
             };
-            self.supersede(write, branch, route);
+            self.orphan(write, branch, route);
             return self.split_branch(tx, write, &node, new, shared, route);
         }
         let mut child_route = route.to_vec();
@@ -432,7 +556,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
             return Ok(RootRef::Branch(branch));
         }
         children[slot] = changed;
-        self.supersede(write, branch, route);
+        self.orphan(write, branch, route);
         self.rebuild_branch(tx, write, prefix, &children, route)
     }
 
@@ -484,7 +608,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
                 child_route.extend_from_slice(&prefix);
                 child_route.push(*slot as u8);
                 let child = self.load(tx, branch, &child_route)?;
-                self.supersede(write, branch, &child_route);
+                self.orphan(write, branch, &child_route);
                 let mut merged = prefix;
                 merged.push(*slot as u8);
                 merged.extend(child.unpack_prefix());
@@ -554,7 +678,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
             });
         }
         if let Some(branch) = stored {
-            self.supersede(write, branch, route);
+            self.orphan(write, branch, route);
         }
         self.collapse(tx, write, prefix, edited_children, child_route)
     }
@@ -584,7 +708,7 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
                     Edited::Stored(RootRef::Branch(branch)) => {
                         child_route.push(slot as u8);
                         let child = self.load(tx, branch, &child_route)?;
-                        self.supersede(write, branch, &child_route);
+                        self.orphan(write, branch, &child_route);
                         (child.unpack_prefix(), Box::new(child.children()))
                     }
                     leaf => return Ok(leaf),
@@ -675,21 +799,19 @@ impl<'h, H: HashProvider, const N: usize> Trie<'h, H, N> {
     }
 }
 
-/// The result of a write: the new root, and the stored rows it replaced, which
-/// only older roots still reach. Rows of the write's own commit are deleted
-/// instead of listed, so a trie may be written more than once per commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrieUpdate<const N: usize> {
-    /// The trie's root after the write.
-    pub root: RootRef<N>,
-    /// `(table, key)` of each replaced branch row.
-    pub superseded: Vec<(Table, Vec<u8>)>,
+/// One roll's state: the commit rewriting rows, the commit no row it leaves
+/// reached may predate, the rows it may rewrite before it stops descending,
+/// and the rows rewritten so far.
+struct Roll {
+    commit: u64,
+    below: u64,
+    budget: usize,
+    rows: usize,
 }
 
-/// One write's commit and the rows it has replaced.
+/// One write's commit and its own rows it has replaced.
 struct Write {
     commit: u64,
-    superseded: Vec<(Table, Vec<u8>)>,
     /// This commit's rows the write replaced; deleted unless stored again.
     orphans: Vec<Vec<u8>>,
 }
@@ -698,15 +820,7 @@ impl Write {
     fn new(commit: u64) -> Self {
         Self {
             commit,
-            superseded: Vec::new(),
             orphans: Vec::new(),
-        }
-    }
-
-    fn finish<const N: usize>(self, root: RootRef<N>) -> TrieUpdate<N> {
-        TrieUpdate {
-            root,
-            superseded: self.superseded,
         }
     }
 }

@@ -94,10 +94,10 @@ struct Inner<S, H> {
 /// the current branch lock is already held and nested calls can deadlock. They
 /// can return owned results, but cannot retain views or borrowed scans.
 ///
-/// This increment does not initialize genesis, validate format/hash settings,
-/// authenticate entire tries, maintain history, or rewind the store. The supplied hash
+/// The manager does not initialize genesis, validate format/hash settings,
+/// authenticate entire tries, or rewind the store. The supplied hash
 /// provider must match the deployment and is shared by all branch seals. External writers
-/// must publish cells, the head's `Roots` row (optional for an empty head) and a strictly
+/// must publish cells, the head's roots row (optional for an empty head) and a strictly
 /// increasing head atomically ([`crate::advance_head`] writes both); changing cells under an
 /// unchanged head or rewinding it violates this manager's contract.
 /// When physical immutable storage is attached, only this manager and its clones

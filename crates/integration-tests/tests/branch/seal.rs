@@ -15,17 +15,11 @@ use std::{
 };
 
 const SUPERBLOCK: Table = Table("Superblock");
-const TABLES: [Table; 10] = [
-    tables::CELL_HISTORY,
-    tables::CELL_CHANGE_SET,
-    golemdb_index::tables::INDEX_HISTORY,
-    golemdb_index::tables::INDEX_CHANGE_SET,
+const TABLES: [Table; 4] = [
     tables::CELL,
-    tables::CELL_TRIE.table(),
+    tables::LOG,
     golemdb_index::tables::INDEX,
-    golemdb_index::tables::INDEX_TRIE.table(),
     SUPERBLOCK,
-    Table("Roots"),
 ];
 fn key(id: u64, name: &[u8]) -> CellKey {
     CellKey::new(id, CellNameRef::raw(name))
@@ -35,7 +29,7 @@ fn value(text: &str, indexed: bool) -> CellValue {
         .unwrap()
         .into()
 }
-/// Head row plus the `Roots` row that locates its tries.
+/// Head row plus the roots row that locates its tries.
 fn head(
     tx: &mut impl WriteTransaction,
     hash: &impl HashProvider,
@@ -244,6 +238,20 @@ fn table_rows(tx: &impl golemdb_storage::ReadTransaction, table: Table) -> Vec<(
         .collect()
 }
 
+/// `table`'s live rows with each value's chain node dropped.
+fn live_rows(tx: &impl golemdb_storage::ReadTransaction, table: Table) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let live = |key: &[u8], row: &[u8]| match table == tables::CELL {
+        true => (!golemdb_cells::is_grave(key))
+            .then(|| golemdb_cells::row::value(row).unwrap().to_vec()),
+        false => (!golemdb_index::is_grave(key))
+            .then(|| golemdb_index::row::value(row).unwrap().to_vec()),
+    };
+    table_rows(tx, table)
+        .into_iter()
+        .filter_map(|(key, row)| Some((key.clone(), live(&key, &row)?)))
+        .collect()
+}
+
 fn verify_rebuild(
     db: &impl Store,
     expected: &MemoryStore,
@@ -263,11 +271,12 @@ fn verify_rebuild(
     Index::new(hash)
         .validate_root(&tx, sealed.index.root)
         .unwrap();
-    // Live rows match the rebuilt store exactly; only trie rows carry commits.
+    // Live values match the rebuilt store exactly; only their chain nodes
+    // and trie rows carry commits.
     for table in [tables::CELL, golemdb_index::tables::INDEX] {
         assert_eq!(
-            table_rows(&tx, table),
-            table_rows(&expected.begin_read().unwrap(), table)
+            live_rows(&tx, table),
+            live_rows(&expected.begin_read().unwrap(), table)
         );
     }
     let term = IndexTerm::new("name", CellType::Str, b"old").unwrap();

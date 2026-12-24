@@ -486,7 +486,9 @@ fn admission_and_unfunded_reads_do_not_access_record_or_index_state() {
         let cell_gets: Vec<_> = calls
             .iter()
             .filter_map(|call| match call {
-                Access::Get(table, key) if *table == golemdb_cells::tables::CELL => {
+                Access::Get(table, key) | Access::Inspect(table, key)
+                    if *table == golemdb_cells::tables::CELL =>
+                {
                     Some(key.clone())
                 }
                 _ => None,
@@ -511,7 +513,7 @@ fn admission_and_unfunded_reads_do_not_access_record_or_index_state() {
         assert!(
             !calls
                 .iter()
-                .any(|call| matches!(call, Access::Get(Table("Index" | "IndexTrie"), _)))
+                .any(|call| matches!(call, Access::Get(Table("Index" | "Log"), _)))
         );
         // Success and final refusal perform exactly the same planning reads;
         // application itself adds no physical reads.
@@ -560,7 +562,7 @@ fn patch_cutoffs_stop_at_metadata_identity_and_user_cell_boundaries() {
             .unwrap()
             .iter()
             .filter_map(|call| match call {
-                Access::Get(table, key)
+                Access::Get(table, key) | Access::Inspect(table, key)
                     if *table == golemdb_cells::tables::CELL
                         && key.starts_with(&64u64.to_be_bytes()) =>
                 {
@@ -863,4 +865,369 @@ fn get_stops_before_unpaid_storage_work_and_skips_user_tombstone_runs() {
             .count()
             <= 2
     );
+}
+
+/// Committed deletions leave graves and re-creations continue their
+/// chains, yet every charge equals that of a store that never deleted: the
+/// same final state, built in one commit, prices the same probes the same.
+#[test]
+fn committed_deletions_and_recreations_leave_charges_unchanged() {
+    fn cells(names: &[&str]) -> Vec<CreateEntry> {
+        let value = |name: &str| CellValue::from_str(name);
+        names
+            .iter()
+            .map(|n| entry(n.as_bytes(), value(n), CellKind::Attribute))
+            .collect()
+    }
+    fn write(name: &str, text: &str) -> PatchEntry {
+        let value = CellValue::from_str(text);
+        patch(
+            name.as_bytes(),
+            PatchChange::Write {
+                value,
+                kind: CellKind::Attribute,
+            },
+        )
+        .remove(0)
+    }
+    fn remove(name: &str) -> PatchEntry {
+        patch(name.as_bytes(), PatchChange::Remove).remove(0)
+    }
+    fn charges(stepwise: bool) -> Vec<(golemdb_metering::Accounting, Effects, bool)> {
+        let (_, branches, setup) = crud_tests::setup();
+        let mut branch = branches.begin().unwrap();
+        let step = |branch: &mut BranchId| {
+            if stepwise {
+                branches.commit(*branch).unwrap();
+                *branch = branches.begin().unwrap();
+            }
+        };
+        fn ok<T>(outcome: crate::Outcome<T, RecordError>) {
+            outcome.result.unwrap();
+        }
+        ok(setup.create(
+            branch,
+            KEY,
+            cells(&["a", "b", "c", "d", "e"]),
+            Budget::Unlimited,
+        ));
+        ok(setup.create(branch, OTHER, cells(&["x"]), Budget::Unlimited));
+        step(&mut branch);
+        ok(setup.patch(
+            branch,
+            KEY,
+            vec![remove("a"), remove("c"), remove("e")],
+            Budget::Unlimited,
+        ));
+        ok(setup.delete(branch, OTHER, Budget::Unlimited));
+        step(&mut branch);
+        ok(setup.patch(
+            branch,
+            KEY,
+            vec![write("c", "again"), remove("d")],
+            Budget::Unlimited,
+        ));
+        branches.commit(branch).unwrap();
+
+        let records = Records::new(branches.clone(), pricing());
+        let b = branches.begin().unwrap();
+        fn summary<T>(
+            o: crate::Outcome<T, RecordError>,
+        ) -> (golemdb_metering::Accounting, Effects, bool) {
+            (o.accounting, o.effects, o.result.is_ok())
+        }
+        let names: [golemdb_cells::CellName; 5] =
+            ["a", "b", "c", "d", "e"].map(|n| CellNameRef::raw(n.as_bytes()).into());
+        let edits = vec![
+            write("a", "back"),
+            write("e", "back"),
+            remove("b"),
+            write("c", "third"),
+        ];
+        vec![
+            summary(records.get(ReadTarget::Head, KEY, None, Budget::Unlimited)),
+            summary(records.get(
+                ReadTarget::Branch(b),
+                KEY,
+                Some(&names[..]),
+                Budget::Unlimited,
+            )),
+            summary(records.get(ReadTarget::Head, OTHER, None, Budget::Unlimited)),
+            summary(records.patch(b, KEY, edits, Budget::Unlimited)),
+            summary(records.get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited)),
+            summary(records.create(b, OTHER, cells(&["x", "y"]), Budget::Unlimited)),
+            summary(records.delete(b, KEY, Budget::Unlimited)),
+        ]
+    }
+    let fresh = charges(false);
+    assert_eq!(
+        fresh.iter().filter(|(_, _, ok)| *ok).count(),
+        6,
+        "{fresh:?}"
+    );
+    assert_eq!(charges(true), fresh);
+}
+
+/// The accesses an observed store records.
+type Accesses = Arc<Mutex<Vec<Access>>>;
+
+/// Records over an observed store, priced by [`pricing`].
+fn observed_records() -> (
+    Branches<ObservedStore, Keccak256Hasher>,
+    Records<ObservedStore, Keccak256Hasher>,
+    Accesses,
+) {
+    let (store, _, _) = crud_tests::setup();
+    let accesses = Arc::new(Mutex::new(Vec::new()));
+    let branches = Branches::new(
+        ObservedStore {
+            inner: store,
+            accesses: accesses.clone(),
+        },
+        Keccak256Hasher,
+        None,
+        None,
+    )
+    .unwrap();
+    let records = Records::new(branches.clone(), pricing());
+    (branches, records, accesses)
+}
+
+/// `Cell` cursor steps and point reads since the accesses were last cleared.
+fn cell_work(accesses: &Accesses) -> (usize, usize) {
+    let accesses = accesses.lock().unwrap();
+    let cell = golemdb_cells::tables::CELL;
+    let steps = accesses
+        .iter()
+        .filter(|a| matches!(a, Access::Next(t) if *t == cell))
+        .count();
+    let points = (accesses.iter())
+        .filter(|a| matches!(a, Access::Get(t, _) | Access::Inspect(t, _) if *t == cell))
+        .count();
+    (steps, points)
+}
+
+fn other_key(i: u32) -> RecordKey {
+    let mut k = [7u8; 32];
+    k[..4].copy_from_slice(&i.to_be_bytes());
+    RecordKey(k)
+}
+
+/// Removing a record's last cell while the records after it are deleted
+/// (their cells graves) reads as many rows as with nothing after it.
+#[test]
+fn remove_before_deleted_records_is_bounded() {
+    const K: u32 = 300;
+    let (branches, records, accesses) = observed_records();
+    let b = branches.begin().unwrap();
+    let zz = vec![entry(b"zz", CellValue::from_u32(1), CellKind::Field)];
+    records
+        .create(b, KEY, zz, Budget::Unlimited)
+        .result
+        .unwrap();
+    for i in 0..K {
+        records
+            .create(b, other_key(i), entries(), Budget::Unlimited)
+            .result
+            .unwrap();
+    }
+    branches.commit(b).unwrap();
+    let b = branches.begin().unwrap();
+    for i in 0..K {
+        records
+            .delete(b, other_key(i), Budget::Unlimited)
+            .result
+            .unwrap();
+    }
+    branches.commit(b).unwrap();
+    let b = branches.begin().unwrap();
+    accesses.lock().unwrap().clear();
+    let out = records.patch(b, KEY, patch(b"zz", PatchChange::Remove), Budget::Unlimited);
+    out.result.unwrap();
+    let (steps, _) = cell_work(&accesses);
+    assert!(steps <= 2, "patch remove stepped over {steps} Cell rows");
+}
+
+/// A full get of a record that had many cells removed reads only its live
+/// cells: removed cells leave `Cell`.
+#[test]
+fn full_get_over_removed_cells_is_bounded() {
+    const K: usize = 300;
+    let (branches, records, accesses) = observed_records();
+    let b = branches.begin().unwrap();
+    records
+        .create(b, KEY, entries(), Budget::Unlimited)
+        .result
+        .unwrap();
+    branches.commit(b).unwrap();
+    let names: Vec<Vec<u8>> = (0..K).map(|i| format!("a{i:04}").into_bytes()).collect();
+    for chunk in names.chunks(50) {
+        let b = branches.begin().unwrap();
+        for n in chunk {
+            let w = PatchChange::Write {
+                value: CellValue::from_u32(1),
+                kind: CellKind::Field,
+            };
+            records
+                .patch(b, KEY, patch(n, w), Budget::Unlimited)
+                .result
+                .unwrap();
+        }
+        branches.commit(b).unwrap();
+        let b = branches.begin().unwrap();
+        for n in chunk {
+            records
+                .patch(b, KEY, patch(n, PatchChange::Remove), Budget::Unlimited)
+                .result
+                .unwrap();
+        }
+        branches.commit(b).unwrap();
+    }
+    accesses.lock().unwrap().clear();
+    let record = records
+        .get(ReadTarget::Head, KEY, None, Budget::Unlimited)
+        .result
+        .unwrap();
+    assert_eq!(record.cells.len(), 5);
+    let (steps, _) = cell_work(&accesses);
+    assert!(steps <= 3, "full get stepped over {steps} Cell rows");
+}
+
+/// Each metered path's charges and `Cell` work, over a store holding just
+/// `KEY` or, `polluted`, also deleted records before and after it (their
+/// cells graves) and cells removed from `KEY`.
+fn metered_paths(
+    polluted: bool,
+) -> Vec<(&'static str, golemdb_metering::Accounting, (usize, usize))> {
+    const N: u32 = 40;
+    let (branches, records, accesses) = observed_records();
+    fn ok<T>(outcome: crate::Outcome<T, RecordError>) {
+        outcome.result.unwrap();
+    }
+    let b = branches.begin().unwrap();
+    let others = |range: std::ops::Range<u32>| range.map(other_key);
+    for other in others(0..if polluted { N } else { 0 }) {
+        ok(records.create(b, other, entries(), Budget::Unlimited));
+    }
+    let mut cells = entries();
+    cells.push(entry(b"zz", CellValue::from_u32(1), CellKind::Field));
+    ok(records.create(b, KEY, cells, Budget::Unlimited));
+    for other in others(if polluted { N..2 * N } else { 0..0 }) {
+        ok(records.create(b, other, entries(), Budget::Unlimited));
+    }
+    branches.commit(b).unwrap();
+    if polluted {
+        let removed: Vec<Vec<u8>> = (0..N).map(|i| format!("r{i:02}").into_bytes()).collect();
+        let b = branches.begin().unwrap();
+        for name in &removed {
+            let write = PatchChange::Write {
+                value: CellValue::from_u32(2),
+                kind: CellKind::Attribute,
+            };
+            ok(records.patch(b, KEY, patch(name, write), Budget::Unlimited));
+        }
+        branches.commit(b).unwrap();
+        let b = branches.begin().unwrap();
+        for name in &removed {
+            ok(records.patch(b, KEY, patch(name, PatchChange::Remove), Budget::Unlimited));
+        }
+        for other in others(0..2 * N) {
+            ok(records.delete(b, other, Budget::Unlimited));
+        }
+        branches.commit(b).unwrap();
+    }
+    let id = system::FIRST_USER_RECORD_ID + if polluted { u64::from(N) } else { 0 };
+    let mut out = Vec::new();
+    let mut observe = |name, run: &mut dyn FnMut() -> golemdb_metering::Accounting| {
+        accesses.lock().unwrap().clear();
+        let accounting = run();
+        out.push((name, accounting, cell_work(&accesses)));
+    };
+    let names: Vec<golemdb_cells::CellName> = [&b"age"[..], b"zz", b"r00", b"missing"]
+        .map(|n| CellNameRef::raw(n).into())
+        .to_vec();
+    let system_key = RecordKey(system::RECORD_KEYS.key);
+    observe("get", &mut || {
+        records
+            .get(ReadTarget::Head, KEY, None, Budget::Unlimited)
+            .accounting
+    });
+    observe("projection", &mut || {
+        records
+            .get(ReadTarget::Head, KEY, Some(&names), Budget::Unlimited)
+            .accounting
+    });
+    observe("system get", &mut || {
+        records
+            .get(ReadTarget::Head, system_key, None, Budget::Unlimited)
+            .accounting
+    });
+    let remove_last = || patch(b"zz", PatchChange::Remove);
+    let write = || {
+        patch(
+            b"new",
+            PatchChange::Write {
+                value: CellValue::from_u32(3),
+                kind: CellKind::Field,
+            },
+        )
+    };
+    for (name, op) in [
+        ("remove last cell", 0),
+        ("write", 1),
+        ("delete", 2),
+        ("get after remove", 3),
+    ] {
+        let b = branches.begin().unwrap();
+        if op == 3 {
+            ok(records.patch(b, KEY, remove_last(), Budget::Unlimited));
+        }
+        observe(name, &mut || match op {
+            0 => {
+                records
+                    .patch(b, KEY, remove_last(), Budget::Unlimited)
+                    .accounting
+            }
+            1 => records.patch(b, KEY, write(), Budget::Unlimited).accounting,
+            2 => records.delete(b, KEY, Budget::Unlimited).accounting,
+            _ => {
+                records
+                    .get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited)
+                    .accounting
+            }
+        });
+        branches.discard(b).unwrap();
+    }
+    observe("materialize", &mut || {
+        let tx = branches.store().begin_read().unwrap();
+        crate::read_committed_by_id(&golemdb_cells::CellReader::new(&tx), id, None).unwrap();
+        golemdb_metering::Accounting::default()
+    });
+    out
+}
+
+/// Every metered path reads a constant number of `Cell` rows per charged
+/// step: with any number of deleted records around and removed cells in the
+/// record, the charges and the `Cell` work equal a store without them.
+#[test]
+fn metered_paths_do_not_read_deleted_or_removed_cells() {
+    let clean = metered_paths(false);
+    // `KEY` has three user cells and six in all; `#recordKeys` nine bindings.
+    let steps = [
+        ("get", 3),              // one per user cell, counted by #meta
+        ("projection", 0),       // point reads only
+        ("system get", 9 + 1),   // one per binding and the end, each charged
+        ("remove last cell", 2), // its row and the next origin key
+        ("write", 0),            // point reads only
+        ("delete", 3 * 3 + 1),   // per cell a scan step and a two-row locate; the end probe
+        ("get after remove", 2), // the two cells left
+        ("materialize", 6 + 1),  // every cell and the end
+    ];
+    let observed: Vec<_> = clean
+        .iter()
+        .map(|(name, _, (steps, _))| (*name, *steps))
+        .collect();
+    assert_eq!(observed, steps);
+    assert!(clean.iter().all(|(_, _, (_, points))| *points <= 5));
+    assert_eq!(metered_paths(true), clean);
 }

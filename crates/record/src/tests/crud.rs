@@ -241,7 +241,7 @@ pub(super) fn pricing_provider(schedule: Schedule) -> std::sync::Arc<PricingProv
         tx.put(
             golemdb_cells::tables::CELL,
             &key.encode(),
-            value.encoded_bytes(),
+            &golemdb_cells::row::created(value.encoded_bytes(), 0),
         )
         .unwrap();
     }
@@ -739,6 +739,7 @@ fn corrupt_system_state_never_defaults_or_overwrites_records() {
         None,
         Some(text("wrong type", false)),
         Some(u64_value(0)),
+        Some(u64_value(golemdb_cells::RECORD_ID_END)),
         Some(u64_value(u64::MAX)),
     ] {
         let (_, branches, records) = setup();
@@ -1186,7 +1187,11 @@ fn projections_return_stored_metadata_while_full_reads_and_writes_require_valid_
         let key = CellKey::new(64, reserved::META).encode();
         match &bad {
             Some(value) => tx
-                .put(golemdb_cells::tables::CELL, &key, value.encoded_bytes())
+                .put(
+                    golemdb_cells::tables::CELL,
+                    &key,
+                    &golemdb_cells::row::created(value.encoded_bytes(), 0),
+                )
                 .unwrap(),
             None => {
                 tx.delete(golemdb_cells::tables::CELL, &key).unwrap();

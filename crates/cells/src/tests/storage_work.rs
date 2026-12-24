@@ -97,7 +97,8 @@ fn coalescing_reads_once_per_key_and_noops_do_not_write() {
             [put(b"a", b"1"), put(b"a", b"2"), put(b"a", b"3")],
         )
         .unwrap();
-    assert_eq!(tx.reads.get(), 1);
+    // The key's live row, then its grave: it may have been deleted.
+    assert_eq!(tx.reads.get(), 2);
     assert_eq!(tx.writes, 1); // Bare singleton: no branch row.
     tx.reads.set(0);
     tx.writes = 0;

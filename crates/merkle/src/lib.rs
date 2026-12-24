@@ -17,7 +17,7 @@
 //!
 //! const EXAMPLE_LEAF_DOMAIN: u8 = 0x04;
 //! const EXAMPLE_BRANCH_DOMAIN: u8 = 0x05;
-//! const EXAMPLE_BRANCHES: TrieTable = TrieTable::new(Table("ExampleBranches"));
+//! const EXAMPLE_BRANCHES: TrieTable = TrieTable::new(Table("ExampleBranches"), 0);
 //!
 //! let store = MemoryStore::new();
 //! let hash = Keccak256Hasher;
@@ -26,7 +26,7 @@
 //! let mut root = RootRef::Empty;
 //! for path in [[0; 6], [1; 6]] {
 //!     let leaf = hash.hash_parts(&[&[EXAMPLE_LEAF_DOMAIN], &path, b"payload"]);
-//!     root = trie.insert(&mut tx, 1, root, &path, leaf)?.root;
+//!     root = trie.insert(&mut tx, 1, root, &path, leaf)?;
 //! }
 //! tx.commit()?;
 //! let read = store.begin_read()?;
@@ -49,8 +49,7 @@ pub use hash::{Blake3Hasher, HASH_BYTES, Hash, HashAlgorithm, HashProvider, Kecc
 pub use node::{BRANCH_SLOTS, BranchNodeCompact, MAX_PATH_BYTES};
 pub use table::TrieTable;
 pub use trie::{
-    BRANCH_ROOT_BYTES, BranchRef, COMMIT_BYTES, CheckedEdit, LeafRef, RootRef, Trie, TrieUpdate,
-    Walk,
+    BRANCH_ROOT_BYTES, BranchRef, COMMIT_BYTES, CheckedEdit, LeafRef, RootRef, Trie, Walk,
 };
 
 #[cfg(test)]

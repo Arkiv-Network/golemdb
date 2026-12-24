@@ -19,7 +19,7 @@ fn add(value: &[u8], record_id: u64) -> PostingChange {
         record_id,
     }
 }
-/// A root saved as the engine's `Roots` table stores it.
+/// A root saved as the engine's roots rows store it.
 fn save(tx: &mut impl WriteTransaction, key: &[u8], root: &RootRef<INDEX_TRIE_PATH_BYTES>) {
     tx.put(HEAD, key, &root.encode()).unwrap();
 }
@@ -184,7 +184,7 @@ fn singleton_and_empty_roots_reopen_from_disk() {
         let root = index
             .apply(
                 &mut tx,
-                0,
+                1,
                 root,
                 [PostingChange::Remove {
                     term: term(b"only"),

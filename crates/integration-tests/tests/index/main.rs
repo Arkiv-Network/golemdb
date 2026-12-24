@@ -1,3 +1,4 @@
+mod graves;
 mod hashing;
 mod index;
 mod persistence;

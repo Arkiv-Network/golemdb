@@ -4,7 +4,8 @@
 //! and a 16-bit offset. Each term's containers are leaves of the one index
 //! trie at `H(term) ‖ hi48`, so a term's postings are the subtree under its
 //! hash. Containers are live rows of `Index`, keyed in term order and
-//! overwritten in place like cells. [`Bitmap`] assembles containers for queries, without
+//! overwritten in place like cells; a deleted container leaves a grave
+//! after every live row. [`Bitmap`] assembles containers for queries, without
 //! owning storage or hashing. All hashing receives the same configured
 //! [`golemdb_merkle::HashProvider`] from the caller.
 //!
@@ -40,6 +41,7 @@ mod index;
 mod index_trie;
 mod key;
 mod regions;
+pub mod row;
 mod scan;
 pub mod tables;
 mod term;
@@ -53,7 +55,7 @@ pub use error::{BitmapError, IndexError, Result};
 pub use index::{
     ContainerValueChange, Index, IndexReader, IndexUpdate, PostingChange, term_exists,
 };
-pub use key::IndexKey;
+pub use key::{IndexKey, grave_key, is_grave};
 pub use regions::Regions;
 pub use scan::{ContainerScan, TermScan};
 pub use term::{IndexTerm, TermError};

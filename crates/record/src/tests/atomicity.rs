@@ -187,8 +187,12 @@ fn late_patch_failure(remove: bool) {
             value(CellType::Str, b"original"),
         ),
     ] {
-        tx.put(tables::CELL, &address.encode(), value.encoded_bytes())
-            .unwrap();
+        tx.put(
+            tables::CELL,
+            &address.encode(),
+            &golemdb_cells::row::created(value.encoded_bytes(), 0),
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
 

@@ -1,30 +1,59 @@
-//! Enumeration over one record's live cells and historical names.
+//! Enumeration over one record's live cells and, at a historical target, its
+//! graves; and over the live cells under a key prefix.
 
 use std::iter::FusedIterator;
 
-use golemdb_history::{CommitSet, HistoryError, ReadOperation};
-use golemdb_storage::{Entry, ReadCursor, ReadTransaction};
+use golemdb_history::{HistoryError, Last, ReadOperation};
+use golemdb_storage::{Entry, ReadCursor, ReadTransaction, Scan, scan_prefix};
 
-use crate::{CellError, CellKey, CellValue, CellValueRef, Result, tables};
+use crate::{
+    CellError, CellKey, CellNameRef, CellValue, CellValueRef, Result, grave_key, history, is_grave,
+    key::live_key, row, tables,
+};
 
 /// Lazy cell enumeration in name-byte order, bound to one storage snapshot.
-/// Construction opens cursors without fetching rows. Live scans read only Cell;
-/// historical scans merge Cell and CellHistory and skip cells absent at T.
+/// Construction opens cursors without fetching rows. Live scans read the
+/// record's live cells; historical scans merge them with the record's graves,
+/// read by a second cursor, and skip cells absent at T.
 /// Storage, codec or callback errors terminate the scan; subsequent calls do no
 /// work. A missing record produces an empty iterator.
 ///
-/// Historical work is proportional to candidate keys, their encoded commit sets
-/// and selected values, not just emitted cells. A single `next` can skip many
-/// absent candidates. Lookahead retains at most one live key and one history
-/// row; decoding a history row also allocates its commit set. Live payloads are
-/// not copied by lookahead. Use [`Self::next_with`] to control individual operations
-/// and inspect borrowed payloads before copying them.
+/// Historical work is proportional to candidate keys, the change rows their
+/// walks read and selected values, not just emitted cells. A single `next`
+/// can skip many absent candidates. Lookahead retains at most one live and
+/// one grave key, each with its last change's node; live payloads are not
+/// copied by lookahead. Use [`Self::next_with`] to control individual
+/// operations and inspect borrowed payloads before copying them.
 pub struct CellScan<'tx, R: ReadTransaction> {
     tx: &'tx R,
+    /// The record's live keys' prefix: its record ID.
+    record: [u8; 8],
     live: R::Cursor<'tx>,
-    history: Option<HistoricalScan<R::Cursor<'tx>>>,
-    prefix: [u8; 8],
+    /// At a historical target, the merge with the record's graves.
+    history: Option<Merge<R::Cursor<'tx>>>,
     done: bool,
+}
+
+/// A historical scan's lookahead: the record's live cells merged with its
+/// graves in key order, a cursor for each side; each side is read only as far
+/// as the merge needs.
+struct Merge<Cursor> {
+    target: u64,
+    live: Ahead,
+    graves: Cursor,
+    /// The record's graves' prefix: [`grave_key`] of its record ID.
+    graves_prefix: Vec<u8>,
+    grave: Ahead,
+}
+
+/// One side's next row in a merge.
+enum Ahead {
+    /// Not read yet: the side's cursor is at it.
+    Unread,
+    /// Read, and not walked yet: its cell's storage key and last change.
+    Row(Vec<u8>, Box<Last>),
+    /// None is left.
+    End,
 }
 
 impl<'tx, R: ReadTransaction> CellScan<'tx, R> {
@@ -34,35 +63,33 @@ impl<'tx, R: ReadTransaction> CellScan<'tx, R> {
         target: Option<u64>,
         first_name: &[u8],
     ) -> Result<Self> {
-        let prefix = record.to_be_bytes();
-        let start = [&prefix[..], first_name].concat();
+        let start = CellKey::new(record, CellNameRef::raw(first_name)).encode();
+        let record = record.to_be_bytes();
         Ok(Self {
             tx,
+            record,
             live: tx.cursor(tables::CELL, &start)?,
             history: target
                 .map(|target| {
-                    Ok::<_, CellError>(HistoricalScan {
+                    Ok::<_, CellError>(Merge {
                         target,
-                        cursor: tx.cursor(tables::CELL_HISTORY, &start)?,
-                        live_key: None,
-                        history_row: None,
-                        live_done: false,
-                        history_done: false,
+                        live: Ahead::Unread,
+                        graves: tx.cursor(tables::CELL, &grave_key(&start))?,
+                        graves_prefix: grave_key(&record),
+                        grave: Ahead::Unread,
                     })
                 })
                 .transpose()?,
-            prefix,
             done: false,
         })
     }
 
     /// Return the next present cell through a borrowed-value callback. `before`
-    /// authorizes each cursor advance and selected-value lookup, and each
-    /// commit-set package before its first copy/decode. Buffered history is
-    /// charged once, even when selected on a later call. `inspect` runs before
-    /// domain parsing/copying. Empty pre-images mean absence; empty live values
+    /// authorizes each cursor advance, selected live-value lookup and change
+    /// row a historical walk reads. `inspect` runs before domain
+    /// parsing/copying. Empty pre-images mean absence; empty live values
     /// remain visible to validation. Any error terminates the scan.
-    pub fn next_with<C, T, E: From<CellError>>(
+    pub fn next_with<C, T, E: From<CellError> + From<HistoryError>>(
         &mut self,
         context: &mut C,
         mut before: impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
@@ -78,74 +105,107 @@ impl<'tx, R: ReadTransaction> CellScan<'tx, R> {
         result
     }
 
-    fn advance<C, T, E: From<CellError>>(
+    fn advance<C, T, E: From<CellError> + From<HistoryError>>(
         &mut self,
         context: &mut C,
         before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
         inspect: &mut impl FnMut(&mut C, CellKey, &[u8]) -> std::result::Result<T, E>,
     ) -> std::result::Result<Option<T>, E> {
+        let Some(target) = self.history.as_ref().map(|merge| merge.target) else {
+            before(context, ReadOperation::Advance(tables::CELL))?;
+            return self
+                .live
+                .with_next(|row| {
+                    row.filter(|(key, _)| key.starts_with(&self.record))
+                        .map(|(key, bytes)| {
+                            let key = CellKey::decode(key).map_err(CellError::from)?;
+                            inspect(context, key, row::value(bytes)?)
+                        })
+                        .transpose()
+                })
+                .map_err(CellError::from)?;
+        };
         loop {
-            let Some(history) = &mut self.history else {
-                before(context, ReadOperation::Advance(tables::CELL))?;
-                return self
-                    .live
-                    .with_next(|row| {
-                        row.filter(|(key, _)| key.starts_with(&self.prefix))
-                            .map(|(key, bytes)| {
-                                let key = CellKey::decode(key).map_err(CellError::from)?;
-                                inspect(context, key, bytes)
-                            })
-                            .transpose()
-                    })
-                    .map_err(CellError::from)?;
-            };
-            let Some(Candidate {
-                encoded,
-                commits,
-                has_live_row,
-            }) = history.next_candidate(&mut self.live, &self.prefix, context, before)?
-            else {
+            let Some((encoded, last)) = self.next_merged(context, before)? else {
                 return Ok(None);
             };
             let key = CellKey::decode(&encoded).map_err(CellError::from)?;
-            let successor = commits
-                .map(|bytes| {
-                    CommitSet::decode(&bytes)
-                        .map(|commits| commits.first_after(history.target))
-                        .map_err(|source| {
-                            CellError::History(HistoryError::InvalidCommits {
-                                table: tables::CELL_HISTORY,
-                                key: encoded.clone(),
-                                source,
-                            })
-                        })
-                })
-                .transpose()?
-                .flatten();
-            let value = match successor {
-                Some(commit) => {
-                    before(context, ReadOperation::Lookup(tables::CELL_CHANGE_SET))?;
-                    tables::HISTORY
-                        .with_preimage(self.tx, &encoded, commit, |bytes| {
-                            bytes.map(|bytes| inspect(context, key, bytes)).transpose()
-                        })
-                        .map_err(CellError::from)??
-                }
-                None if !has_live_row => continue,
-                None => {
-                    before(context, ReadOperation::Lookup(tables::CELL))?;
-                    self.tx
-                        .with_value(tables::CELL, &encoded, |bytes| {
-                            bytes.map(|bytes| inspect(context, key, bytes)).transpose()
-                        })
-                        .map_err(CellError::from)??
-                }
-            };
+            let value = history::resolve(
+                self.tx,
+                &encoded,
+                last,
+                target,
+                context,
+                &mut *before,
+                |context, bytes| bytes.map(|bytes| inspect(context, key, bytes)).transpose(),
+            )?;
             if value.is_some() {
                 return Ok(value);
             }
         }
     }
+
+    /// The merge's next cell in key order, live or with a grave, with its
+    /// last change. A cell has a live row or a grave, never both.
+    fn next_merged<C, E: From<CellError>>(
+        &mut self,
+        context: &mut C,
+        before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<(Vec<u8>, Last)>, E> {
+        let Self {
+            record,
+            live,
+            history: Some(merge),
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        if let Ahead::Unread = merge.live {
+            merge.live = read_ahead(live, record, false, context, before)?;
+        }
+        if let Ahead::Unread = merge.grave {
+            let graves = &mut merge.graves;
+            merge.grave = read_ahead(graves, &merge.graves_prefix, true, context, before)?;
+        }
+        let side = match (&merge.live, &merge.grave) {
+            (Ahead::Row(live, _), Ahead::Row(grave, _)) if grave < live => &mut merge.grave,
+            (Ahead::Row(..), _) => &mut merge.live,
+            (_, Ahead::Row(..)) => &mut merge.grave,
+            _ => return Ok(None),
+        };
+        match std::mem::replace(side, Ahead::Unread) {
+            Ahead::Row(key, last) => Ok(Some((key, *last))),
+            Ahead::Unread | Ahead::End => unreachable!("the side has a row"),
+        }
+    }
+}
+
+/// One side's next row while its key starts with `prefix`: a live cell's, or
+/// with `grave` a grave's, with the cell's storage key and last change.
+fn read_ahead<C, E: From<CellError>>(
+    cursor: &mut impl ReadCursor,
+    prefix: &[u8],
+    grave: bool,
+    context: &mut C,
+    before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
+) -> std::result::Result<Ahead, E> {
+    before(context, ReadOperation::Advance(tables::CELL))?;
+    let ahead = cursor
+        .with_next(|row| -> Result<_> {
+            let Some((key, bytes)) = row.filter(|(key, _)| key.starts_with(prefix)) else {
+                return Ok(Ahead::End);
+            };
+            Ok(match grave {
+                false => Ahead::Row(key.to_vec(), Box::new(Last::Node(row::split(bytes)?.1))),
+                true => {
+                    let node = row::grave_node(bytes)?;
+                    Ahead::Row(live_key(key).to_vec(), Box::new(Last::Grave(node)))
+                }
+            })
+        })
+        .map_err(CellError::from)??;
+    Ok(ahead)
 }
 
 impl<R: ReadTransaction> Iterator for CellScan<'_, R> {
@@ -163,80 +223,41 @@ impl<R: ReadTransaction> Iterator for CellScan<'_, R> {
 
 impl<R: ReadTransaction> FusedIterator for CellScan<'_, R> {}
 
-struct HistoricalScan<C> {
-    target: u64,
-    cursor: C,
-    live_key: Option<Vec<u8>>,
-    history_row: Option<Entry>,
-    live_done: bool,
-    history_done: bool,
+/// Lazy scan of the live cells whose storage keys begin with `prefix`, as
+/// `(key, value)`: each row's value, without its last change. The graves,
+/// after every live cell, end it. Errors are returned once and terminate
+/// iteration.
+pub struct LiveRows<'tx, T: ReadTransaction + 'tx> {
+    rows: Scan<T::Cursor<'tx>>,
+    done: bool,
 }
 
-struct Candidate {
-    encoded: Vec<u8>,
-    commits: Option<Vec<u8>>,
-    has_live_row: bool,
-}
-
-impl<Cursor: ReadCursor> HistoricalScan<Cursor> {
-    fn next_candidate<C, E: From<CellError>>(
-        &mut self,
-        live: &mut Cursor,
-        prefix: &[u8],
-        context: &mut C,
-        before: &mut impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
-    ) -> std::result::Result<Option<Candidate>, E> {
-        if self.live_key.is_none() && !self.live_done {
-            before(context, ReadOperation::Advance(tables::CELL))?;
-            self.live_key = live
-                .with_next(|row| {
-                    row.filter(|(key, _)| key.starts_with(prefix))
-                        .map(|(key, _)| key.to_vec())
-                })
-                .map_err(CellError::from)?;
-            self.live_done = self.live_key.is_none();
-        }
-        if self.history_row.is_none() && !self.history_done {
-            before(context, ReadOperation::Advance(tables::CELL_HISTORY))?;
-            self.history_row = self
-                .cursor
-                .with_next(|row| {
-                    row.filter(|(key, _)| key.starts_with(prefix))
-                        .map(|(key, bytes)| {
-                            before(
-                                context,
-                                ReadOperation::CommitSet {
-                                    encoded_bytes: bytes.len() as u64,
-                                },
-                            )?;
-                            Ok::<_, E>((key.to_vec(), bytes.to_vec()))
-                        })
-                        .transpose()
-                })
-                .map_err(CellError::from)??;
-            self.history_done = self.history_row.is_none();
-        }
-        if self
-            .history_row
-            .as_ref()
-            .is_some_and(|(key, _)| self.live_key.as_ref().is_none_or(|live| key <= live))
-        {
-            let (key, commits) = self.history_row.take().expect("pending history row");
-            let has_live_row = self.live_key.as_ref() == Some(&key);
-            if has_live_row {
-                self.live_key = None;
-            }
-            Ok(Some(Candidate {
-                encoded: key,
-                commits: Some(commits),
-                has_live_row,
-            }))
-        } else {
-            Ok(self.live_key.take().map(|key| Candidate {
-                encoded: key,
-                commits: None,
-                has_live_row: true,
-            }))
-        }
+impl<'tx, T: ReadTransaction> LiveRows<'tx, T> {
+    /// Start a scan at `prefix`; no row is read until the first `next`.
+    pub fn new(tx: &'tx T, prefix: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            rows: scan_prefix(tx, tables::CELL, prefix)?,
+            done: false,
+        })
     }
 }
+
+impl<T: ReadTransaction> Iterator for LiveRows<'_, T> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let row = (self.rows.next()).filter(|row| !matches!(row, Ok((key, _)) if is_grave(key)));
+        let result = row.map(|row| {
+            let (key, mut value) = row?;
+            value.truncate(row::value(&value)?.len());
+            Ok((key, value))
+        });
+        self.done = !matches!(result, Some(Ok(_)));
+        result
+    }
+}
+
+impl<T: ReadTransaction> FusedIterator for LiveRows<'_, T> {}

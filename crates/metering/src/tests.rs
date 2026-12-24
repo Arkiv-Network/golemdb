@@ -15,8 +15,12 @@ fn store(initial: &PricingConfig) -> MemoryStore {
         host_code_version: initial.host_code_version,
     };
     for (key, value) in model_cells(&metadata, &initial.weights) {
-        tx.put(tables::CELL, &key.encode(), value.encoded_bytes())
-            .unwrap();
+        tx.put(
+            tables::CELL,
+            &key.encode(),
+            &golemdb_cells::row::created(value.encoded_bytes(), 0),
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
     store
@@ -35,7 +39,7 @@ fn put(store: &MemoryStore, record: u64, name: &[u8], value: CellValue) {
     tx.put(
         tables::CELL,
         &CellKey::new(record, CellNameRef::raw(name)).encode(),
-        value.encoded_bytes(),
+        &golemdb_cells::row::created(value.encoded_bytes(), 0),
     )
     .unwrap();
     tx.commit().unwrap();

@@ -1,11 +1,9 @@
-use golemdb_merkle::{
-    CheckedEdit, Hash, HashProvider, LeafRef, MerkleError, RootRef, Trie, TrieUpdate,
-};
+use golemdb_merkle::{CheckedEdit, Hash, HashProvider, LeafRef, MerkleError, RootRef, Trie};
 use golemdb_storage::{ReadCursor, ReadTransaction, WriteTransaction};
 
 use crate::{
     BitmapContainer, CONTAINER_LEAF_DOMAIN, ContainerId, INDEX_BRANCH_DOMAIN,
-    INDEX_TRIE_PATH_BYTES, IndexError, IndexKey, Result, tables,
+    INDEX_TRIE_PATH_BYTES, IndexError, IndexKey, Result, is_grave, row, tables,
 };
 
 /// The index trie over every term's containers. Leaves are virtual: each
@@ -69,7 +67,7 @@ impl<'h, H: HashProvider> IndexTrie<'h, H> {
         commit: u64,
         root: RootRef<INDEX_TRIE_PATH_BYTES>,
         edits: impl IntoIterator<Item = ContainerEdit>,
-    ) -> Result<TrieUpdate<INDEX_TRIE_PATH_BYTES>> {
+    ) -> Result<RootRef<INDEX_TRIE_PATH_BYTES>> {
         let edits = (edits.into_iter()).map(|edit| CheckedEdit {
             path: edit.path.0,
             before: edit.before,
@@ -81,9 +79,10 @@ impl<'h, H: HashProvider> IndexTrie<'h, H> {
         }
     }
 
-    /// Validate a stored root against this snapshot. An empty root requires an
-    /// empty container table, a branch is validated at its root row, and a
-    /// singleton needs exactly one container row that reconstructs its leaf.
+    /// Validate a stored root against this snapshot. An empty root requires no
+    /// live container row, a branch is validated at its root row, and a
+    /// singleton needs exactly one live container row that reconstructs its
+    /// leaf. Graves, after every live row, are not leaves.
     pub(crate) fn validate_root(
         &self,
         tx: &impl ReadTransaction,
@@ -92,24 +91,31 @@ impl<'h, H: HashProvider> IndexTrie<'h, H> {
         match root {
             RootRef::Branch(_) => self.trie.validate_root(tx, root)?,
             RootRef::Empty => {
-                if tx.cursor(tables::INDEX, b"")?.next()?.is_some() {
+                let mut cursor = tx.cursor(tables::INDEX, b"")?;
+                if next_live(&mut cursor)?.is_some() {
                     return Err(IndexError::RootMismatch);
                 }
             }
             RootRef::Leaf(leaf) => {
                 let mut cursor = tx.cursor(tables::INDEX, b"")?;
-                let (key, value) = cursor.next()?.ok_or(IndexError::RootMismatch)?;
-                if cursor.next()?.is_some() {
+                let (key, row) = next_live(&mut cursor)?.ok_or(IndexError::RootMismatch)?;
+                if next_live(&mut cursor)?.is_some() {
                     return Err(IndexError::RootMismatch);
                 }
                 let IndexKey { term, container_id } = IndexKey::decode(&key)?;
                 let path = IndexTriePath::new(&term.routing_path(self.hasher), container_id);
-                BitmapContainer::decode(container_id, &value)?;
-                if LeafRef::new(path.0, self.leaf_hash(&path, &value)) != leaf {
+                let value = row::value(&row)?;
+                BitmapContainer::decode(container_id, value)?;
+                if LeafRef::new(path.0, self.leaf_hash(&path, value)) != leaf {
                     return Err(IndexError::RootMismatch);
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The cursor's next row, unless it is past the live rows.
+fn next_live(cursor: &mut impl ReadCursor) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    Ok(cursor.next()?.filter(|(key, _)| !is_grave(key)))
 }

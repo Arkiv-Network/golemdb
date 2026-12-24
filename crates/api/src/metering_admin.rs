@@ -1,8 +1,7 @@
 use golemdb_branch::{Branches, OperationError};
-use golemdb_history::CHANGESET_PREFIX_LEN;
 use golemdb_merkle::HashProvider;
 use golemdb_metering::{ModelError, PricingProvider};
-use golemdb_storage::Store;
+use golemdb_storage::{LOG_PREFIX_LEN, Store};
 
 use crate::{ApiError, BranchId, Result};
 
@@ -31,7 +30,7 @@ pub(crate) fn set_weight<S: Store, H: HashProvider>(
             if key
                 .encode()
                 .len()
-                .checked_add(CHANGESET_PREFIX_LEN)
+                .checked_add(LOG_PREFIX_LEN)
                 .is_none_or(|len| len > store.max_key_size())
                 || value.encoded_bytes().len() > store.max_value_size()
             {

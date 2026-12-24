@@ -1,12 +1,12 @@
-use golemdb_merkle::{CheckedEdit, HashProvider, LeafRef, MerkleError, RootRef, Trie, TrieUpdate};
-use golemdb_storage::{ReadCursor, ReadTransaction, WriteTransaction};
+use golemdb_merkle::{CheckedEdit, HashProvider, LeafRef, MerkleError, RootRef, Trie};
+use golemdb_storage::{ReadTransaction, WriteTransaction};
 
 use crate::{
     CELL_BRANCH_DOMAIN, CELL_LEAF_DOMAIN, CELL_TRIE_PATH_BYTES, CellError, CellKey, CellValue,
-    CellValueChange, Result, tables,
+    CellValueChange, LiveRows, Result, tables,
 };
 
-/// A cell's routing path, `recordID || H(encoded CellKey)`. Only
+/// A cell's routing path, `recordID || H(recordID || name)`. Only
 /// [`CellTrie::path`] builds one, so every trie access is routed from a `CellKey`.
 #[derive(Clone, Copy)]
 struct CellPath([u8; CELL_TRIE_PATH_BYTES]);
@@ -27,11 +27,10 @@ impl<'h, H: HashProvider> CellTrie<'h, H> {
         }
     }
 
-    /// Route a cell by its record ID, then by the hash of its encoded key, so
-    /// each record's cells share one subtree.
+    /// Route a cell by its record ID, then by the hash of its record ID and
+    /// name, so each record's cells share one subtree.
     fn path(&self, key: &CellKey) -> CellPath {
         let record_id = key.record_id().to_be_bytes();
-        // The encoded key is `recordID || name`; hashing its parts avoids allocating it.
         let digest = self.hasher.hash_parts(&[&record_id, key.name().as_bytes()]);
         let mut path = [0; CELL_TRIE_PATH_BYTES];
         path[..record_id.len()].copy_from_slice(&record_id);
@@ -52,16 +51,15 @@ impl<'h, H: HashProvider> CellTrie<'h, H> {
 
     /// Set each cell's leaf to its `after` (`None` for absent) in one
     /// batched trie update, checking on the same traversal that the old leaf is
-    /// its `before`. Returns the updated root and the rows it superseded. A
-    /// mismatch is `RootMismatch`; the caller must abort the transaction on any
-    /// error.
+    /// its `before`. Returns the updated root. A mismatch is `RootMismatch`;
+    /// the caller must abort the transaction on any error.
     pub(crate) fn set(
         &self,
         tx: &mut impl WriteTransaction,
         commit: u64,
         root: RootRef<CELL_TRIE_PATH_BYTES>,
         changes: &[CellValueChange],
-    ) -> Result<TrieUpdate<CELL_TRIE_PATH_BYTES>> {
+    ) -> Result<RootRef<CELL_TRIE_PATH_BYTES>> {
         let hash = |path, value: &Option<CellValue>| {
             value.as_ref().map(|value| self.leaf(path, value).hash)
         };
@@ -80,9 +78,10 @@ impl<'h, H: HashProvider> CellTrie<'h, H> {
     }
 
     /// Validate a stored root against the transaction's snapshot.
-    /// An empty root requires an empty `Cell` table. A branch is validated at
-    /// its root row only, without auditing its subtree or the `Cell` table. A
-    /// singleton needs exactly one valid `Cell` row that reconstructs its leaf.
+    /// An empty root requires no live `Cell` row. A branch is validated at its
+    /// root row only, without auditing its subtree or the `Cell` table. A
+    /// singleton needs exactly one valid live `Cell` row that reconstructs its
+    /// leaf.
     /// Historical singletons need historical cell data.
     pub(crate) fn validate_root(
         &self,
@@ -92,14 +91,14 @@ impl<'h, H: HashProvider> CellTrie<'h, H> {
         match root {
             RootRef::Branch(_) => self.trie.validate_root(tx, root)?,
             RootRef::Empty => {
-                if tx.cursor(tables::CELL, b"")?.next()?.is_some() {
+                if LiveRows::new(tx, Vec::new())?.next().transpose()?.is_some() {
                     return Err(CellError::RootMismatch);
                 }
             }
             RootRef::Leaf(leaf) => {
-                let mut cursor = tx.cursor(tables::CELL, b"")?;
-                let (key, value) = cursor.next()?.ok_or(CellError::RootMismatch)?;
-                if cursor.next()?.is_some() {
+                let mut rows = LiveRows::new(tx, Vec::new())?;
+                let (key, value) = rows.next().transpose()?.ok_or(CellError::RootMismatch)?;
+                if rows.next().transpose()?.is_some() {
                     return Err(CellError::RootMismatch);
                 }
                 let key = CellKey::decode(&key)?;

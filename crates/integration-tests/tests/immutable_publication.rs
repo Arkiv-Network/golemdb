@@ -2,7 +2,9 @@ use golemdb_branch::{BranchError, Branches, CommitId, Roots, init_head, read_hea
 use golemdb_cells::{CellKey, CellNameRef, CellType, CellValue, Width, tables};
 use golemdb_immutable_data::{metadata, *};
 use golemdb_merkle::{Keccak256Hasher, RootRef};
-use golemdb_storage::{MemoryStore, ReadTransaction, StorageError, Store, Table, WriteTransaction};
+use golemdb_storage::{
+    MemoryStore, ReadTransaction, StorageError, Store, Table, WriteTransaction, scan_prefix,
+};
 use golemdb_storage_mdbx::MdbxStore;
 use std::{
     collections::VecDeque,
@@ -194,7 +196,9 @@ fn successful_publication(store: impl Store + Clone, path: Option<&Path>) {
     ));
     let tx = store.begin_read().unwrap();
     assert_eq!(
-        tx.get(tables::CELL, &cell.encode()).unwrap(),
+        tx.get(tables::CELL, &cell.encode())
+            .unwrap()
+            .map(|row| golemdb_cells::row::value(&row).unwrap().to_vec()),
         Some(CellValue::from_u64(7).encoded_bytes().to_vec())
     );
     assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), Some(0..2));
@@ -438,7 +442,13 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), None);
     assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
     assert_eq!(tx.get(tables::CELL, &cell.encode()).unwrap(), None);
-    assert_eq!(tx.get(tables::CELL_HISTORY, &cell.encode()).unwrap(), None);
+    // Nothing of commit 2 reached `Log`: no history, no trie rows.
+    assert_eq!(
+        scan_prefix(&tx, tables::LOG, 2u64.to_be_bytes().to_vec())
+            .unwrap()
+            .count(),
+        0
+    );
     let index_key = golemdb_index::IndexKey {
         term: golemdb_index::IndexTerm::new(
             "retry",
@@ -448,27 +458,6 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
         .unwrap(),
         container_id: golemdb_index::ContainerId::new(0).unwrap(),
     };
-    assert_eq!(
-        tx.get(golemdb_index::tables::INDEX_HISTORY, &index_key.encode())
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        tx.get(
-            tables::CELL_CHANGE_SET,
-            &golemdb_history::changeset_key(2, &cell.encode())
-        )
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        tx.get(
-            golemdb_index::tables::INDEX_CHANGE_SET,
-            &golemdb_history::changeset_key(2, &index_key.encode())
-        )
-        .unwrap(),
-        None
-    );
     drop(tx);
     // Failure after all file fsyncs must roll back both segment tails.
     store.faults.mode.store(1, Ordering::SeqCst);
@@ -482,23 +471,8 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     // A reported commit error with a published result is success, not rollback.
     store.faults.mode.store(2, Ordering::SeqCst);
     assert_eq!(b.commit(id).unwrap().get(), 2);
+    // Creations log nothing; reads before them find nothing.
     let tx = store.begin_read().unwrap();
-    assert_eq!(
-        tx.get(
-            tables::CELL_CHANGE_SET,
-            &golemdb_history::changeset_key(2, &cell.encode())
-        )
-        .unwrap(),
-        Some(vec![])
-    );
-    assert_eq!(
-        tx.get(
-            golemdb_index::tables::INDEX_CHANGE_SET,
-            &golemdb_history::changeset_key(2, &index_key.encode())
-        )
-        .unwrap(),
-        Some(vec![])
-    );
     assert!(
         golemdb_cells::CellReader::at(&tx, 1)
             .get(&cell)

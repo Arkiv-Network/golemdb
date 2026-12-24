@@ -30,13 +30,14 @@ mod tests {
         CellNameRef::raw(bytes).into()
     }
 
-    /// A store holding `rows`, each stored as the cell's raw bytes.
+    /// A store holding `rows`, each stored as a row of the cell's raw bytes.
     fn store(rows: &[(u64, &[u8], &[u8])]) -> MemoryStore {
         let store = MemoryStore::new();
         let mut tx = store.begin_write().expect("write");
         for &(record_id, cell_name, bytes) in rows {
             let key = CellKey::new(record_id, name(cell_name)).encode();
-            tx.put(tables::CELL, &key, bytes).expect("put");
+            tx.put(tables::CELL, &key, &golemdb_cells::row::created(bytes, 0))
+                .expect("put");
         }
         tx.commit().expect("commit");
         store
