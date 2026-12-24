@@ -166,14 +166,26 @@ pub fn reserved_key(name: &str) -> RecordKey {
 }
 
 /// Asserts that an expression is an `Err` matching a pattern, e.g.
-/// `assert_err!(db.get(..).result, ApiError::NotFound)`.
+/// `assert_err!(db.get(..).result, ApiError::NotFound)`; a message may follow the
+/// pattern, as in `assert_err!(result, ApiError::NotFound, "{k:?}")`.
 #[macro_export]
 macro_rules! assert_err {
-    ($result:expr, $pattern:pat $(if $guard:expr)?) => {
+    ($result:expr, $pattern:pat $(if $guard:expr)?, $($message:tt)+) => {
         match $result {
             Err($pattern) $(if $guard)? => {}
-            Ok(_) => panic!("expected Err({}), got Ok(..)", stringify!($pattern)),
-            Err(e) => panic!("expected Err({}), got Err({e:?})", stringify!($pattern)),
+            Ok(_) => panic!(
+                "{}: expected Err({}), got Ok(..)",
+                format_args!($($message)+),
+                stringify!($pattern)
+            ),
+            Err(e) => panic!(
+                "{}: expected Err({}), got Err({e:?})",
+                format_args!($($message)+),
+                stringify!($pattern)
+            ),
         }
+    };
+    ($result:expr, $pattern:pat $(if $guard:expr)?) => {
+        $crate::assert_err!($result, $pattern $(if $guard)?, "{}", stringify!($result))
     };
 }
