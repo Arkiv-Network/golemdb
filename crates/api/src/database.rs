@@ -1,12 +1,12 @@
 use crate::Metered;
 use crate::open::OpenedStore;
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 
 use golemdb_branch::{Branches, read_head};
 use golemdb_immutable_data::{ImmutableDataReader, ImmutableDataStorage};
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot, PricingState};
-use golemdb_pruning::PruningConfig;
+use golemdb_pruning::{Pruner, PruningConfig};
 use golemdb_query::{FetchAndSort, Queries};
 use golemdb_record::{Records, WritePricing};
 use golemdb_storage::Store;
@@ -16,7 +16,7 @@ use crate::{
     ImmutableDataAddress, ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataReadOptions,
     ImmutableDataRow, ImmutableDataSchema, MeteringModelInfo, ModelInstallation, ModelWeights,
     OpenConfig, OpenInfo, OpenResult, QueryOp, QueryPage, ReadTarget, Record, RecordKey, RecordOp,
-    Result, SealInfo, op,
+    Result, RetainedSegment, Retention, SealInfo, op,
 };
 
 /// Cloneable public database handle. Clones share one engine and branch registry;
@@ -181,6 +181,9 @@ impl Api for Database {
     }
     fn head(&self) -> Result<CommitId> {
         self.inner.head()
+    }
+    fn retention(&self) -> Result<Retention> {
+        self.inner.retention()
     }
     fn begin(&self) -> Result<BranchId> {
         self.inner.begin()
@@ -414,6 +417,24 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
     }
     fn head(&self) -> Result<CommitId> {
         self.branches.head().map_err(Into::into)
+    }
+    fn retention(&self) -> Result<Retention> {
+        let tx = self.store.begin_read().map_err(ApiError::internal)?;
+        let head = read_head(&tx)?;
+        let earliest = Pruner::earliest(&tx, head.get(), self.branches.pruning())?;
+        let mut segments = BTreeMap::new();
+        if let Some(reader) = &self.immutable_reader {
+            for segment in reader.segments() {
+                let visible = self.immutable_visible_commits(reader, &tx, segment)?;
+                let commits = CommitId::new(*visible.start())..=head;
+                let ordinals = reader.ordinals(&tx, visible, segment)?;
+                segments.insert(segment.to_owned(), RetainedSegment { commits, ordinals });
+            }
+        }
+        Ok(Retention {
+            state: CommitId::new(earliest)..=head,
+            segments,
+        })
     }
     fn begin(&self) -> Result<BranchId> {
         self.branches.begin().map_err(Into::into)

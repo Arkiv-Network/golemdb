@@ -72,7 +72,7 @@ pub use open_error::{OpenError, OpenResult};
 pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelInstallation, ModelWeights};
 pub use query_op::{CountOp, QueryOp};
 pub use record_op::{RecordOp, op};
-pub use types::SealInfo;
+pub use types::{RetainedSegment, Retention, SealInfo};
 
 pub use golemdb_branch::{BranchId, BranchInfo, CommitId};
 pub use golemdb_cells::{
@@ -147,6 +147,11 @@ pub trait Api {
 
     // Branch lifecycle. IDs are valid only for their issuing engine.
     fn head(&self) -> Result<CommitId>;
+
+    /// What can still be read of state and of each immutable-data segment, from
+    /// one snapshot. Reflects both the configured windows and what is already
+    /// pruned. Later commits can prune more, so a read may still be refused.
+    fn retention(&self) -> Result<Retention>;
     fn begin(&self) -> Result<BranchId>;
     fn branch_info(&self, branch: BranchId) -> Result<BranchInfo>;
     fn checkpoint(&self, branch: BranchId) -> Result<()>;

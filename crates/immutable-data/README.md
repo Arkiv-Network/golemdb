@@ -40,7 +40,8 @@ a healthy active writer. The caller owns and commits every KV transaction.
 
 ## Committed reader
 
-`ImmutableDataReader` is cloneable and exposes `schema`,
+`ImmutableDataReader` is cloneable and exposes `segments`, `schema`,
+`ordinals(tx, earliest..=published_commit, segment)`,
 `get(tx, earliest..=published_commit, segment, address, options)` and
 `rows_of(tx, earliest..=published_commit, segment, commit, options)`. Supply one
 published KV snapshot and the commit number read from that same snapshot. It never

@@ -1,10 +1,13 @@
 use crate::{
-    ImmutableDataAddress, ImmutableDataReadOptions, ImmutableDataRow, ImmutableDataSchema,
-    ImmutableDataStorageError as Error, StorageResult, backend::Reader, metadata,
-    storage::Catalogue,
+    ImmutableDataAddress, ImmutableDataOrdinal, ImmutableDataReadOptions, ImmutableDataRow,
+    ImmutableDataSchema, ImmutableDataStorageError as Error, StorageResult, backend::Reader,
+    metadata, storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 /// Committed reads independent of the append writer. Supply one published KV
 /// snapshot and its commit number for each call; this crate never reads head.
@@ -20,6 +23,14 @@ pub struct ImmutableDataReader {
     pub(crate) backend: Reader,
 }
 impl ImmutableDataReader {
+    /// The declared segments' names.
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.catalogue
+            .segments
+            .iter()
+            .map(|segment| segment.schema.name())
+    }
+
     pub fn schema(&self, segment: &str) -> StorageResult<&ImmutableDataSchema> {
         Ok(&self.catalogue.segment(segment)?.schema)
     }
@@ -28,6 +39,20 @@ impl ImmutableDataReader {
     /// before it may be pruned.
     pub fn floor(&self, tx: &impl ReadTransaction, segment: &str, head: u64) -> StorageResult<u64> {
         metadata::floor(tx, self.catalogue.segment(segment)?.id, head)
+    }
+
+    /// The ordinals `visible_commits` appended to `segment`, which `get` can read
+    /// given the same arguments. Empty when those commits appended no rows.
+    pub fn ordinals(
+        &self,
+        tx: &impl ReadTransaction,
+        visible_commits: RangeInclusive<u64>,
+        segment: &str,
+    ) -> StorageResult<Range<ImmutableDataOrdinal>> {
+        let segment = self.catalogue.segment(segment)?.id;
+        let start = metadata::start_ordinal_at(tx, segment, *visible_commits.start())?;
+        let end = metadata::end_ordinal_at(tx, segment, *visible_commits.end())?;
+        Ok(start..end)
     }
 
     /// Read a row visible in `tx`, whose published commit ends `visible_commits`.
@@ -61,11 +86,7 @@ impl ImmutableDataReader {
                 ordinal
             }
         };
-        let first_kept = match visible_commits.start().checked_sub(1) {
-            Some(before) => metadata::end_ordinal_at(tx, segment.id, before)?,
-            None => 0,
-        };
-        if ordinal < first_kept {
+        if ordinal < metadata::start_ordinal_at(tx, segment.id, *visible_commits.start())? {
             return Err(match address {
                 ImmutableDataAddress::Ordinal(_) => Error::Pruned,
                 ImmutableDataAddress::Key(_) => Error::NotFound,
