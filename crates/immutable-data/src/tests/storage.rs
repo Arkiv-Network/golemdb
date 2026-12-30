@@ -1153,6 +1153,38 @@ fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
 }
 
 #[test]
+fn metadata_lookups_enforce_visibility_before_key_cleanup_finishes() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    let key = |n: u8| ImmutableDataKey([n; 32]);
+    for n in 0..3 {
+        metadata::bind_key(&mut tx, 0, key(n), u64::from(n)).unwrap();
+    }
+    metadata::record_commit_range(&mut tx, 0, 1, 0..2).unwrap();
+    metadata::record_commit_range(&mut tx, 0, 2, 2..3).unwrap();
+    metadata::raise_floor(&mut tx, 0, 2).unwrap();
+    // The batch limit allows deletion of just one forward/reverse pair.
+    assert_eq!(metadata::prune(&mut tx, 0, 2, 2).unwrap(), 2);
+    tx.commit().unwrap();
+
+    // No physical rows exist. Both lookups need only the published metadata.
+    let reader = ImmutableDataStorage::in_memory(config(ImmutableDataCompression::None), [7; 32])
+        .unwrap()
+        .reader();
+    let tx = store.begin_read().unwrap();
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), Some(1));
+    assert!(matches!(
+        reader.ordinal_of(&tx, 2..=2, "events_v1", key(1)),
+        Err(ImmutableDataStorageError::NotFound)
+    ));
+    assert_eq!(
+        reader.ordinal_of(&tx, 2..=2, "events_v1", key(2)).unwrap(),
+        2
+    );
+    assert_eq!(reader.range_of(&tx, 2..=2, "events_v1", 2).unwrap(), 2..3);
+}
+
+#[test]
 fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
     let dir = tempfile::tempdir().unwrap();
     let db = MemoryStore::new();
