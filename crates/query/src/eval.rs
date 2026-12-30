@@ -8,7 +8,7 @@
 
 use std::iter;
 
-use golemdb_index::{Bitmap, IndexTerm, Regions};
+use golemdb_index::{Bitmap, IndexTerm, Regions, TermRange};
 
 use crate::{
     QueryError, Result,
@@ -39,10 +39,12 @@ fn eval(source: &impl PostingSource, plan: Plan, within: Within<'_>) -> Result<B
     match plan {
         Plan::TermRead(term) => postings(source, &term, within),
         Plan::TermReads(terms) => union(terms.iter().map(|term| postings(source, term, within))),
-        Plan::Scan(range) => match within {
-            Within::Everywhere => union(source.scan(range)?),
-            Within::Regions(regions) => union(source.scan_within(range, regions)?),
-        },
+        Plan::Scan(range) => scan(source, range, within, Bitmap::default()),
+        Plan::Scans(ranges) => ranges
+            .into_iter()
+            .try_fold(Bitmap::default(), |set, range| {
+                scan(source, range, within, set)
+            }),
         Plan::Empty => Ok(Bitmap::default()),
         Plan::And { first, rest } => and(source, *first, rest, within),
         Plan::Or { first, rest } => union(
@@ -60,6 +62,20 @@ fn postings(source: &impl PostingSource, term: &IndexTerm, within: Within<'_>) -
         Within::Everywhere => source.postings(term)?,
         Within::Regions(regions) => source.postings_within(term, regions)?,
     })
+}
+
+/// `set` with the postings of every term in `range` added, term by term in
+/// ascending key order, confined as `within` says.
+fn scan(
+    source: &impl PostingSource,
+    range: TermRange,
+    within: Within<'_>,
+    set: Bitmap,
+) -> Result<Bitmap> {
+    match within {
+        Within::Everywhere => union_onto(set, source.scan(range)?),
+        Within::Regions(regions) => union_onto(set, source.scan_within(range, regions)?),
+    }
 }
 
 /// The match set of a standalone `Not`: every live user record, the
@@ -104,19 +120,35 @@ fn and(
 /// The union of `sets`, taken one after another in the order given: a
 /// leaf's postings as they are read, or an `Or`'s children as they are
 /// evaluated.
-fn union<E>(mut sets: impl Iterator<Item = std::result::Result<Bitmap, E>>) -> Result<Bitmap>
+fn union<E>(sets: impl Iterator<Item = std::result::Result<Bitmap, E>>) -> Result<Bitmap>
 where
     QueryError: From<E>,
 {
-    sets.try_fold(Bitmap::default(), |mut union, set| {
-        union |= set?;
+    union_onto(Bitmap::default(), sets)
+}
+
+/// [`union`], onto `set`: `set` with each of `sets` added in the order
+/// given.
+fn union_onto<E>(
+    set: Bitmap,
+    mut sets: impl Iterator<Item = std::result::Result<Bitmap, E>>,
+) -> Result<Bitmap>
+where
+    QueryError: From<E>,
+{
+    sets.try_fold(set, |mut union, next| {
+        union |= next?;
         Ok(union)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::BTreeMap, ops::Bound};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+        ops::Bound,
+    };
 
     use proptest::prelude::*;
 
@@ -265,6 +297,66 @@ mod tests {
         }
     }
 
+    /// A [`FakeSource`] whose first `ok` scans run, and whose every later
+    /// scan fails as it is opened, before any term is read.
+    struct FailingToOpen {
+        inner: FakeSource,
+        ok: usize,
+        opened: Cell<usize>,
+    }
+
+    impl FailingToOpen {
+        fn new(inner: FakeSource, ok: usize) -> Self {
+            Self {
+                inner,
+                ok,
+                opened: Cell::new(0),
+            }
+        }
+
+        /// Opens one more scan: the injected error once `ok` are open.
+        fn open(&self) -> golemdb_index::Result<()> {
+            let opened = self.opened.get();
+            self.opened.set(opened + 1);
+            if opened < self.ok {
+                Ok(())
+            } else {
+                Err(IndexError::Corruption("injected"))
+            }
+        }
+    }
+
+    impl PostingSource for FailingToOpen {
+        fn postings(&self, term: &IndexTerm) -> golemdb_index::Result<Bitmap> {
+            self.inner.postings(term)
+        }
+
+        fn scan(
+            &self,
+            range: TermRange,
+        ) -> golemdb_index::Result<impl Iterator<Item = golemdb_index::Result<Bitmap>>> {
+            self.open()?;
+            self.inner.scan(range)
+        }
+
+        fn postings_within(
+            &self,
+            term: &IndexTerm,
+            regions: &Regions,
+        ) -> golemdb_index::Result<Bitmap> {
+            self.inner.postings_within(term, regions)
+        }
+
+        fn scan_within(
+            &self,
+            range: TermRange,
+            regions: &Regions,
+        ) -> golemdb_index::Result<impl Iterator<Item = golemdb_index::Result<Bitmap>>> {
+            self.open()?;
+            self.inner.scan_within(range, regions)
+        }
+    }
+
     /// The injected read error, then a panic if a scan is stepped past it.
     fn injected_failure() -> impl Iterator<Item = golemdb_index::Result<Bitmap>> {
         let past_the_error = std::iter::from_fn(|| panic!("scan stepped past an error"));
@@ -329,6 +421,14 @@ mod tests {
         Filter::Exists {
             field: name(field.as_bytes()),
             ty: ty.map(|ty| ExistsType::try_from(ty).expect("an indexable type")),
+        }
+    }
+
+    /// Through the runtime path: the value must be of an indexable type.
+    fn neq(field: &str, value: CellValue) -> Filter {
+        Filter::Neq {
+            field: name(field.as_bytes()),
+            value: EqValue::try_from(value).expect("a value of an indexable type"),
         }
     }
 
@@ -682,6 +782,129 @@ mod tests {
     }
 
     #[test]
+    fn neq_matches_the_other_values_of_its_type() {
+        // One cell per record under a name, as records hold them.
+        let source = FakeSource::default()
+            .with("n", CellValue::from_i32(i32::MIN), [1])
+            .with("n", CellValue::from_i32(0), [2, 40])
+            .with("n", CellValue::from_i32(1), [3])
+            .with("n", CellValue::from_i32(i32::MAX), [4, 1 << 40])
+            .with("n", CellValue::from_u32(0), [5])
+            .with("n", str("0"), [6])
+            .with("nn", CellValue::from_i32(1), [7])
+            .with("m", CellValue::from_i32(1), [8]);
+        let int = CellValue::from_i32;
+        for (filter, expected) in [
+            (neq("n", int(0)), &[1, 3, 4, 1 << 40][..]),
+            (neq("n", int(1)), &[1, 2, 4, 40, 1 << 40]),
+            // The least and the greatest value: one side holds no term.
+            (neq("n", int(i32::MIN)), &[2, 3, 4, 40, 1 << 40]),
+            (neq("n", int(i32::MAX)), &[1, 2, 3, 40]),
+            // A value no record holds: every value of its type.
+            (neq("n", int(7)), &[1, 2, 3, 4, 40, 1 << 40]),
+            // Its own type's run only: a cell of another type is absent.
+            (neq("n", CellValue::from_u32(0)), &[]),
+            (neq("n", CellValue::from_u32(1)), &[5]),
+            (neq("n", str("1")), &[6]),
+            (neq("o", int(0)), &[]),
+        ] {
+            assert_eq!(ids(&source, filter.clone()), expected, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn neq_reads_its_run_but_its_value_in_key_order() {
+        let inner = FakeSource::default()
+            .with("n", CellValue::from_i32(1), [1])
+            .with("n", CellValue::from_i32(-1), [2])
+            .with("n", CellValue::from_i32(0), [3])
+            .with("n", CellValue::from_u32(0), [4])
+            .with("nn", CellValue::from_i32(0), [5])
+            .with("m", CellValue::from_i32(0), [6]);
+        let source = RecordingSource::new(inner);
+        let term =
+            |n| IndexTerm::from_str_name("n", CellValue::from_i32(n).as_view()).expect("term");
+        for (value, expected_ids, expected_reads) in [
+            (0, &[1, 2][..], &[-1, 1][..]),
+            (-1, &[1, 3], &[0, 1]),
+            (1, &[2, 3], &[-1, 0]),
+            // A value no record holds: the whole run is read.
+            (7, &[1, 2, 3], &[-1, 0, 1]),
+        ] {
+            source.reads.borrow_mut().clear();
+            let matches =
+                evaluate(&source, &neq("n", CellValue::from_i32(value))).expect("filter evaluates");
+            assert_eq!(
+                matches.treemap().iter().collect::<Vec<_>>(),
+                expected_ids,
+                "{value}"
+            );
+            let expected_reads: Vec<_> = expected_reads.iter().copied().map(term).collect();
+            assert_eq!(*source.reads.borrow(), expected_reads, "{value}");
+        }
+    }
+
+    #[test]
+    fn neq_of_its_runs_only_value_reads_no_term() {
+        let source = RecordingSource::new(
+            FakeSource::default()
+                .with("n", CellValue::from_i32(0), [1])
+                .with("n", CellValue::from_u32(1), [2])
+                .with("nn", CellValue::from_i32(1), [3]),
+        );
+        let matches = evaluate(&source, &neq("n", CellValue::from_i32(0))).expect("evaluates");
+        assert!(matches.treemap().is_empty());
+        assert!(source.reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn neq_leaves_out_only_its_own_string() {
+        // A `str` term ends in 0x00, so a value's term sorts before every
+        // longer string the value starts: those lie above it, and match.
+        let source = FakeSource::default()
+            .with("s", str(""), [1])
+            .with("s", str("a"), [2])
+            .with("s", str("a\u{1}"), [3])
+            .with("s", str("ab"), [4])
+            .with("s", str("b"), [5])
+            .with("s", str("é"), [6]);
+        for (value, expected) in [
+            ("", &[2, 3, 4, 5, 6][..]),
+            ("a", &[1, 3, 4, 5, 6]),
+            ("a\u{1}", &[1, 2, 4, 5, 6]),
+            ("ab", &[1, 2, 3, 5, 6]),
+            ("é", &[1, 2, 3, 4, 5]),
+        ] {
+            assert_eq!(ids(&source, neq("s", str(value))), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn neq_of_a_float_zero_leaves_out_both_zeros() {
+        let float = |value: f64| CellValue::from_f64(value).expect("not NaN");
+        let source = FakeSource::default()
+            .with("x", float(f64::NEG_INFINITY), [1])
+            .with("x", float(-0.0), [2])
+            .with("x", float(f64::MIN_POSITIVE), [3])
+            .with("x", float(f64::INFINITY), [4]);
+        // -0.0 and 0.0 are one value, so one term.
+        for zero in [0.0, -0.0] {
+            assert_eq!(ids(&source, neq("x", float(zero))), [1, 3, 4], "{zero}");
+        }
+        assert_eq!(ids(&source, neq("x", float(f64::NEG_INFINITY))), [2, 3, 4]);
+        assert_eq!(ids(&source, neq("x", float(f64::INFINITY))), [1, 2, 3]);
+    }
+
+    #[test]
+    fn neq_of_a_bool_is_the_other_bool() {
+        let source = FakeSource::default()
+            .with("b", CellValue::from_bool(false), [1])
+            .with("b", CellValue::from_bool(true), [2]);
+        assert_eq!(ids(&source, neq("b", CellValue::from_bool(true))), [1]);
+        assert_eq!(ids(&source, neq("b", CellValue::from_bool(false))), [2]);
+    }
+
+    #[test]
     fn an_empty_leaf_matches_nothing_without_reading() {
         use Bound::{Excluded, Included};
         // FailingSource would surface as QueryError::Internal if it were consulted.
@@ -716,6 +939,11 @@ mod tests {
                 TermError::InvalidName,
             ),
             (not_utf8, name(&[0xff]), TermError::InvalidName),
+            (
+                neq("1bad", CellValue::from_i32(1)),
+                name(b"1bad"),
+                TermError::InvalidName,
+            ),
             (
                 is_in("1bad", [CellValue::from_i32(1)]),
                 name(b"1bad"),
@@ -762,6 +990,7 @@ mod tests {
     fn source_errors_propagate() {
         for filter in [
             eq("a", CellValue::from_i32(1)),
+            neq("a", CellValue::from_i32(1)),
             is_in("a", [CellValue::from_i32(1), CellValue::from_i32(2)]),
             range(
                 "a",
@@ -795,6 +1024,48 @@ mod tests {
             };
             let result = evaluate(&source, &filter);
             assert!(is_injected_failure(&result), "{good}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_scan_that_fails_to_open_fails_its_leaf() {
+        let inner = || {
+            FakeSource::default()
+                .with("a", CellValue::from_u32(1), [1])
+                .with("n", CellValue::from_i32(0), [1])
+        };
+        for leaf in [
+            i32s(Bound::Included(0), Bound::Unbounded),
+            prefix("n", ""),
+            exists("n", None),
+            neq("n", CellValue::from_i32(1)),
+        ] {
+            // Read everywhere, and confined to an `And`'s running set: the
+            // `And`'s first child is a term read, not a scan.
+            for filter in [leaf.clone(), and([is("a", 1), leaf])] {
+                let result = evaluate(&FailingToOpen::new(inner(), 0), &filter);
+                assert!(is_injected_failure(&result), "{filter:?}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_neq_whose_second_scan_fails_fails_with_no_partial_union() {
+        let inner = || {
+            [(-1, 1), (0, 2), (1, 3)].into_iter().fold(
+                FakeSource::default().with("a", CellValue::from_u32(1), [1, 2, 3]),
+                |source, (n, id)| source.with("n", CellValue::from_i32(n), [id]),
+            )
+        };
+        let leaf = neq("n", CellValue::from_i32(0));
+        for filter in [leaf.clone(), and([is("a", 1), leaf])] {
+            // Both scans read a term: with two open, the leaf matches both.
+            let both = evaluate(&FailingToOpen::new(inner(), 2), &filter).expect("evaluates");
+            assert_eq!(both.treemap().iter().collect::<Vec<_>>(), [1, 3]);
+            // With one, the scan below the value reads its term, then the
+            // one above fails: the leaf fails, with nothing of the first.
+            let result = evaluate(&FailingToOpen::new(inner(), 1), &filter);
+            assert!(is_injected_failure(&result), "{filter:?}: {result:?}");
         }
     }
 
@@ -1188,6 +1459,12 @@ mod tests {
             &[at(0, 1)],
             &[None, Some(&[0, 5])],
         );
+        // A `Neq`, term by term, on both sides of its value.
+        check(
+            and([is("a", 1), neq("c", CellValue::from_u32(0))]),
+            &[at(0, 1)],
+            &[None, Some(&[0, 5])],
+        );
         // With no `And` above, nothing is confined.
         check(
             or([is("a", 1), not(is("b", 1))]),
@@ -1196,10 +1473,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_neq_after_an_ands_first_child_reads_both_sides_within_its_regions() {
+        let source = RecordingSource::new(
+            FakeSource::default()
+                .with("a", CellValue::from_u32(1), [at(0, 1), at(5, 1)])
+                .with("n", CellValue::from_i32(0), [at(0, 1)])
+                .with("n", CellValue::from_i32(1), [at(7, 1)])
+                .with("n", CellValue::from_i32(2), [at(5, 1)])
+                .with("n", CellValue::from_i32(3), [at(9, 1)]),
+        );
+        let filter = and([is("a", 1), neq("n", CellValue::from_i32(1))]);
+        assert_eq!(matches(&source, &filter), [at(0, 1), at(5, 1)]);
+        // Every term of the run but the value's, the one outside the
+        // running set's regions included, each confined to regions 0 and 5.
+        let term =
+            |n| IndexTerm::from_str_name("n", CellValue::from_i32(n).as_view()).expect("term");
+        assert_eq!(
+            *source.reads.borrow(),
+            [term_of("a", 1), term(0), term(2), term(3)]
+        );
+        let confined = Some(vec![0, 5]);
+        assert_eq!(
+            *source.within.borrow(),
+            [None, confined.clone(), confined.clone(), confined]
+        );
+    }
+
     /// A filter over `u32` attributes, with a model of which records match.
     #[derive(Debug, Clone)]
     enum Tree {
         Eq(&'static str, u32),
+        Neq(&'static str, u32),
         In(&'static str, Vec<u32>),
         AtLeast(&'static str, u32),
         Exists(&'static str),
@@ -1212,6 +1517,7 @@ mod tests {
         fn filter(&self) -> Filter {
             match self {
                 Self::Eq(field, n) => is(field, *n),
+                Self::Neq(field, n) => neq(field, CellValue::from_u32(*n)),
                 Self::In(field, ns) => is_in(field, ns.iter().copied().map(CellValue::from_u32)),
                 Self::AtLeast(field, n) => range(
                     field,
@@ -1228,6 +1534,7 @@ mod tests {
         fn matches(&self, cells: &BTreeMap<&str, u32>) -> bool {
             match self {
                 Self::Eq(field, n) => cells.get(field) == Some(n),
+                Self::Neq(field, n) => cells.get(field).is_some_and(|value| value != n),
                 Self::In(field, ns) => cells.get(field).is_some_and(|value| ns.contains(value)),
                 Self::AtLeast(field, n) => cells.get(field).is_some_and(|value| value >= n),
                 Self::Exists(field) => cells.contains_key(field),
@@ -1246,6 +1553,7 @@ mod tests {
     fn tree() -> impl Strategy<Value = Tree> {
         let leaf = prop_oneof![
             (field(), 0..3u32).prop_map(|(field, n)| Tree::Eq(field, n)),
+            (field(), 0..3u32).prop_map(|(field, n)| Tree::Neq(field, n)),
             (field(), prop::collection::vec(0..3u32, 0..3))
                 .prop_map(|(field, ns)| Tree::In(field, ns)),
             (field(), 0..3u32).prop_map(|(field, n)| Tree::AtLeast(field, n)),

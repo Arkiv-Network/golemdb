@@ -52,7 +52,7 @@ pub(crate) fn validate_target(
     tx: &impl ReadTransaction,
     head: u64,
     requested: u64,
-    config: Option<PruningConfig>,
+    config: Option<&PruningConfig>,
 ) -> Result<()> {
     if requested > head {
         return Err(PruningError::CommitInFuture { requested, head });
@@ -71,7 +71,7 @@ pub(crate) fn validate_target(
 pub(crate) fn earliest(
     tx: &impl ReadTransaction,
     head: u64,
-    config: Option<PruningConfig>,
+    config: Option<&PruningConfig>,
 ) -> Result<u64> {
     let floor = read_floor(tx, head)?;
     Ok(config.map_or(floor, |config| {
@@ -123,7 +123,8 @@ mod tests {
             tx.put(SUPERBLOCK, HISTORY_FLOOR, &u64::to_be_bytes(floor))
                 .unwrap();
             for target in 0..=head + 1 {
-                let result = validate_target(&tx, head, target, window.map(PruningConfig::new));
+                let result =
+                    validate_target(&tx, head, target, window.map(PruningConfig::new).as_ref());
                 if target > head {
                     assert!(
                         matches!(result, Err(PruningError::CommitInFuture { requested, head: h }) if requested == target && h == head)

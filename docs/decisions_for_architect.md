@@ -25,7 +25,7 @@ their heading.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | [D08](#1--d08--recordkeys-on-delete) | DONE as recommended | Does the `#recordKeys` binding survive a delete? | No — delete removes it; re-create is an ordinary `create` | — | D07, S10 | — | P1 |
 | 2 | [D07](#2--d07--branch-transitions-delete-visibility-exact-rollback-net-diff-cancelled-changes) | partly resolved (2026-10-10): 7.1-A implemented on `feature/golem-db-api` (delete tombstones every live cell, no deleted-record set); 7.3 appears implemented; 7.2, 7.4 to verify; design §10 text pending | How do delete, rollback and the net diff interact in a branch? | Drop the deleted-record set (tombstone every cell); three-valued pre-image; net diff = entries ≠ origin; cancelled changes leave nothing | D08 | S10, Epic CRUD | — | P1 |
-| 3 | [D01](#3--d01--filter-evaluation) | waiting, needs more design work | How is the API's ordered DNF evaluated over the two-tier index, and what about negation, match-all, caps, cost? | Mechanism as pseudocode; caps in `#params`; flat DNF only; canonical cost includes region pruning. **Negation/match-all: live-set index term (1.1-B/1.2-B) if P08 confirms the live DSL's standalone `!=` must survive** — else ANDNOT-in-group, no match-all. 1.5: negation MongoDB-style (absent and other-typed cells match) | P08 | S07, Epic 8, D10 | yes — strike "nesting"; "≥ 1 positive literal" only if P08 = no | P1 |
+| 3 | [D01](#3--d01--filter-evaluation) | waiting, needs more design work | How is the API's ordered DNF evaluated over the two-tier index, and what about negation, match-all, caps, cost? | Mechanism as pseudocode; caps in `#params`; flat DNF only; canonical cost includes region pruning. **Negation/match-all: live-set index term (1.1-B/1.2-B), P08 decided 2026-12-18: standalone `!` survives.** 1.5: negation MongoDB-style (absent and other-typed cells match); `!=` is the SQL-style `Neq` leaf (decided 2026-12-18) | P08 (decided) | S07, Epic 8, D10 | yes — strike "nesting" | P1 |
 | 4 | [D04](#46--d04--d03--d02--concurrency-contract-crash-recovery-rewind) | partly resolved (2026-10-10): read half implemented and in the API spec (handle checked against head in the operation's own snapshot; commit rechecks head inside the writer); segment ordering waits for segments | What guarantees a read never mixes two states, and where is the commit race decided? | One MDBX read txn per operation with head check inside; commit mutex over guard → segment fsync → MDBX txn | D13 (sync mode), P05 | D03, D02, S08, S09 | — | P1 |
 | 5 | [D03](#46--d04--d03--d02--concurrency-contract-crash-recovery-rewind) | partly resolved (2026-10-10): deterministic vs environmental errors exist in the API spec via `StoreFull`; `Io` error and restart procedure open | What happens on restart and on failure mid-commit? | Five-step restart; failure table by point; deterministic vs environmental errors | D04 | S08 | yes — new `Io` error | P1 |
 | 6 | [D02](#46--d04--d03--d02--concurrency-contract-crash-recovery-rewind) | waiting (2.1 decided), likely v2 (not necessary with bft) | Does `rewind` exist, what does it undo, and what does "commit 100" mean afterwards? | **Semantics specified; feature deployment-optional, not in v1** (aligned with requirements OQ4); undo by change-set replay, one txn per commit, MDBX then segments; root-based identity for cursors and `at` | D04, D03 | D11, D05, S08 | yes — `Stale` error; optional root on `at`; `rewind` definition | P1 |
@@ -45,8 +45,8 @@ their heading.
 | 20 | [D22](#20--d22--range-completeness-and-the-committed-index) | proposed | Should query results be provably complete, also for ranges, and what must the committed index look like for that? | **Indexed Merkle tree:** keep the hash-keyed `IndexTrie`, add a successor link to every term leaf; or take the index out of the commitment if completeness is not needed | product question below; D06 | D09 (leaf encoding), D01 | — | P1 |
 
 Cross-cutting `[API]` changes accumulated so far, to land as one `[API]` PR once the decisions above
-are taken: strike "nesting" from `LimitExceeded`; require ≥ 1 positive literal per group and ≥ 1
-group (D01) · add `Io` and `Stale` errors; optional expected root on `at`; a definition paragraph for
+are taken: strike "nesting" from `LimitExceeded` (D01; "≥ 1 positive literal" dropped with P08) ·
+add `Io` and `Stale` errors; optional expected root on `at`; a definition paragraph for
 `rewind` (D02/D03) · `retention()` introspection (D05) · provable-statement table and completeness
 non-goal in *Proofs* (D06) · `#minActivationDelay` in the install rule (D10, landed); `priced_at` = branch base (D10 10.2-A, landed) · cursor fields (`root` in, `machineId` out), fingerprint rule, precedence table (D11) ·
 `HandleInvalid` on `commit`, `Conflict` narrowed (D15, landed) · `rollback` stays multi-frame with `NoFrameToRollback` when exhausted (D16, landed) · per-commit log digest returned by `commit`/`seal` (D19).
@@ -442,6 +442,10 @@ cost is O(store) regardless of budget, so it can only ever return `OutOfBudget`.
 > match-all, and a free `count(*)`. The `[API]` change "require ≥ 1 positive literal" is then
 > dropped. Glob `~` (P09) compiles to the §5 prefix scan for a literal with one trailing wildcard
 > only; anything else is `InvalidQuery`.
+>
+> **P08 decided (2026-12-18): standalone `!` survives, so 1.1-B and 1.2-B stand.** The term is
+> `#is_live` (design §3), already implemented: a standalone `Not` subtracts from it. A standalone
+> `!=` no longer needs it: `!=` compiles to the `Neq` leaf (1.5).
 
 ### 1.3 Caps: where they live, and "nesting"
 
@@ -516,11 +520,23 @@ whole of 1.1-B.
 behaviour exactly, choose between a documented semantic change for Arkiv users (A) and paying for
 per-name existence terms (B). The P08 answer therefore records which semantics the live DSL has.
 
+> **Implemented (2026-12-18): B's meaning as a leaf of its own, `Neq`.** A stands for `Not`: a
+> `Not` of an `Eq` keeps absent and other-typed cells. A `Neq` leaf matches only records holding
+> the attribute in its value's type with another value. It needs no existence term: it is the
+> union of 1.1-C, the two `Range` scans of its value's run below and above the value, charged per
+> term stepped as `Range` and `Exists` are, so the budget bounds it. The condition above no
+> longer forces a choice.
+>
+> **Decided (2026-12-18): Arkiv's `!=` compiles to `Neq`.** `status != "open"` matches only
+> entities holding a `status` of the literal's type, with another value. The MongoDB-style meaning
+> stays one operator away: `!(status = "open")` compiles to `Not(Eq)`. If the live DSL's `!=`
+> includes entities without the attribute, this is a semantic change for Arkiv users, to be
+> documented with the SDK.
+
 ### What would change the recommendations
 
-- 1.1/1.2: a product requirement for "all records" or "records lacking an attribute" queries → adopt
-  the live-set term (B) for both at once.
-- 1.5: the live DSL being SQL-style and P08 requiring exact compatibility (see 1.5's condition).
+- 1.1/1.2: nothing left to change: P08 kept standalone negation (2026-12-18), so B for both.
+- 1.5: nothing left to change: both meanings are offered, and `!=` is `Neq` (decided 2026-12-18).
 - 1.3: a decision that `#params` is to stay minimal and every limit beyond string/name caps is code
   → B; the cost is client discoverability.
 - 1.4: a metering model that prices only `Index` seeks and treats the second tier as free — then A
@@ -553,8 +569,8 @@ shape.
   Notation callout (replacing "specified in `CHANGES.md` D01").
 - §4 `#params` table: `#maxFilterGroups`, `#maxPredicatesPerGroup` (`u32` BE), with the genesis
   values as deployment choices.
-- API *Filtering*: `[API]` — strike "nesting" from `LimitExceeded`; state that a filter needs ≥ 1
-  positive literal per group and ≥ 1 group; cross-reference the design section.
+- API *Filtering*: `[API]` — strike "nesting" from `LimitExceeded`; cross-reference the design
+  section. No "≥ 1 positive literal" rule: P08 keeps standalone negation.
 - `CHANGES.md`: D01 → `done`; S07 → `done`; D10 gains the cost-shape input; D09 gains the two new
   `#params` codecs.
 
@@ -1894,7 +1910,7 @@ documents).
 | P05 | decided | §11 segments: adopted or still a proposal | **Adopted** as the design of a stated requirement, with two additions owed | Requirements SE-1 *Immutable log*: append-only, `(segment, ordinal)`, outside the root, pruned with retention, may contain its own commit's root, **and "for each commit the engine returns a deterministic digest of the rows appended to each log"** | §11 status `proposed` → `recorded, open`; catalogue rows lose *proposed*; D17 live; **D19** added for the digest; shard-mark survival stays in D05 |
 | P06 | done (2026-10-01) | "Full history" (§1 property 5) vs. a retention window | **A minimum retention window as an instance parameter; beyond it the consensus-path API refuses on every node; deeper history is a separate archival surface** | Requirements DI-7 *History*, CS-5 ("minimum retention window"), glossary *Retention window* | Property 5 qualified; D05 5.2 revised; history's *tier* stays open (OQ2 below) |
 | P07 | done (2026-10-01) | Is a second conformant engine a goal? | **Yes, and conformance includes the root** | Requirements: "GolemDB is swappable … the first implementation of that contract"; NF-8: a second engine must pass "encodings, **commitment vectors**, query results, cost receipts"; DI-2: the commitment covers "every piece of engine state that affects results" | D18 = A; its partitioned-root alternative withdrawn — the reserved layout is normative *by requirement* |
-| **P08** | waiting | Standalone negation and existence terms: must the live DSL's `!=` / `!` on their own survive into v0.1? | **Recommend yes → adopt the live-set index term** (D01 1.1-B / 1.2-B): one engine-maintained term over all live `recordID`s, +1 container write per create and per delete; gives a universe for `NOT`, `!=`, `EXISTS`, match-all, and a free `count(*)`. D01 1.1-A would reject `status != "open"` as `InvalidQuery` | Live product: `!=` and `!` are first-class operators today; requirements OQ6 asks the same question | Product owner confirms. If yes: D01 1.1 → B, 1.2 → B, and the API's "≥ 1 positive literal" `[API]` change is dropped. Also record which `!=` semantics the live DSL has, SQL-style (excludes entities without the attribute) or MongoDB-style (includes them): the input to D01 1.5 |
+| P08 | done (2026-12-18) | Standalone negation and existence terms: must the live DSL's `!=` / `!` on their own survive into v0.1? | **Yes: standalone `!` survives, over the live-set index term** (D01 1.1-B / 1.2-B): one engine-maintained term over all live `recordID`s, `#is_live`, +1 container write per create and per delete; a universe for `NOT`, match-all, and a free `count(*)`. **`!=` compiles to `Neq`**, SQL-style (excludes entities without the attribute, or with one of another type), so it needs no live set; `!(a = v)` keeps the MongoDB-style meaning, as `Not(Eq)` | Live product: `!=` and `!` are first-class operators today; requirements OQ6 asks the same question | D01 1.1 → B, 1.2 → B; the API's "≥ 1 positive literal" `[API]` change is dropped; `#is_live` and the standalone `Not` are implemented. `!=` → `Neq` closes the D01 1.5 input; if the live DSL's `!=` is MongoDB-style, the change is documented with the SDK |
 | **P09** | waiting | Glob `~`: general, prefix-only, or dropped? | **Recommend prefix-only**: a literal followed by one trailing wildcard compiles to the §5 prefix scan; any other pattern ⇒ `InvalidQuery` at the SDK. Interior or leading wildcards are unbounded scans with no deterministic cost shape | Live product has general glob; the target draft says "no glob … glob pricing is nontrivial" | Product owner accepts the regression; one sentence in D01; an SDK rule |
 | OQ3 | decided | Queries inside a branch (requirements open question 3) | **Keep the API rule — queries read committed state, `N−1` — and accept a one-block lag.** Arkiv's expiry must find entities with `expiresAtBlock ≤ N` while executing block `N`; an entity created and already-expired in the same block is collected at `N+1`. Nothing else in the live product queries during execution; extending `query` through the overlay would cost an index overlay read path and a second cost model for one edge case | Live product: "issues deterministic GolemDB deletes during block processing" | No engine change; answer to be reflected into the requirements' OQ3 |
 | OQ2 | open | History's tier: who reads past state, how far back, how often | Today's demand is **zero** — the live product exposes no as-of read, only events — so the minimum window can be small (a day of blocks) and D05 5.7-B (synced-node exemption) is safe. "How far back will RPC and light clients want" is a forward-looking product call | Live product (absence of the feature) | Product owner; sets `#minRetention` |
@@ -1912,6 +1928,6 @@ reconciled; each affected brief carries an *Alignment* note.
 | D02 2.1 | `rewind` exists, host-restricted | open question 4: "remove, or make deployment-optional with those semantics specified … leaning towards having this feature at a later stage"; its stated conditions are exactly 2.2 and 2.3 | Revised: **semantics specified now**, **feature deployment-optional and not in the v1 build** |
 | D13 13.2 | engine imposes no node-local caps | DI-4: "A node may cap open branches as a physical limit" | Refined: the one permitted node-local cap is the **count of open branches** — host-timed, off the consensus path; data-plane outcomes never depend on node configuration |
 | D18 | A recommended, B recorded as the path if P07 flips | DI-2 + NF-8 | B withdrawn; A is the requirement, not a choice |
-| D01 1.1/1.2 | negation only beside a positive literal; no match-all | live product has standalone `!=` / `!` (P08) | Revised to the live-set term if P08 confirms |
+| D01 1.1/1.2 | negation only beside a positive literal; no match-all | live product has standalone `!=` / `!` (P08) | Revised to the live-set term: P08 confirmed (2026-12-18) |
 | D01 1.1/1.2, D06 8.1 | — | open questions 6 and 10 ask exactly these; 10's option (a) is D06's non-goal | Consistent; the requirements' open questions should cross-reference the briefs |
 | D09 9.3 | history bitmaps not normative | decision log *Encodings*: "one pinned Roaring serialisation" | Consistent for `BitmapContainer`; the requirements do not distinguish the two Roaring uses — 9.3 makes the distinction explicit and should be reflected back |

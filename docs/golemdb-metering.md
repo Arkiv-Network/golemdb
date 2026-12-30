@@ -529,7 +529,7 @@ frame, D2's admission and record base, and charges none of this.
 | Request part | Entries | Bytes inspected |
 | --- | --- | --- |
 | a filter node: a leaf, an `And`, an `Or` or a `Not` | 1 | the leaf's field name |
-| a leaf's operand | 1 per value: an `Eq` value, each `In` value, each bounded side of a `Range`, a `Prefix` string; none for `Exists` | the value's bytes |
+| a leaf's operand | 1 per value: an `Eq` or `Neq` value, each `In` value, each bounded side of a `Range`, a `Prefix` string; none for `Exists` | the value's bytes |
 | a projected name, a sort key | 1 each | the name |
 | the record key of a `get` | none: fixed size, covered by the base | – |
 
@@ -736,7 +736,7 @@ reference execution: the execution rules of the
 
 | Step | When | Weight |
 | --- | --- | --- |
-| Term stepped | `Range`, `Prefix`, `Exists`: per further index entry read in a scan; in a confined read, per container passed over | `read.term_step` |
+| Term stepped | `Range`, `Prefix`, `Exists`, `Neq`: per further index entry read in a scan; in a confined read, per container passed over | `read.term_step` |
 | Bitmap container loaded | per bitmap container of a term's posting list; in a confined read, in the running set's regions only | `read.container` |
 | Set combination | per bitmap container processed by a union, intersection or difference | `read.set_container` |
 | Sort comparison | modeled, from the match count and the number of sort terms | `read.sort_compare` (deferred) |
@@ -756,6 +756,11 @@ reference execution: the execution rules of the
     as `Exists` does. Bounds that admit no value read nothing.
   - `Prefix` starts at `name ‖ 0x00 ‖ tag ‖ prefix` and ends at the first entry that does not
     start with it. The empty prefix scans the whole `str` run.
+  - `Neq` is two `Range` scans of its value's run, in this order: `Unbounded` to its value
+    `Excluded`, then its value `Excluded` to `Unbounded`, each charged as a `Range`. Its value's
+    entry, when present, ends the first and is skipped by the second. So a `Neq` scans its whole
+    run, as `Exists` of its type does, but for its value's postings, and pays more only for the
+    second scan's `read.term` and, when its value's entry is present, the step skipping it.
 
   So scans over attributes with many distinct values pay for their width.
 - **Containers are charged one at a time, as they are loaded.** Nothing records how many
@@ -954,6 +959,7 @@ cost_filter(In t₁…t_k)   = k × read.term + Σᵢ C(tᵢ) × read.container 
 cost_filter(Range, k terms)                                           also Prefix and Exists: a scan
                          = read.term + k × read.term_step             +1 step for a matching Excluded lower bound
                            + Σᵢ C(tᵢ) × read.container + U(t₁…t_k)   every scanned term is found
+cost_filter(Neq v)       = cost_filter(Range < v) + cost_filter(Range > v)  less their two U, plus U over the terms of both
 cost_filter(Or c₁…c_k)   = Σᵢ cost_filter(cᵢ) + U(c₁…c_k)
 cost_filter(And c₁…c_k)  = Σᵢ₌₁…ₘ cost_filter(cᵢ) + I(c₁…c_m)        m: the children evaluated, see below
 U(s₁…s_k)                = Σᵢ C(sᵢ) × read.set_container if k ≥ 2, else 0
@@ -1160,7 +1166,7 @@ F1: once every item is settled, the rules above carry its content and the list i
 | 25 | query | Container count of a computed set | proposed | distinct upper 48-bit values among its members |
 | 5 | query | Equality lookup, including an absent term | proposed | one `read.term`, present or absent, plus the containers of a term found |
 | 6 | query | `In` | decided | one term read per distinct value; values in any order, sorted and deduplicated by construction |
-| 7 | query | Scans: `Range`, `Prefix`, `Exists` | proposed | `read.term` plus one `read.term_step` per further entry read, including the one ending the scan; two unbounded sides and `Exists` scan the whole run |
+| 7 | query | Scans: `Range`, `Prefix`, `Exists`, `Neq` | proposed | `read.term` plus one `read.term_step` per further entry read, including the one ending the scan; two unbounded sides and `Exists` scan the whole run; `Neq` is two `Range` scans, below and above its value |
 | 26 | query | Union of fewer than two inputs | proposed | not charged |
 | 9 | all | Admission for reads | proposed | [read call frame](#the-read-call-frame): D2's three-part shape, own weights starting at D2's values; one entry per filter node, operand value, projected name and sort key; operands valid by construction |
 | 11 | query | Purge read: equality, record-ID order, empty projection, limit | decided shape | charges follow from items 5 and 8 |

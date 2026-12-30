@@ -577,7 +577,9 @@ keys and absent rows map to public domain errors; corrupt payloads remain intern
 through `OpenConfig::with_immutable_data_directory`. `open_memory` uses memory.
 `from_store` requires an explicit directory when segments are declared. Paths are
 local settings outside genesis identity. `None` disables immutable storage. Close all database clones before reopening the immutable directory.
-Retention/pruning, key expiry and digests remain deferred.
+With pruning on, publication prunes ranges and key bindings before the history
+floor, then deletes pruned files. Recovery also deletes pruned files. Reads of
+deleted files return `Pruned`. Digests remain deferred.
 
 ### History, proofs, and storage evolution
 

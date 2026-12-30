@@ -17,8 +17,8 @@ use super::{Bounds, EqValue, ExistsType, InValues};
 /// Leaves are typed by their values, the same `CellValue`s records are
 /// written with: a cell of another type under the same name is treated as
 /// absent. The value's kind (field or attribute) plays no part in a lookup.
-/// An `Eq`'s value, an `In`'s values, a `Range`'s bounds and an `Exists`'
-/// type are of one indexable type by construction ([`EqValue`],
+/// An `Eq`'s or a `Neq`'s value, an `In`'s values, a `Range`'s bounds and an
+/// `Exists`' type are of one indexable type by construction ([`EqValue`],
 /// [`InValues`], [`Bounds`], [`ExistsType`]), so only a field name is
 /// checked at admission. An `Exists` with no type is the one leaf that
 /// matches a cell of any type.
@@ -27,6 +27,15 @@ use super::{Bounds, EqValue, ExistsType, InValues};
 pub enum Filter {
     /// The cell holds exactly `value`, with its type.
     Eq { field: CellName, value: EqValue },
+    /// The cell holds a value of `value`'s type other than `value`, as SQL's
+    /// `<>`: a record with no attribute of the name, or one of another type,
+    /// does not match. So a `Neq` is not a `Not` of the `Eq`, which keeps
+    /// those records. It reads the terms of `value`'s type under the name
+    /// below `value`, then those above it, as a `Range` reads its terms: its
+    /// cost grows with the number of distinct values of that type under the
+    /// name, after an `And`'s first child too, where every term is still
+    /// stepped. A `Not` of the `Eq` there reads one term.
+    Neq { field: CellName, value: EqValue },
     /// The cell holds one of `values`: of one indexable type, distinct and
     /// ascending by construction. No value matches nothing.
     In { field: CellName, values: InValues },
@@ -61,7 +70,9 @@ pub enum Filter {
     /// name, or one of another type, matches a `Not` of that leaf, as does
     /// one holding the name as a field: fields are never indexed, so filters
     /// never see them. `Not` of `color = "red"` keeps the records with no
-    /// `color` attribute, a `color` field of `"red"` included. A `Not`
+    /// `color` attribute, a `color` field of `"red"` included; `Neq` keeps
+    /// only the records holding a `str` `color` attribute other than
+    /// `"red"`. A `Not`
     /// after an `And`'s first child subtracts its child's match set from
     /// the running set. Anywhere else, standalone, it subtracts it from the
     /// set of all live records, read first from the index's `#is_live` term: an

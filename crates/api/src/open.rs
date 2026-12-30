@@ -56,8 +56,8 @@ impl<S> OpenedStore<S> {
         self.query_limits
     }
     /// The pruning settings the store was opened with.
-    pub fn pruning(&self) -> Option<PruningConfig> {
-        self.pruning
+    pub fn pruning(&self) -> Option<&PruningConfig> {
+        self.pruning.as_ref()
     }
     /// Hand initialized storage to the engine; low-level writes remain trusted.
     pub fn into_parts(self) -> (S, PricingProvider) {
@@ -117,7 +117,7 @@ pub(crate) fn open_store<S: Store>(store: S, config: &OpenConfig) -> OpenResult<
         genesis: config.genesis.clone(),
         info,
         query_limits: config.query_limits,
-        pruning: config.pruning,
+        pruning: config.pruning.clone(),
         pricing,
     })
 }

@@ -3550,7 +3550,7 @@ onto chapters.
 
 | ID | Question | Where it bites |
 | --- | --- | --- |
-| D01 | How predicates combine (conjunction only, ordered DNF, negation, match-all); bounds on groups, predicates, nesting; cost shape; whether a negated literal matches records where the cell is absent or of another type (MongoDB-style, recommended) or only records that have it (SQL-style) | §5 |
+| D01 | How predicates combine (conjunction only, ordered DNF, negation, match-all); bounds on groups, predicates, nesting; cost shape; whether a negated literal matches records where the cell is absent or of another type (MongoDB-style, recommended) or only records that have it (SQL-style). Both are offered: `Not` is MongoDB-style, the `Neq` leaf SQL-style, and `!=` compiles to `Neq` | §5 |
 | D02 | `rewind(to)` is **not in v1** (decided 2026-09-30), but its semantics are to be specified now, so the feature can be enabled later without a contract change. Open: what it undoes (cells, index, tries, history, `#roots`, segments); ordering across MDBX and segments; what happens to handles, cursors and caches; commit identity after rewind | §10, §11 |
 | D03 | Crash recovery: restart from the `Superblock` head; segment truncation; behaviour on segment-fsync or MDBX-write failure; retry idempotence; already-issued receipts | §10, §11 |
 | D04 | Concurrency contract: one MDBX read snapshot per branch and per query; where the commit guard's critical section starts relative to segment appends; arbitration of two sealed candidates | §10 |
@@ -3565,11 +3565,10 @@ onto chapters.
 | D17 | Are segment columns typed? As written, no: a column is raw bytes and the application owns the format, which keeps the engine ignorant of what a receipt is. The alternative declares a §3 type per column, so a column carries a `typeTag` as a cell does — self-describing segments, tooling without application code, a complete record/cell parallel — at the cost of dragging the type system into a structure built for opaque payloads and pinning at genesis an encoding the application may want to version independently | §11 |
 | D19 | Per-commit log digest (requirement SE-1): how a digest of each segment's appended rows is defined, and whether the engine commits it (lag-one, in `#logDigests`, record 5) or the host does | §4, §11 |
 | D21 | Content addressing for large values: store a large `bytes` (or `str`) value once under its hash, with the cell holding its length and hash, so repeated values are stored only once and record scans can skip payloads. Worth it only if large repeated values are common; costs a second row per such cell, reference counting or garbage collection, and changes to history, change sets and proofs | §3, §7, §8 |
-| P08 | **Standalone negation.** Arkiv's live DSL accepts `status != "open"` and `!` on its own; the API admits negated literals; nothing here says what a negation-only query is a complement *of*. Beside a positive predicate, negation is set difference from the running intermediate and needs nothing new. Standalone negation, `EXISTS` and match-all all need a posting list of every live record — an engine-maintained `#is_live` index term, one container write per create and per delete. Adopt it, or drop standalone `!=` from the product. Either way, record whether the live DSL's `!=` includes records without the attribute (D01) | §5, §6, §12 |
 | P09 | **Glob `~`.** The live DSL has it; a general glob has no bounded, deterministic cost shape. Proposed: a literal with one trailing wildcard compiles to the §5 prefix scan; anything else is `InvalidQuery` | §5 |
 | T01, T02 | reth claims to verify against source: NippyJar's format properties; static-file write ordering | §11 |
 
-Product decisions P01–P07 are decided and their text has landed (`CHANGES.md`, Closed).
+Product decisions P01–P08 are decided and their text has landed (`CHANGES.md`, Closed).
 
 Two things are **not** open, though they read as parameters: the hash function
 ([§2](#note-on-hashing)) and the concrete type-id assignment ([§3](#the-type-grid)) are deployment
