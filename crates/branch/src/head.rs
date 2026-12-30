@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use golemdb_cells::{CellKey, CellNameRef, CellValue, system};
 use golemdb_merkle::{COMMIT_BYTES, HASH_BYTES, Hash, HashProvider};
 use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction};
 
@@ -23,6 +24,18 @@ pub struct Head {
     pub commit_id: CommitId,
     pub state_root: Hash,
     pub index_root: Hash,
+}
+
+impl Head {
+    /// The successor seals this head's hashes into the lagged `#roots` record.
+    pub(crate) fn roots_cell(&self) -> (CellKey, CellValue) {
+        let key = CellKey::new(
+            system::ROOTS.id,
+            CellNameRef::raw(&self.commit_id.get().to_be_bytes()),
+        );
+        let value = CellValue::from_bytes(&[self.state_root, self.index_root].concat());
+        (key, value)
+    }
 }
 
 /// Read the head commit ID from a caller-owned snapshot. To read its committed

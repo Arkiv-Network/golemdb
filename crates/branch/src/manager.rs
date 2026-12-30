@@ -94,8 +94,8 @@ struct Inner<S, H> {
 /// the current branch lock is already held and nested calls can deadlock. They
 /// can return owned results, but cannot retain views or borrowed scans.
 ///
-/// This increment does not initialize genesis, validate format/hash settings,
-/// authenticate entire tries, maintain history, or rewind the store. The supplied hash
+/// This layer does not initialize genesis, validate format/hash settings,
+/// or authenticate entire tries. The supplied hash
 /// provider must match the deployment and is shared by all branch seals. External writers
 /// must publish cells, the head's `Roots` row (optional for an empty head) and a strictly
 /// increasing head atomically ([`crate::advance_head`] writes both); changing cells under an
@@ -182,6 +182,28 @@ impl<S: Store, H: HashProvider> Branches<S, H> {
 
     pub fn head(&self) -> Result<CommitId> {
         read_head(&self.inner.store.begin_read()?)
+    }
+
+    /// Restore retained cell and index state without sealing a successor. Requires exclusive
+    /// ownership of the manager and publication rights over its store. Drop
+    /// independent managers over the same store before calling this method.
+    /// A successful move invalidates all open and sealed branch IDs.
+    pub fn rewind(&mut self, to: CommitId) -> Result<CommitId> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or(BranchError::RewindUnavailable(
+            "rewind requires exclusive access to the branch manager",
+        ))?;
+        let branches = inner
+            .branches
+            .get_mut()
+            .map_err(|_| BranchError::Poisoned("registry"))?;
+        let outcome =
+            crate::rewind::publish(&inner.store, &inner.hasher, inner.pruner.as_ref(), to);
+        // An unresolved commit may have moved the head. Old handles cannot
+        // safely be used again, even if a replacement reaches their height.
+        if matches!(outcome, Ok(true) | Err(BranchError::RecoveryRequired)) {
+            branches.clear();
+        }
+        outcome.map(|_| to)
     }
 
     /// The store shared by this manager. Committed readers can open a

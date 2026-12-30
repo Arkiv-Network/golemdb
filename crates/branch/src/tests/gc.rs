@@ -201,6 +201,65 @@ fn run<S: Store + Clone>(db: S, case: Case, reopen: impl Fn(S) -> S) {
 }
 
 #[test]
+fn rewind_cancels_supersessions_before_reusing_the_suffix() {
+    let db = MemoryStore::new();
+    seed(&db, &Keccak256Hasher, 0, &[]);
+    let open = |config| Branches::new(db.clone(), Keccak256Hasher, None, config).unwrap();
+    let config = Some(PruningConfig::new(2));
+    let branches = open(config.clone());
+    // The same term spans three containers. Keep an older pending queue
+    // entry from commit 2 while undoing the supersessions from commit 3.
+    branches
+        .commit(write(&branches, &[(0, 1), (1, 1), (2, 1)]))
+        .unwrap();
+    let target = branches.commit(write(&branches, &[(3, 1)])).unwrap();
+    let before = reachable(&db);
+    let pending = keys(&db.begin_read().unwrap(), STALE);
+    assert!(!pending.is_empty());
+    branches
+        .commit(write(&branches, &[(0, 0), (1, 2), (2, 0)]))
+        .unwrap();
+    assert!(keys(&db.begin_read().unwrap(), STALE).len() > pending.len());
+    drop(branches);
+
+    // Disabling pruning doesn't release us from cancelling old notices.
+    let mut branches = open(None);
+    branches.rewind(target).unwrap();
+    assert_eq!(reachable(&db), before);
+    assert_eq!(keys(&db.begin_read().unwrap(), STALE), pending);
+    drop(branches);
+
+    // Replacement commits leave the restored index untouched. Run a real
+    // sweep long enough to expose any stale notices for its revived nodes.
+    let branches = open(config);
+    for _ in 0..MAX_WAIT_COMMITS + 5 {
+        branches.commit(branches.begin().unwrap()).unwrap();
+    }
+    let live = reachable(&db);
+    for row in before
+        .iter()
+        .filter(|(table, _)| *table == INDEX_TRIE.table())
+    {
+        assert!(live.contains(row));
+    }
+    let tx = db.begin_read().unwrap();
+    assert!(
+        pending
+            .iter()
+            .all(|key| tx.get(STALE, key).unwrap().is_none())
+    );
+    let oldest = branches.head().unwrap().get() - 2;
+    let roots = crate::read_roots(&tx, oldest.into()).unwrap().unwrap();
+    reachable_rows(
+        &tx,
+        CELL_TRIE,
+        golemdb_cells::CELL_BRANCH_DOMAIN,
+        &[roots.state],
+    );
+    reachable_rows(&tx, INDEX_TRIE, INDEX_BRANCH_DOMAIN, &[roots.index]);
+}
+
+#[test]
 fn gc_keeps_the_window_and_lists_every_dead_row() {
     for window in [0, 1, 2, 3, 5] {
         for seed_value in [1, 2, 3] {

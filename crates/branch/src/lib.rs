@@ -12,7 +12,8 @@
 //! Seal applies the final cell diff and derived index postings to buffered
 //! storage, computes both roots, and freezes the branch without durable writes.
 //!
-//! Genesis initialization, history, and database rewind are not implemented yet.
+//! [Rewind](Branches::rewind) restores a retained head under exclusive access
+//! to the branch manager. Genesis initialization belongs to the API.
 //! Record validation, bindings, and allocation belong to record operations;
 //! their cell writes participate in the same undo journal as ordinary cells.
 //!
@@ -188,6 +189,7 @@ mod journal;
 mod manager;
 mod overlay;
 mod record_scan;
+mod rewind;
 mod roots;
 mod scan;
 mod seal;

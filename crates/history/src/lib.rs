@@ -56,6 +56,7 @@ mod error;
 mod history;
 mod prune;
 mod read;
+mod rewind;
 
 pub use commits::{CommitSet, CommitSetError};
 pub use error::{HistoryError, Result};

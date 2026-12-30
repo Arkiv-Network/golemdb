@@ -16,6 +16,37 @@ const TABLES: [Table; 2] = [
     golemdb_index::tables::INDEX_TRIE.table(),
 ];
 
+/// All four tables start with a big-endian commit, but only the queue
+/// uses the *superseding* commit. A normal sweep would free restored nodes.
+pub(super) fn rewind_versions(
+    tx: &mut impl WriteTransaction,
+    roots: Table,
+    target: u64,
+) -> Result<()> {
+    let first = target + 1;
+    let mut keys = Vec::new();
+    for table in TABLES.into_iter().chain([roots, STALE]) {
+        loop {
+            let mut cursor = tx.cursor(table, &first.to_be_bytes())?;
+            while keys.len() < crate::MAX_BATCH_ROWS {
+                let Some(key) = cursor.with_next(|row| row.map(|(key, _)| key.to_vec()))? else {
+                    break;
+                };
+                keys.push(key);
+            }
+            drop(cursor);
+            let done = keys.len() < crate::MAX_BATCH_ROWS;
+            for key in keys.drain(..) {
+                tx.delete(table, &key)?;
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// List the rows `commit` superseded.
 pub(crate) fn register<'a>(
     tx: &mut impl WriteTransaction,

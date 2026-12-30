@@ -238,8 +238,36 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
         );
     }
 
-    // Even with local pruning off, a floor inside the host's guaranteed window
-    // makes this database invalid on reopen.
+    // The entire minimum window can be consumed by a reorg. Reopening at the
+    // physical floor must work even before any replacement commits arrive.
+    let mut branches = golemdb_branch::Branches::new(
+        store.clone(),
+        golemdb_merkle::Keccak256Hasher,
+        None,
+        cfg.pruning,
+    )
+    .unwrap();
+    branches.rewind(CommitId::new(cutoff + 1)).unwrap();
+    branches.rewind(CommitId::new(cutoff)).unwrap();
+    assert!(matches!(
+        branches.rewind(CommitId::new(cutoff - 1)),
+        Err(golemdb_branch::BranchError::Pruning(
+            golemdb_pruning::PruningError::RewindPruned { earliest, .. }
+        )) if earliest == cutoff
+    ));
+    drop(branches);
+    for local in [Some(2), None] {
+        cfg.pruning = local.map(PruningConfig::new);
+        let db = Database::from_store(store.clone(), &cfg).unwrap();
+        assert_eq!(db.head().unwrap().get(), cutoff);
+        assert_eq!(get(&db, cutoff).unwrap(), at_cutoff);
+        assert!(matches!(
+            get(&db, cutoff - 1),
+            Err(ApiError::CommitOutsideHistory { earliest, .. }) if earliest.get() == cutoff
+        ));
+    }
+
+    // A floor beyond the rewound head is still corrupt.
     let mut tx = store.begin_write().unwrap();
     tx.put(
         Table("Superblock"),
