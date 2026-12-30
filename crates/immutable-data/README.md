@@ -40,12 +40,26 @@ a healthy active writer. The caller owns and commits every KV transaction.
 
 ## Committed reader
 
-`ImmutableDataReader` is cloneable and exposes `schema`,
-`get(tx, earliest..=published_commit, segment, address, options)` and
-`rows_of(tx, earliest..=published_commit, segment, commit, options)`. Supply one
-published KV snapshot and the commit number read from that same snapshot. It never
-reads head itself, accepts no branch handle, and never locks or flushes the append
-writer.
+`ImmutableDataReader` is cloneable. Supply one published KV snapshot `tx` and
+`visible = earliest..=published_commit` using the head from that same snapshot.
+The reader never reads head itself, accepts no branch handle, and never locks
+or flushes the append writer.
+
+| Method | Behavior |
+| --- | --- |
+| `schema(segment)` | Borrow the configured schema. |
+| `floor(tx, segment, head)` | Read the persisted segment floor. |
+| `get(tx, visible, segment, address, options)` | Read one projected row by key or ordinal. |
+| `ordinal_of(tx, visible, segment, key)` | Resolve the newest visible key binding using metadata only. |
+| `range_of(tx, visible, segment, commit)` | Return the half-open ordinal range at this commit using metadata only. |
+| `rows_of(tx, visible, segment, commit, options)` | Read the commit's projected rows in append order. |
+
+Empty commits have no stored range. `range_of` uses the last nonempty range at
+or before the requested commit. For example, a commit appending `3..5` followed
+by an empty commit yields `5..5` for the latter. Before the first append it
+returns `0..0`. Pruning preserves the last range before the floor for this
+calculation. The commit that supplied that range remains inaccessible.
+
 Rows of commits before `earliest` are pruned: reading them by ordinal or commit
 returns `Pruned`, by key `NotFound`. `earliest` must be at least the segment's floor
 in the same snapshot; reads below it may find pruned metadata and report corruption.

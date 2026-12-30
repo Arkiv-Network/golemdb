@@ -1,10 +1,13 @@
 use crate::{
-    ImmutableDataAddress, ImmutableDataReadOptions, ImmutableDataRow, ImmutableDataSchema,
-    ImmutableDataStorageError as Error, StorageResult, backend::Reader, metadata,
-    storage::Catalogue,
+    ImmutableDataAddress, ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataReadOptions,
+    ImmutableDataRow, ImmutableDataSchema, ImmutableDataStorageError as Error, StorageResult,
+    backend::Reader, metadata, storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 /// Committed reads independent of the append writer. Supply one published KV
 /// snapshot and its commit number for each call; this crate never reads head.
@@ -43,39 +46,15 @@ impl ImmutableDataReader {
     ) -> StorageResult<ImmutableDataRow> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        let latest_batch = metadata::last_range_at(tx, segment.id, *visible_commits.end())?;
-        let end = latest_batch.as_ref().map_or(0, |(_, range)| range.end);
-        let ordinal = match address {
-            ImmutableDataAddress::Ordinal(ordinal) => {
-                if ordinal >= end {
-                    return Err(Error::NotFound);
-                }
-                ordinal
-            }
-            ImmutableDataAddress::Key(key) => {
-                let ordinal =
-                    metadata::ordinal_for_key(tx, segment.id, key)?.ok_or(Error::NotFound)?;
-                if ordinal >= end {
-                    return Err(Error::Corrupt("key exceeds published end"));
-                }
-                ordinal
-            }
-        };
-        let first_kept = match visible_commits.start().checked_sub(1) {
-            Some(before) => metadata::end_ordinal_at(tx, segment.id, before)?,
-            None => 0,
-        };
-        if ordinal < first_kept {
-            return Err(match address {
-                ImmutableDataAddress::Ordinal(_) => Error::Pruned,
-                ImmutableDataAddress::Key(_) => Error::NotFound,
-            });
-        }
+        let ResolvedAddress {
+            ordinal,
+            latest_batch,
+        } = resolve_address(tx, visible_commits, segment.id, address)?;
         let shard_start_commit = metadata::shard_start_for_ordinal(
             tx,
             segment.id,
             ordinal,
-            latest_batch.expect("nonempty published prefix"),
+            latest_batch,
             self.catalogue.config.shard_span,
         )?;
         let mut rows = self
@@ -97,6 +76,39 @@ impl ImmutableDataReader {
         Ok(projection.decode(&raw.iter().map(Vec::as_slice).collect::<Vec<_>>())?)
     }
 
+    /// Resolve the newest binding of `key` in this snapshot without reading a
+    /// shard. Missing keys and keys bound to pruned rows return `NotFound`.
+    pub fn ordinal_of(
+        &self,
+        tx: &impl ReadTransaction,
+        visible_commits: RangeInclusive<u64>,
+        segment: &str,
+        key: ImmutableDataKey,
+    ) -> StorageResult<ImmutableDataOrdinal> {
+        let segment = self.catalogue.segment(segment)?;
+        let address = ImmutableDataAddress::Key(key);
+        Ok(resolve_address(tx, visible_commits, segment.id, address)?.ordinal)
+    }
+
+    /// Half-open ordinal range appended at a visible commit. An empty batch
+    /// starts and ends at the segment's next ordinal as of that commit.
+    pub fn range_of(
+        &self,
+        tx: &impl ReadTransaction,
+        visible_commits: RangeInclusive<u64>,
+        segment: &str,
+        commit: u64,
+    ) -> StorageResult<Range<ImmutableDataOrdinal>> {
+        let segment = self.catalogue.segment(segment)?;
+        check_commit(visible_commits, commit)?;
+        // Pruning keeps the last nonempty range before the segment floor.
+        Ok(match metadata::last_range_at(tx, segment.id, commit)? {
+            Some((batch, range)) if batch == commit => range,
+            Some((_, range)) => range.end..range.end,
+            None => 0..0,
+        })
+    }
+
     /// Read a commit's nonempty batch, or an empty vector when it appended no
     /// rows. `visible_commits` must end at the published commit of the snapshot
     /// `tx`. Commits before its start are pruned.
@@ -110,15 +122,7 @@ impl ImmutableDataReader {
     ) -> StorageResult<Vec<ImmutableDataRow>> {
         let segment = self.catalogue.segment(segment)?;
         let projection = segment.schema.projection(options)?;
-        if commit > *visible_commits.end() {
-            return Err(Error::CommitUnavailable {
-                requested: commit,
-                published: *visible_commits.end(),
-            });
-        }
-        if commit < *visible_commits.start() {
-            return Err(Error::Pruned);
-        }
+        check_commit(visible_commits, commit)?;
         let Some(range) = metadata::commit_range(tx, segment.id, commit)? else {
             return Ok(vec![]);
         };
@@ -130,6 +134,61 @@ impl ImmutableDataReader {
             .collect()
     }
 }
+
+fn check_commit(visible_commits: RangeInclusive<u64>, commit: u64) -> StorageResult<()> {
+    if commit > *visible_commits.end() {
+        return Err(Error::CommitUnavailable {
+            requested: commit,
+            published: *visible_commits.end(),
+        });
+    }
+    if commit < *visible_commits.start() {
+        return Err(Error::Pruned);
+    }
+    Ok(())
+}
+
+struct ResolvedAddress {
+    ordinal: ImmutableDataOrdinal,
+    // Reuse the published end lookup when get needs to locate the shard.
+    latest_batch: (u64, Range<u64>),
+}
+
+fn resolve_address(
+    tx: &impl ReadTransaction,
+    visible_commits: RangeInclusive<u64>,
+    segment: u32,
+    address: ImmutableDataAddress,
+) -> StorageResult<ResolvedAddress> {
+    let latest_batch = metadata::last_range_at(tx, segment, *visible_commits.end())?;
+    let ordinal = match address {
+        ImmutableDataAddress::Ordinal(ordinal) => ordinal,
+        ImmutableDataAddress::Key(key) => {
+            metadata::ordinal_for_key(tx, segment, key)?.ok_or(Error::NotFound)?
+        }
+    };
+    let Some(latest_batch) = latest_batch.filter(|(_, range)| ordinal < range.end) else {
+        return Err(match address {
+            ImmutableDataAddress::Ordinal(_) => Error::NotFound,
+            ImmutableDataAddress::Key(_) => Error::Corrupt("key exceeds published end"),
+        });
+    };
+    let first_kept = match visible_commits.start().checked_sub(1) {
+        Some(before) => metadata::end_ordinal_at(tx, segment, before)?,
+        None => 0,
+    };
+    if ordinal < first_kept {
+        return Err(match address {
+            ImmutableDataAddress::Ordinal(_) => Error::Pruned,
+            ImmutableDataAddress::Key(_) => Error::NotFound,
+        });
+    }
+    Ok(ResolvedAddress {
+        ordinal,
+        latest_batch,
+    })
+}
+
 fn missing_row(error: Error) -> Error {
     match error {
         Error::NotFound | Error::Invalid(_) => Error::Corrupt("missing published immutable rows"),

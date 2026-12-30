@@ -616,6 +616,8 @@ The API re-exports the immutable-data types and cell codecs:
 | `immutable_data_append(branch, segment, key, row)` | Stage a complete typed row and return its provisional `u64` ordinal. |
 | `immutable_data_truncate(branch, segment, from_ordinal)` | Remove only the branch's staged suffix, releasing its ordinals. |
 | `immutable_data_get(segment, address, &options)` | Read a committed row by ordinal or optional 32-byte key. |
+| `immutable_data_ordinal_of(segment, key)` | Return the ordinal of the newest committed row bound to this key in the segment. |
+| `immutable_data_range_of(segment, commit)` | Return the half-open range of ordinals appended by this commit, including rows without keys. |
 | `immutable_data_rows_of(segment, commit, &options)` | Read that commit's rows in append order; an existing empty commit returns no rows. |
 
 Append and truncate work before and after seal, independently of live-state
@@ -625,7 +627,13 @@ discarded branches publish no rows. A key is bound to the newest row appended
 with it; older rows stay readable by ordinal. Cell size limits do not constrain
 immutable payloads.
 
-Reads use one published snapshot. `ImmutableDataReadOptions::all()` selects every
+Each read uses one published snapshot. Separate calls can observe different commits.
+Both ordinal and range lookups use only metadata. An empty commit returns
+`end..end`, where `end` is the next ordinal at that commit. This is `0..0`
+before the first append and `5..5` after five rows, even if those rows have
+since been pruned. The commit itself must still be readable.
+
+`ImmutableDataReadOptions::all()` selects every
 column; `columns(["hash", "height"])` selects named columns in caller order.
 Explicitly empty, duplicate or unknown projections return `InvalidArgument`.
 Unknown segments and absent rows return `NotFound`; future commits return
@@ -644,17 +652,23 @@ use golemdb_api::{Api, CellValue, ImmutableDataAddress, ImmutableDataKey,
     ImmutableDataReadOptions, ImmutableDataRow};
 
 let branch = db.begin()?;
+let key = ImmutableDataKey([7; 32]);
 let ordinal = db.immutable_data_append(
     branch,
     "headers",
-    Some(ImmutableDataKey([7; 32])),
+    Some(key),
     ImmutableDataRow::new(vec![CellValue::from_u64(42), CellValue::from_bytes32([9; 32])]),
 )?;
 let commit = db.commit(branch)?;
+assert_eq!(db.immutable_data_ordinal_of("headers", key)?, ordinal);
+let range = db.immutable_data_range_of("headers", commit)?;
+assert_eq!(range, ordinal..ordinal + 1);
 let projection = ImmutableDataReadOptions::columns(["hash"]);
 let row = db.immutable_data_get("headers", ImmutableDataAddress::Ordinal(ordinal), &projection)?;
 let hash: [u8; 32] = row.get("hash")?;
 let rows = db.immutable_data_rows_of("headers", commit, &projection)?;
+let empty = db.commit(db.begin()?)?;
+assert_eq!(db.immutable_data_range_of("headers", empty)?, range.end..range.end);
 ```
 
 `Database::open` defaults to `<database>/immutable-data`; override with

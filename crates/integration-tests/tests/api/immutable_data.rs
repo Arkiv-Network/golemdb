@@ -60,6 +60,19 @@ fn assert_row(actual: ImmutableDataRow, n: u8) {
     assert_eq!(actual.get::<Vec<u8>>("payload").unwrap(), vec![n; 128]);
 }
 
+fn assert_range(api: &dyn Api, segment: &str, commit: CommitId, expected: std::ops::Range<u64>) {
+    let range = api.immutable_data_range_of(segment, commit).unwrap();
+    assert_eq!(range, expected);
+    let rows = api.immutable_data_rows_of(segment, commit, &all()).unwrap();
+    assert_eq!(range.end - range.start, rows.len() as u64);
+    for (n, row) in range.zip(rows) {
+        assert_eq!(
+            api.immutable_data_get(segment, ordinal(n), &all()).unwrap(),
+            row
+        );
+    }
+}
+
 /// Run with TMPDIR on btrfs to exercise concurrent configuration replacement.
 #[test]
 fn keyed_get_succeeds_while_another_thread_commits() {
@@ -108,11 +121,7 @@ fn contract(db: &Database) {
         schema.columns()[1].value_type,
         CellType::FixedBytes(Width::W32)
     );
-    assert!(
-        api.immutable_data_rows_of("events", CommitId::GENESIS, &all())
-            .unwrap()
-            .is_empty()
-    );
+    assert_range(api, "events", CommitId::GENESIS, 0..0);
     let branch = api.begin().unwrap();
     let loser = api.begin().unwrap();
     assert_eq!(
@@ -131,6 +140,10 @@ fn contract(db: &Database) {
             Err(ApiError::NotFound)
         ));
     }
+    assert!(matches!(
+        api.immutable_data_ordinal_of("events", key(1)),
+        Err(ApiError::NotFound)
+    ));
     api.checkpoint(branch).unwrap();
     assert_eq!(
         api.immutable_data_append(branch, "events", Some(key(2)), row(2))
@@ -171,11 +184,9 @@ fn contract(db: &Database) {
     assert_eq!(rows.len(), 2);
     assert_row(rows[0].clone(), 1);
     assert_row(rows[1].clone(), 4);
-    assert!(
-        api.immutable_data_rows_of("receipts", first, &all())
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(api.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    assert_eq!(api.immutable_data_ordinal_of("events", key(2)).unwrap(), 1);
+    assert_range(api, "receipts", first, 0..0);
 
     let projection = ImmutableDataReadOptions::columns(["hash", "height"]);
     let projected = api
@@ -202,11 +213,7 @@ fn contract(db: &Database) {
     assert_eq!(rows[1].values().len(), 2);
 
     let empty = api.commit(api.begin().unwrap()).unwrap();
-    assert!(
-        api.immutable_data_rows_of("events", empty, &all())
-            .unwrap()
-            .is_empty()
-    );
+    assert_range(api, "events", empty, 2..2);
     assert!(
         matches!(api.immutable_data_rows_of("events", CommitId::new(empty.get() + 1), &all()),
         Err(ApiError::CommitUnavailable { requested, head }) if requested.get() == empty.get() + 1 && head == empty)
@@ -217,18 +224,17 @@ fn contract(db: &Database) {
             .unwrap(),
         2
     );
-    api.commit(branch).unwrap(); // rotate files by commit span, with continuous ordinals
+    api.immutable_data_append(branch, "events", Some(key(3)), row(6))
+        .unwrap();
+    let third = api.commit(branch).unwrap(); // rotate files by commit span, with continuous ordinals
     assert_row(
         api.immutable_data_get("events", ordinal(2), &all())
             .unwrap(),
         5,
     );
-    assert_eq!(
-        api.immutable_data_rows_of("events", first, &all())
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_range(api, "events", first, 0..2);
+    assert_range(api, "events", empty, 2..2);
+    assert_range(api, "events", third, 2..4);
 }
 
 #[test]
@@ -255,11 +261,47 @@ fn typed_rows_projection_and_branch_lifecycle_in_memory_and_files() {
             db.immutable_data_get("events", ordinal(2), &all()).unwrap(),
             5,
         );
+        assert_eq!(db.immutable_data_ordinal_of("events", key(3)).unwrap(), 3);
+        assert_range(&db, "events", CommitId::new(3), 2..4);
         assert!(
             dir.path()
                 .join("immutable-data/segment-events-2-4.jar")
                 .is_file()
         );
+    }
+}
+
+#[test]
+fn ordinal_tracks_only_the_newest_committed_binding_in_its_segment() {
+    let db = Database::open_memory(&genesis(HashAlgorithm::Keccak256)).unwrap();
+    let branch = db.begin().unwrap();
+    db.immutable_data_append(branch, "events", Some(key(1)), row(1))
+        .unwrap();
+    let receipt = ImmutableDataRow::new(vec![CellValue::from_bytes(&[1])]);
+    db.immutable_data_append(branch, "receipts", Some(key(1)), receipt)
+        .unwrap();
+    db.commit(branch).unwrap();
+
+    let branch = db.begin().unwrap();
+    db.immutable_data_append(branch, "events", Some(key(1)), row(2))
+        .unwrap();
+    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    db.discard(branch).unwrap();
+    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+
+    let branch = db.begin().unwrap();
+    for n in 2..=4 {
+        db.immutable_data_append(branch, "events", Some(key(1)), row(n))
+            .unwrap();
+    }
+    db.immutable_data_truncate(branch, "events", 3).unwrap();
+    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
+    db.commit(branch).unwrap();
+    let found = db.immutable_data_ordinal_of("events", key(1)).unwrap();
+    assert_eq!(found, 2);
+    assert_eq!(db.immutable_data_ordinal_of("receipts", key(1)).unwrap(), 0);
+    for address in [ordinal(found), ImmutableDataAddress::Key(key(1))] {
+        assert_row(db.immutable_data_get("events", address, &all()).unwrap(), 3);
     }
 }
 
@@ -337,6 +379,14 @@ fn invalid_inputs_and_disabled_segments_have_public_errors() {
         ));
         assert!(matches!(
             db.immutable_data_rows_of("unknown", CommitId::GENESIS, &all()),
+            Err(ApiError::NotFound)
+        ));
+        assert!(matches!(
+            db.immutable_data_range_of("unknown", CommitId::GENESIS),
+            Err(ApiError::NotFound)
+        ));
+        assert!(matches!(
+            db.immutable_data_ordinal_of("unknown", key(1)),
             Err(ApiError::NotFound)
         ));
         let branch = db.begin().unwrap();
@@ -494,7 +544,9 @@ impl<S: Store> Store for PausingStore<S> {
 
 #[test]
 fn committed_reads_use_head_and_metadata_from_one_snapshot() {
-    for by_commit in [false, true] {
+    const FIRST: CommitId = CommitId::new(1);
+    const SECOND: CommitId = CommitId::new(2);
+    let during_commit = |read: fn(&Database)| {
         let pause = std::sync::Arc::new(std::sync::Mutex::new(None));
         let dir = tempfile::tempdir().unwrap();
         let db = Database::from_store(
@@ -509,37 +561,103 @@ fn committed_reads_use_head_and_metadata_from_one_snapshot() {
         let branch = db.begin().unwrap();
         db.immutable_data_append(branch, "events", Some(key(1)), row(1))
             .unwrap();
+        assert_eq!(db.commit(branch).unwrap(), FIRST);
+        let branch = db.begin().unwrap();
+        db.immutable_data_append(branch, "events", Some(key(1)), row(2))
+            .unwrap();
         let reader = db.clone();
         let (entered, waiting) = std::sync::mpsc::sync_channel(0);
         let (resume, paused) = std::sync::mpsc::sync_channel(0);
         *pause.lock().unwrap() = Some((entered, paused));
-        let reading = std::thread::spawn(move || {
-            if by_commit {
-                reader.immutable_data_rows_of("events", CommitId::new(1), &all())
-            } else {
-                reader
-                    .immutable_data_get("events", ordinal(0), &all())
-                    .map(|row| vec![row])
-            }
-        });
+        let reading = std::thread::spawn(move || read(&reader));
         waiting
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        db.commit(branch).unwrap();
+        assert_eq!(db.commit(branch).unwrap(), SECOND);
         resume.send(()).unwrap();
-        let result = reading.join().unwrap();
-        if by_commit {
-            assert!(
-                matches!(result, Err(ApiError::CommitUnavailable { head, .. }) if head == CommitId::GENESIS)
-            );
-        } else {
-            assert!(matches!(result, Err(ApiError::NotFound)));
-        }
-        assert_row(
-            db.immutable_data_get("events", ordinal(0), &all()).unwrap(),
-            1,
+        reading.join().unwrap();
+        assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 1);
+        assert_range(&db, "events", SECOND, 1..2);
+    };
+    during_commit(|reader| {
+        assert!(matches!(
+            reader.immutable_data_get("events", ordinal(1), &all()),
+            Err(ApiError::NotFound)
+        ));
+    });
+    during_commit(|reader| {
+        assert!(matches!(
+            reader.immutable_data_rows_of("events", SECOND, &all()),
+            Err(ApiError::CommitUnavailable {
+                requested: SECOND,
+                head: FIRST
+            })
+        ));
+    });
+    during_commit(|reader| {
+        assert_eq!(
+            reader.immutable_data_ordinal_of("events", key(1)).unwrap(),
+            0
         );
+    });
+    during_commit(|reader| {
+        assert!(matches!(
+            reader.immutable_data_range_of("events", SECOND),
+            Err(ApiError::CommitUnavailable {
+                requested: SECOND,
+                head: FIRST
+            })
+        ));
+    });
+}
+
+#[test]
+fn empty_ranges_keep_their_position_across_pruning_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        OpenConfig::new(genesis(HashAlgorithm::Keccak256)).with_pruning(PruningConfig::new(2));
+    let publish = |db: &Database, expected: std::ops::Range<u64>| {
+        let branch = db.begin().unwrap();
+        for n in expected.clone() {
+            let value = n as u8;
+            assert_eq!(
+                db.immutable_data_append(branch, "events", Some(key(value)), row(value))
+                    .unwrap(),
+                n
+            );
+        }
+        let commit = db.commit(branch).unwrap();
+        assert_range(db, "events", commit, expected);
+    };
+    let db = Database::open(dir.path(), &config).unwrap();
+    for range in [0..0, 0..3, 3..5, 5..5, 5..5, 5..5] {
+        publish(&db, range);
     }
+    // At head 6 only commits 4..=6 are visible. Commit 3 supplies the
+    // boundary for all three empty commits but is itself unreadable.
+    let check_floor = |db: &Database| {
+        assert!(matches!(
+            db.immutable_data_range_of("events", CommitId::new(3)),
+            Err(ApiError::Pruned)
+        ));
+        assert!(matches!(
+            db.immutable_data_ordinal_of("events", key(4)),
+            Err(ApiError::NotFound)
+        ));
+        assert_range(db, "events", CommitId::new(4), 5..5);
+    };
+    check_floor(&db);
+    drop(db);
+    let wider = config.clone().with_pruning(PruningConfig::new(10));
+    let db = Database::open(dir.path(), &wider).unwrap();
+    check_floor(&db);
+    drop(db);
+
+    let db = Database::open(dir.path(), &config).unwrap();
+    publish(&db, 5..7);
+    assert_eq!(db.immutable_data_ordinal_of("events", key(5)).unwrap(), 5);
+    assert_range(&db, "events", CommitId::new(6), 5..5);
+    publish(&db, 7..7);
 }
 
 #[test]
@@ -576,6 +694,22 @@ fn reads_before_the_pruning_window_are_refused() {
             .unwrap(),
         [row(2)]
     );
+    assert_eq!(db.immutable_data_ordinal_of("events", key(2)).unwrap(), 1);
+    assert_range(&db, "events", CommitId::new(2), 1..2);
+    drop(db);
+
+    // The narrower window applies immediately, before the next pruning sweep.
+    let db = Database::open(dir.path(), &config.with_pruning(PruningConfig::new(0))).unwrap();
+    assert!(matches!(
+        db.immutable_data_range_of("events", CommitId::new(2)),
+        Err(ApiError::Pruned)
+    ));
+    assert!(matches!(
+        db.immutable_data_ordinal_of("events", key(2)),
+        Err(ApiError::NotFound)
+    ));
+    assert_eq!(db.immutable_data_ordinal_of("events", key(3)).unwrap(), 2);
+    assert_range(&db, "events", CommitId::new(3), 2..3);
 }
 
 #[test]
@@ -654,7 +788,7 @@ fn segments_are_pruned_by_their_own_retention() {
         let id = db.begin().unwrap();
         db.immutable_data_append(id, "events", Some(key(n)), row(n))
             .unwrap();
-        db.immutable_data_append(id, "receipts", None, receipt(n))
+        db.immutable_data_append(id, "receipts", Some(key(n)), receipt(n))
             .unwrap();
         db.commit(id).unwrap();
     }
@@ -664,6 +798,16 @@ fn segments_are_pruned_by_their_own_retention() {
     assert_eq!(metadata::floor(&tx, 1, 9).unwrap(), 8);
     drop(tx);
     assert!(!dir.path().join("segment-receipts-0-2.jar").exists());
+    assert!(matches!(
+        db.immutable_data_range_of("receipts", CommitId::new(1)),
+        Err(ApiError::Pruned)
+    ));
+    assert!(matches!(
+        db.immutable_data_ordinal_of("receipts", key(1)),
+        Err(ApiError::NotFound)
+    ));
+    assert_range(&db, "events", CommitId::new(1), 0..1);
+    assert_eq!(db.immutable_data_ordinal_of("events", key(1)).unwrap(), 0);
     assert!(matches!(
         db.immutable_data_get("receipts", ordinal(0), &all()),
         Err(ApiError::Pruned)
