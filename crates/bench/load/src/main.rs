@@ -61,8 +61,8 @@ fn run(scenario: &Scenario) -> Result<()> {
         scenario.database.limits,
         // Load tests measure engine work, not the per-record caps.
         RecordLimits {
-            max_cells: u64::MAX,
-            max_indexed_cells: u64::MAX,
+            max_cells: u32::MAX,
+            max_indexed_cells: u32::MAX,
         },
         0,
         None,

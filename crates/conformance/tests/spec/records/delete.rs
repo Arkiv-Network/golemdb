@@ -195,9 +195,9 @@ fn delete_leaves_both_neighbours() {
             for n in 0..RECORD_LIMITS.max_cells {
                 let name = format!("c{n:02}");
                 middle = if n < RECORD_LIMITS.max_indexed_cells {
-                    middle.attribute(&name, CellValue::from_u64(n))
+                    middle.attribute(&name, CellValue::from_u64(n.into()))
                 } else {
-                    middle.field(&name, CellValue::from_u64(n))
+                    middle.field(&name, CellValue::from_u64(n.into()))
                 };
             }
         }

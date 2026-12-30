@@ -91,7 +91,7 @@ fn assert_final(tx: &impl ReadTransaction) {
             reader
                 .get(&CellKey::new(system::PARAMS.id, reserved::MAX_RECORD_CELLS))
                 .unwrap(),
-            Some(CellValue::from_u64(100))
+            Some(CellValue::from_u32(100))
         );
         assert_eq!(
             reader
@@ -376,7 +376,7 @@ fn metadata_checks(store: impl Store + Clone + Send + Sync + 'static) {
     let tx = store.begin_read().unwrap();
     assert_eq!(
         CellReader::at(&tx, 0).get(&param).unwrap(),
-        Some(CellValue::from_u64(100))
+        Some(CellValue::from_u32(100))
     );
     assert!(history_snapshot(&tx).iter().all(Vec::is_empty));
     drop(tx);

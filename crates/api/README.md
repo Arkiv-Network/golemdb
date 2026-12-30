@@ -500,7 +500,7 @@ or modification; use a new compatible database. The backend must accommodate
 changeset keys with an additional eight-byte commit prefix, including reserved
 and metering cell keys.
 
-`RecordLimits { max_cells, max_indexed_cells }` contains explicit `u64` caps,
+`RecordLimits { max_cells, max_indexed_cells }` contains explicit `u32` caps,
 stored at genesis as `#params.#maxRecordCells` and `#params.#maxRecordIndexedCells`.
 Creates and patches check the final user-cell counts before writing; violations
 return `InvalidArgument` with zero applied effects and do not consume an ID.

@@ -38,8 +38,11 @@ fn initial_cells(config: &Genesis) -> OpenResult<BTreeMap<CellKey, CellValue>> {
             CellValue::from_u32(value),
         );
     }
+    cells.insert(
+        CellKey::new(system::PARAMS.id, reserved::MIN_RETENTION),
+        CellValue::from_u64(config.min_retention),
+    );
     for (name, value) in [
-        (reserved::MIN_RETENTION, config.min_retention),
         (reserved::MAX_RECORD_CELLS, config.record_limits.max_cells),
         (
             reserved::MAX_RECORD_INDEXED_CELLS,
@@ -48,7 +51,7 @@ fn initial_cells(config: &Genesis) -> OpenResult<BTreeMap<CellKey, CellValue>> {
     ] {
         cells.insert(
             CellKey::new(system::PARAMS.id, name),
-            CellValue::from_u64(value),
+            CellValue::from_u32(value),
         );
     }
     cells.insert(
