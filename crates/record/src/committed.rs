@@ -44,7 +44,7 @@ impl<R: ReadTransaction> CommittedRead<R> {
     pub fn select_target(
         &mut self,
         requested: Option<CommitId>,
-        pruning: Option<PruningConfig>,
+        pruning: Option<&PruningConfig>,
     ) -> Result<()> {
         let target = requested.unwrap_or(self.head);
         if target != self.head {

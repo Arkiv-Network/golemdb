@@ -41,14 +41,14 @@ pub(crate) fn publish(
     let mut tx = store.begin_write()?;
     // Set once files may change.
     let mut before = None;
-    let staging = catch_unwind(AssertUnwindSafe(|| -> Result<Option<u64>> {
+    let staging = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         // Checked before replaying, so a lost race does no work; `advance_head`
         // checks again with the head it publishes.
         let head = read_head_state(&tx)?;
         if head.commit_id != origin {
             return Err(BranchError::Conflict);
         }
-        let floor = stage(&mut tx, origin, sealed, hasher, pruner, segments)?;
+        stage(&mut tx, origin, sealed, hasher, pruner, segments)?;
         if let Some(writer) = writer.as_deref_mut() {
             before = Some(head);
             writer.recovery_required = true;
@@ -61,11 +61,11 @@ pub(crate) fn publish(
                 segments,
             )?;
         }
-        Ok(floor)
+        Ok(())
     }));
-    let attempted_commit = matches!(staging, Ok(Ok(_)));
+    let attempted_commit = matches!(staging, Ok(Ok(())));
     let outcome = match staging {
-        Ok(Ok(floor)) => tx.commit().map(|()| floor).map_err(Into::into),
+        Ok(Ok(())) => tx.commit().map_err(Into::into),
         // Dropping the transaction releases the store writer `resolve` takes.
         Ok(Err(error)) => {
             drop(tx);
@@ -79,13 +79,13 @@ pub(crate) fn publish(
         }
     };
     let (Some(writer), Some(before)) = (writer, before) else {
-        return outcome.map(|_| sealed.commit_id);
+        return outcome.map(|()| sealed.commit_id);
     };
     let failure = match outcome {
-        Ok(floor) => {
+        Ok(()) => {
             writer.recovery_required = false;
-            if let Some(floor) = floor {
-                delete_pruned_files(&mut writer.storage, floor, sealed.commit_id);
+            if pruner.is_some() {
+                delete_pruned_files(store, &mut writer.storage, sealed.commit_id);
             }
             return Ok(sealed.commit_id);
         }
@@ -114,7 +114,6 @@ pub(crate) fn publish(
     }
 }
 
-/// Returns the history floor when pruning.
 fn stage(
     tx: &mut impl WriteTransaction,
     origin: CommitId,
@@ -122,7 +121,7 @@ fn stage(
     hasher: &impl HashProvider,
     pruner: Option<&Pruner>,
     segments: &ImmutableSegments,
-) -> Result<Option<u64>> {
+) -> Result<()> {
     for (table, rows) in &sealed.writes {
         // `rows` is in key order, and this commit's version keys sort last.
         let versioned = golemdb_cells::tables::VERSIONED.contains(table)
@@ -143,7 +142,7 @@ fn stage(
         state: sealed.cells.root,
         index: sealed.index.root,
     };
-    let floor = if let Some(pruner) = pruner {
+    if let Some(pruner) = pruner {
         let started = Instant::now();
         let commit = sealed.commit_id.get();
         let superseded = (sealed.cells.superseded.iter())
@@ -153,9 +152,9 @@ fn stage(
         pruner.sweep_tries(tx, commit)?;
         pruner.sweep_history(tx, commit)?;
         pruner.prune_commit_keyed_rows(tx, crate::ROOTS, commit)?;
-        // After the history sweep, which moves the floor.
-        let floor = Pruner::history_floor(tx, commit)?;
-        for segment in segments.ids() {
+        for (name, segment) in segments.names_and_ids() {
+            let cutoff = pruner.config().segment_retention(name).cutoff(commit);
+            let floor = metadata::raise_floor(tx, segment, cutoff)?;
             metadata::prune(tx, segment, floor, MAX_BATCH_ROWS)?;
         }
         tracing::info!(
@@ -163,13 +162,10 @@ fn stage(
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "pruning staged"
         );
-        Some(floor)
-    } else {
-        None
-    };
+    }
     // Publishes `origin + 1`, the commit seal wrote these rows under.
     advance_head(tx, origin, &roots, hasher)?;
-    Ok(floor)
+    Ok(())
 }
 
 /// Append staged rows, bind their keys and record their ranges, then sync.
@@ -221,11 +217,19 @@ fn append(
     Ok(())
 }
 
-/// Delete files before the published `floor`. Failures are only logged: files
-/// they leave wait at most for the next span or reopen.
-fn delete_pruned_files(storage: &mut ImmutableDataStorage, floor: u64, commit_id: CommitId) {
+/// Delete files before each segment's published floor. Failures are only
+/// logged: files they leave wait at most for the next span or reopen.
+fn delete_pruned_files(
+    store: &impl Store,
+    storage: &mut ImmutableDataStorage,
+    commit_id: CommitId,
+) {
     let started = Instant::now();
-    match storage.delete_pruned_files(floor) {
+    let deleted = store
+        .begin_read()
+        .map_err(BranchError::from)
+        .and_then(|tx| Ok(storage.delete_pruned_files(&tx, commit_id.get())?));
+    match deleted {
         Ok(0) => {}
         Ok(files) => tracing::info!(
             commit_id = commit_id.get(),
@@ -284,7 +288,7 @@ fn resolve(
         Ok(true)
     } else if actual == *before {
         let head = before.commit_id.get();
-        storage.recover(&tx, head, Pruner::history_floor(&tx, head)?)?;
+        storage.recover(&tx, head)?;
         Ok(false)
     } else {
         Err(BranchError::RecoveryRequired)

@@ -52,9 +52,12 @@ mod query_op;
 mod record_op;
 mod types;
 
+use std::ops::Range;
+
 pub use config::{Genesis, OpenConfig, OpenMode};
 pub use database::Database;
 pub use error::{ApiError, Result};
+pub use genesis::FORMAT;
 pub use golemdb_cells::CellLimits;
 pub use golemdb_immutable_data::{
     FromImmutableDataValue, ImmutableDataAddress, ImmutableDataColumn, ImmutableDataCompression,
@@ -64,7 +67,7 @@ pub use golemdb_immutable_data::{
 };
 pub use golemdb_merkle::HashAlgorithm;
 pub use golemdb_metering::{Budget, HostMeteringSchema, Ledger, PricingConfig, WeightName};
-pub use golemdb_pruning::PruningConfig;
+pub use golemdb_pruning::{PruningConfig, SegmentRetention};
 pub use golemdb_storage_mdbx::MdbxOptions;
 pub use metered::{Details, Metered, Receipt};
 pub use open::OpenInfo;
@@ -198,6 +201,26 @@ pub trait Api {
         address: ImmutableDataAddress,
         options: &ImmutableDataReadOptions,
     ) -> Result<ImmutableDataRow>;
+
+    /// Resolve a key to its newest committed segment ordinal in one published
+    /// snapshot, without reading the row. Missing or pruned keys and unknown
+    /// segments return [`ApiError::NotFound`].
+    fn immutable_data_ordinal_of(
+        &self,
+        segment: &str,
+        key: ImmutableDataKey,
+    ) -> Result<ImmutableDataOrdinal>;
+
+    /// Return the half-open range of segment ordinals appended by this commit
+    /// in one published snapshot. An empty commit returns `end..end` at that
+    /// commit, or `0..0` before the first append. Unknown segments return
+    /// [`ApiError::NotFound`], future commits [`ApiError::CommitUnavailable`]
+    /// and pruned commits [`ApiError::Pruned`].
+    fn immutable_data_range_of(
+        &self,
+        segment: &str,
+        commit: CommitId,
+    ) -> Result<Range<ImmutableDataOrdinal>>;
 
     /// Read this commit's rows in append order using one published snapshot.
     /// Existing commits with no rows (including genesis) return an empty vector;

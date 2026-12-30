@@ -1,14 +1,17 @@
 use crate::Metered;
 use crate::open::OpenedStore;
-use std::sync::Arc;
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 use golemdb_branch::{Branches, read_head};
 use golemdb_immutable_data::{
-    ImmutableDataReader, ImmutableDataStorage, ImmutableDataStorageError,
+    ImmutableDataReader, ImmutableDataStorage, ImmutableDataStorageError, StorageResult,
 };
 use golemdb_merkle::{Blake3Hasher, HashProvider, Keccak256Hasher};
 use golemdb_metering::{PricingProvider, PricingSnapshot, PricingState};
-use golemdb_pruning::{Pruner, PruningConfig};
+use golemdb_pruning::PruningConfig;
 use golemdb_query::{FetchAndSort, Queries};
 use golemdb_record::{Records, WritePricing};
 use golemdb_storage::Store;
@@ -105,7 +108,7 @@ impl Database {
     ) -> OpenResult<Self> {
         let genesis = opened.genesis().clone();
         let info = *opened.info();
-        let pruning = opened.pruning();
+        let pruning = opened.pruning().cloned();
         let (store, pricing_provider) = opened.into_parts();
         let immutable_data = genesis
             .immutable_data
@@ -242,6 +245,20 @@ impl Api for Database {
     ) -> Result<ImmutableDataRow> {
         self.inner.immutable_data_get(segment, address, options)
     }
+    fn immutable_data_ordinal_of(
+        &self,
+        segment: &str,
+        key: ImmutableDataKey,
+    ) -> Result<ImmutableDataOrdinal> {
+        self.inner.immutable_data_ordinal_of(segment, key)
+    }
+    fn immutable_data_range_of(
+        &self,
+        segment: &str,
+        commit: CommitId,
+    ) -> Result<Range<ImmutableDataOrdinal>> {
+        self.inner.immutable_data_range_of(segment, commit)
+    }
     fn immutable_data_rows_of(
         &self,
         segment: &str,
@@ -335,6 +352,30 @@ impl<S: Store, H: HashProvider> Inner<S, H> {
     }
     fn immutable_reader(&self) -> Result<&ImmutableDataReader> {
         self.immutable_reader.as_ref().ok_or(ApiError::NotFound)
+    }
+    /// Keep head, segment visibility and immutable metadata in the same snapshot.
+    fn read_immutable<T>(
+        &self,
+        segment: &str,
+        read: impl FnOnce(&ImmutableDataReader, &S::Read<'_>, RangeInclusive<u64>) -> StorageResult<T>,
+    ) -> Result<T> {
+        let reader = self.immutable_reader()?;
+        let tx = self.store.begin_read().map_err(ApiError::internal)?;
+        let visible = self.immutable_visible_commits(reader, &tx, segment)?;
+        read(reader, &tx, visible).map_err(Into::into)
+    }
+    /// Commits of `segment` readable in `tx`: from the later of its floor and
+    /// window start to head.
+    fn immutable_visible_commits(
+        &self,
+        reader: &ImmutableDataReader,
+        tx: &S::Read<'_>,
+        segment: &str,
+    ) -> Result<RangeInclusive<u64>> {
+        let head = read_head(tx)?.get();
+        let cutoff = (self.branches.pruning())
+            .map_or(0, |pruning| pruning.segment_retention(segment).cutoff(head));
+        Ok(reader.floor(tx, segment, head)?.max(cutoff)..=head)
     }
 }
 
@@ -497,13 +538,27 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
         address: ImmutableDataAddress,
         options: &ImmutableDataReadOptions,
     ) -> Result<ImmutableDataRow> {
-        let reader = self.immutable_reader()?;
-        let tx = self.store.begin_read().map_err(ApiError::internal)?;
-        let head = read_head(&tx)?.get();
-        let earliest = Pruner::earliest(&tx, head, self.branches.pruning())?;
-        reader
-            .get(&tx, earliest..=head, segment, address, options)
-            .map_err(Into::into)
+        self.read_immutable(segment, |reader, tx, visible| {
+            reader.get(tx, visible, segment, address, options)
+        })
+    }
+    fn immutable_data_ordinal_of(
+        &self,
+        segment: &str,
+        key: ImmutableDataKey,
+    ) -> Result<ImmutableDataOrdinal> {
+        self.read_immutable(segment, |reader, tx, visible| {
+            reader.ordinal_of(tx, visible, segment, key)
+        })
+    }
+    fn immutable_data_range_of(
+        &self,
+        segment: &str,
+        commit: CommitId,
+    ) -> Result<Range<ImmutableDataOrdinal>> {
+        self.read_immutable(segment, |reader, tx, visible| {
+            reader.range_of(tx, visible, segment, commit.get())
+        })
     }
     fn immutable_data_rows_of(
         &self,
@@ -511,12 +566,8 @@ impl<S: Store, H: HashProvider> Api for Inner<S, H> {
         commit: CommitId,
         options: &ImmutableDataReadOptions,
     ) -> Result<Vec<ImmutableDataRow>> {
-        let reader = self.immutable_reader()?;
-        let tx = self.store.begin_read().map_err(ApiError::internal)?;
-        let head = read_head(&tx)?.get();
-        let earliest = Pruner::earliest(&tx, head, self.branches.pruning())?;
-        reader
-            .rows_of(&tx, earliest..=head, segment, commit.get(), options)
-            .map_err(Into::into)
+        self.read_immutable(segment, |reader, tx, visible| {
+            reader.rows_of(tx, visible, segment, commit.get(), options)
+        })
     }
 }

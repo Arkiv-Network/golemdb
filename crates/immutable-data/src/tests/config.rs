@@ -164,3 +164,45 @@ fn segment_names_have_one_ascii_lowercase_spelling() {
         );
     }
 }
+
+#[test]
+fn decoding_segments_inverts_encoding() {
+    let config = ImmutableDataConfig::new(
+        8,
+        vec![
+            ImmutableDataSegment {
+                name: "z".into(),
+                columns: vec![
+                    ImmutableDataColumn::new("n").with_type(CellType::Uint(Width::W8)),
+                    ImmutableDataColumn::new("b"),
+                ],
+                compression: ImmutableDataCompression::Zstd,
+            },
+            segment("a"),
+        ],
+    );
+    let bytes = config.encode_segments().unwrap();
+    let decoded = ImmutableDataConfig::decode_segments(8, &bytes).unwrap();
+    let mut sorted = config.segments.clone();
+    sorted.reverse();
+    assert_eq!(decoded, ImmutableDataConfig::new(8, sorted));
+    // Truncated, padded, an unknown compression, and an out-of-order list.
+    let mut unknown = bytes.clone();
+    unknown[10] = 9;
+    let swapped = ImmutableDataConfig::new(8, vec![segment("a"), segment("b")])
+        .encode_segments()
+        .unwrap();
+    let (a, b) = swapped[5..].split_at(swapped[5..].len() / 2);
+    let unsorted = [&swapped[..5], b, a].concat();
+    for bytes in [
+        &bytes[..bytes.len() - 1],
+        &[&bytes[..], &[0]].concat(),
+        &unknown,
+        &unsorted,
+    ] {
+        assert!(matches!(
+            ImmutableDataConfig::decode_segments(8, bytes),
+            Err(ImmutableDataConfigError::Malformed)
+        ));
+    }
+}

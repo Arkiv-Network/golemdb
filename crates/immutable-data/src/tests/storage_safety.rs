@@ -6,6 +6,7 @@ fn forward_key_requires_its_matching_reverse_entry() {
     let db = MemoryStore::new();
     let mut tx = db.begin_write().unwrap();
     let key = ImmutableDataKey([3; 32]);
+    metadata::record_commit_range(&mut tx, 0, 1, 0..8).unwrap();
     metadata::bind_key(&mut tx, 0, key, 7).unwrap();
     let reverse = [
         vec![1],
@@ -14,10 +15,49 @@ fn forward_key_requires_its_matching_reverse_entry() {
     ]
     .concat();
     tx.delete(metadata::KEYS, &reverse).unwrap();
+    tx.commit().unwrap();
+    let tx = db.begin_read().unwrap();
     assert!(matches!(
         metadata::ordinal_for_key(&tx, 0, key),
         Err(ImmutableDataStorageError::Corrupt(
             "key binding has no matching reverse entry"
+        ))
+    ));
+    let reader = ImmutableDataStorage::in_memory(config(ImmutableDataCompression::None), [7; 32])
+        .unwrap()
+        .reader();
+    assert!(matches!(
+        reader.ordinal_of(&tx, 0..=1, "events_v1", key),
+        Err(ImmutableDataStorageError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn metadata_lookups_reject_out_of_bounds_bindings_and_malformed_ranges() {
+    let db = MemoryStore::new();
+    let reader = ImmutableDataStorage::in_memory(config(ImmutableDataCompression::None), [7; 32])
+        .unwrap()
+        .reader();
+    let key = ImmutableDataKey([3; 32]);
+    let mut tx = db.begin_write().unwrap();
+    metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
+    metadata::bind_key(&mut tx, 0, key, 1).unwrap();
+    tx.commit().unwrap();
+    assert!(matches!(
+        reader.ordinal_of(&db.begin_read().unwrap(), 0..=1, "events_v1", key),
+        Err(ImmutableDataStorageError::Corrupt(
+            "key exceeds published end"
+        ))
+    ));
+
+    let mut tx = db.begin_write().unwrap();
+    tx.put(metadata::COMMIT_RANGES, &metadata::range_key(0, 1), &[0])
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(matches!(
+        reader.range_of(&db.begin_read().unwrap(), 0..=1, "events_v1", 1),
+        Err(ImmutableDataStorageError::Corrupt(
+            "invalid commit range encoding"
         ))
     ));
 }
@@ -42,7 +82,7 @@ fn recovery_rejects_gaps_even_when_all_physical_rows_exist() {
         metadata::record_commit_range(&mut tx, 0, 2, 2..3).unwrap();
         tx.commit().unwrap();
         assert!(matches!(
-            storage.recover(&db.begin_read().unwrap(), 2, 0),
+            storage.recover(&db.begin_read().unwrap(), 2),
             Err(ImmutableDataStorageError::Corrupt(
                 "noncontiguous published ranges"
             ))
@@ -70,7 +110,7 @@ fn memory_recovery_checks_span_associations_before_truncating() {
     metadata::record_commit_range(&mut tx, 0, 1, 0..1).unwrap();
     // Contiguous range, valid length, but commit 1 names span 0 instead of 4.
     assert!(matches!(
-        storage.recover(&tx, 4, 0),
+        storage.recover(&tx, 4),
         Err(ImmutableDataStorageError::Corrupt(
             "published rows belong to another file span"
         ))
@@ -91,7 +131,7 @@ fn memory_recovery_checks_span_associations_before_truncating() {
     tx.abort();
     let mut tx = db.begin_write().unwrap();
     metadata::record_commit_range(&mut tx, 0, 4, 0..1).unwrap();
-    storage.recover(&tx, 4, 0).unwrap();
+    storage.recover(&tx, 4).unwrap();
     assert_eq!(storage.end_ordinal("events_v1").unwrap(), 1);
 }
 
@@ -147,7 +187,7 @@ fn file_configuration_checks_segment_and_compression_independently() {
                 )
                 .map(|_| ()),
             storage.append("events_v1", 2, &row(43)).map(|_| ()),
-            storage.recover(&tx, 1, 0),
+            storage.recover(&tx, 1),
         ] {
             assert!(
                 matches!(result, Err(ImmutableDataStorageError::Corrupt(actual)) if actual == message),

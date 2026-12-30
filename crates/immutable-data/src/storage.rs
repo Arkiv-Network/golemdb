@@ -112,23 +112,26 @@ impl ImmutableDataStorage {
     /// Restore physical tails to the supplied durable publication snapshot.
     /// The caller must exclude other publishers and supply the current published
     /// commit. Cleanup waits for active readers internally. Missing committed data
-    /// is an error, never repaired away. Files wholly before `floor` are deleted,
-    /// except each segment's newest; pruning must keep each segment's last range
-    /// before the floor, which never decreases. Repeated recovery is safe,
+    /// is an error, never repaired away. Files wholly before a segment's floor
+    /// are deleted, except its newest; pruning must keep each segment's last
+    /// range before its floor, which never decreases. Repeated recovery is safe,
     /// including after interrupted recovery. This method does not inspect or
     /// modify database head or metadata.
-    pub fn recover(
-        &mut self,
-        tx: &impl ReadTransaction,
-        commit: u64,
-        floor: u64,
-    ) -> StorageResult<()> {
+    pub fn recover(&mut self, tx: &impl ReadTransaction, commit: u64) -> StorageResult<()> {
         let span = self.catalogue.config.shard_span;
         let ranges = self
             .catalogue
             .segments
             .iter()
-            .map(|segment| metadata::recovery_ranges(tx, segment.id, commit, span, floor))
+            .map(|segment| {
+                metadata::recovery_ranges(
+                    tx,
+                    segment.id,
+                    commit,
+                    span,
+                    metadata::floor(tx, segment.id, commit)?,
+                )
+            })
             .collect::<StorageResult<Vec<_>>>()?;
         let backend = self
             .backend
@@ -140,16 +143,21 @@ impl ImmutableDataStorage {
         backend.sync()
     }
 
-    /// Delete each segment's files wholly before `floor`, except its newest. Call
-    /// after `floor` is published; the floor must never decrease. Returns how many
+    /// Delete each segment's files wholly before its floor in the published
+    /// snapshot `tx`, whose head is `head`, except its newest. Returns how many
     /// were deleted.
-    pub fn delete_pruned_files(&mut self, floor: u64) -> StorageResult<usize> {
+    pub fn delete_pruned_files(
+        &mut self,
+        tx: &impl ReadTransaction,
+        head: u64,
+    ) -> StorageResult<usize> {
         let backend = self
             .backend
             .get_mut()
             .map_err(|_| Error::Invalid("physical storage lock poisoned"))?;
         let mut deleted = 0;
         for segment in &self.catalogue.segments {
+            let floor = metadata::floor(tx, segment.id, head)?;
             deleted += backend.delete_pruned_files(segment, floor)?;
         }
         Ok(deleted)

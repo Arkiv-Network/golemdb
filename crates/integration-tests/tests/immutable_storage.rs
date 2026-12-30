@@ -286,7 +286,7 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
 }
 
 #[test]
-fn opening_recovers_from_the_history_floor() {
+fn opening_recovers_from_the_segment_floor() {
     let dir = tempfile::tempdir().unwrap();
     let store = MdbxStore::open(dir.path().join("kv")).unwrap();
     let mut files =
@@ -307,8 +307,7 @@ fn opening_recovers_from_the_history_floor() {
     };
     write_head(&mut tx, CommitId::new(4), &empty, &Keccak256Hasher).unwrap();
     // Floor 4 prunes commit 1's span (0..3).
-    tx.put(Table("Superblock"), b"history_floor", &4u64.to_be_bytes())
-        .unwrap();
+    metadata::raise_floor(&mut tx, 0, 4).unwrap();
     tx.commit().unwrap();
     drop(files);
     let files = ImmutableDataStorage::open(config(), [9; 32], dir.path().join("files")).unwrap();

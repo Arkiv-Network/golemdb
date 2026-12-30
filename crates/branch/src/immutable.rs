@@ -18,8 +18,10 @@ pub(crate) struct Segment {
 }
 
 impl ImmutableSegments {
-    pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.0.values().map(|segment| segment.id)
+    pub(crate) fn names_and_ids(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.0
+            .iter()
+            .map(|(name, segment)| (name.as_str(), segment.id))
     }
 
     pub(crate) fn by_id(&self, id: u32) -> &Segment {
