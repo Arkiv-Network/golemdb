@@ -951,12 +951,63 @@ fn recovery_ranges_may_start_above_zero_only_before_the_floor() {
         metadata::recovery_ranges(&tx, 0, 9, 4, 6).unwrap(),
         [(4, 2..3), (8, 3..4)].into()
     );
-    // Spans wholly before the floor are left out, except the newest.
+    // The span containing the head is always kept.
     for floor in [8, 13] {
         assert_eq!(
             metadata::recovery_ranges(&tx, 0, 9, 4, floor).unwrap(),
             [(8, 3..4)].into()
         );
+    }
+}
+
+#[test]
+fn recovery_rebuilds_empty_current_shard_only_when_older_rows_may_be_pruned() {
+    for compression in [
+        ImmutableDataCompression::None,
+        ImmutableDataCompression::Lz4,
+        ImmutableDataCompression::Zstd,
+    ] {
+        let db = MemoryStore::new();
+        let mut tx = db.begin_write().unwrap();
+        metadata::record_commit_range(&mut tx, 0, 3, 0..49).unwrap();
+        metadata::raise_floor(&mut tx, 0, 3).unwrap();
+        tx.commit().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ImmutableDataStorage::open(config(compression), [7; 32], dir.path()).unwrap();
+        let mut storage = open();
+        // The missing [0, 4) shard still overlaps a floor of 3.
+        assert!(matches!(
+            storage.recover(&db.begin_read().unwrap(), 6),
+            Err(ImmutableDataStorageError::Corrupt(
+                "missing shard configuration"
+            ))
+        ));
+        let current = path(dir.path(), 4);
+        assert!(!current.exists());
+        // At floor 4 the same metadata records only the next ordinal. Simulate
+        // interruption both before creating the file and before trimming its tail.
+        let mut tx = db.begin_write().unwrap();
+        metadata::raise_floor(&mut tx, 0, 4).unwrap();
+        tx.commit().unwrap();
+        let tx = db.begin_read().unwrap();
+        storage.recover(&tx, 6).unwrap();
+        assert_eq!(storage.append("events_v1", 7, &row(99)).unwrap(), 49);
+        storage.sync().unwrap();
+        drop(storage);
+        let mut storage = open();
+        storage.recover(&tx, 6).unwrap();
+        // A crash during empty file creation may leave only the offset width.
+        fs::write(current.with_extension("off"), [8]).unwrap();
+        storage.recover(&tx, 6).unwrap();
+        storage.recover(&tx, 6).unwrap();
+        assert!(!path(dir.path(), 0).exists());
+        let jar = NippyJar::<FileHeader>::load(&current).unwrap();
+        assert_eq!(jar.user_header().first_ordinal, 49);
+        assert_eq!(jar.rows(), 0);
+        assert_eq!(storage.end_ordinal("events_v1").unwrap(), 49);
+        assert_eq!(storage.append("events_v1", 7, &row(100)).unwrap(), 49);
+        storage.sync().unwrap();
+        assert_eq!(number(&storage, 49), 100);
     }
 }
 
@@ -968,11 +1019,13 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
     // (floor, kept shard starts, whether metadata was pruned first). Pruning
     // removes the ranges before the last one before the floor: commit 1 for
     // floor 3, commits 1 and 2 for floor 9, commits 1, 2 and 5 for floor 13.
+    // Head 13 has an empty current shard starting at 12. At floor 13 the
+    // range for commit 9 preserves the next ordinal without keeping its file.
     let cases: [(u64, &[u64], bool); 4] = [
-        (3, &[0, 4, 8], true),
-        (9, &[8], false),
-        (9, &[8], true),
-        (13, &[8], true),
+        (3, &[0, 4, 8, 12], true),
+        (9, &[8, 12], false),
+        (9, &[8, 12], true),
+        (13, &[12], true),
     ];
     for (floor, kept, pruned) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -1006,7 +1059,7 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
             ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
                 .unwrap();
         storage.recover(&db.begin_read().unwrap(), head).unwrap();
-        for start in [0, 4, 8] {
+        for start in [0, 4, 8, 12] {
             assert_eq!(
                 path(dir.path(), start).exists(),
                 kept.contains(&start),

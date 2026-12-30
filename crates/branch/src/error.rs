@@ -56,6 +56,12 @@ pub enum BranchError {
     ImmutableData(#[from] golemdb_immutable_data::ImmutableDataStorageError),
     #[error("publication outcome or rollback is unresolved; reopen and recover before continuing")]
     RecoveryRequired,
+    #[error("commit {commit} is published, but immutable data recovery is required: {source}")]
+    RewindRecovery {
+        commit: crate::CommitId,
+        #[source]
+        source: Box<BranchError>,
+    },
     #[error("immutable publication failed ({publication}); recovery also failed ({recovery})")]
     PublicationRecovery {
         publication: Box<BranchError>,

@@ -206,7 +206,8 @@ fn append(
             batch.first_ordinal..batch.end()?,
         )?;
     }
-    if !staged.is_empty() {
+    let rotated = storage.advance_shards(tx, origin.get(), sealed.commit_id.get())?;
+    if rotated || !staged.is_empty() {
         storage.sync()?;
         tracing::info!(
             commit_id = sealed.commit_id.get(),

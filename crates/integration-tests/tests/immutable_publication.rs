@@ -18,6 +18,9 @@ use std::{
 #[path = "immutable_publication/safety.rs"]
 mod safety;
 
+#[path = "immutable_publication/rewind.rs"]
+mod rewind;
+
 // A subprocess can briefly inherit other tests' flock descriptors before exec.
 // Exclude file-owning tests while spawning the crash child in the threaded runner.
 static FILE_TESTS: RwLock<()> = RwLock::new(());
@@ -245,6 +248,7 @@ struct Faults {
     // 4 panic before publication, 5 panic after publication, 6/7 process exit.
     mode: AtomicU8,
     fail_writer: AtomicBool,
+    range_prefix_scans: AtomicUsize,
     key_inserts: AtomicUsize,
     after_key_inserts: AtomicUsize,
     on_keys_written: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -300,6 +304,11 @@ impl<T: ReadTransaction> ReadTransaction for FaultWrite<T> {
         self.inner.get(table, key)
     }
     fn cursor(&self, table: Table, key: &[u8]) -> golemdb_storage::Result<Self::Cursor<'_>> {
+        if table == metadata::COMMIT_RANGES && key.len() == size_of::<u32>() {
+            self.faults
+                .range_prefix_scans
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.cursor(table, key)
     }
 

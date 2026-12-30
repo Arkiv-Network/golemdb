@@ -223,6 +223,7 @@ impl From<BranchError> for ApiError {
             | BranchError::Key(_)
             | BranchError::Value(_)
             | BranchError::RecoveryRequired
+            | BranchError::RewindRecovery { .. }
             | BranchError::PublicationRecovery { .. }) => Self::internal(error),
         }
     }
@@ -282,6 +283,7 @@ impl From<ImmutableDataStorageError> for ApiError {
             | ImmutableDataStorageError::NippyJar(_)
             | ImmutableDataStorageError::Corrupt(_)
             | ImmutableDataStorageError::Invalid(_)
+            | ImmutableDataStorageError::RecoveryRequired
             | ImmutableDataStorageError::AlreadyExists
             | ImmutableDataStorageError::Overflow) => Self::internal(error),
         }
@@ -338,6 +340,7 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 BranchError::Index(e) => Some(e),
                 BranchError::ImmutableData(e) => Some(e),
                 BranchError::Pruning(e) => Some(e),
+                BranchError::RewindRecovery { source, .. } => Some(source.as_ref()),
                 BranchError::InvalidScanState(_)
                 | BranchError::HandleInvalid
                 | BranchError::Conflict
@@ -372,6 +375,7 @@ fn store_full(error: &(dyn Error + 'static)) -> bool {
                 | ImmutableDataStorageError::Configuration(_)
                 | ImmutableDataStorageError::Corrupt(_)
                 | ImmutableDataStorageError::Invalid(_)
+                | ImmutableDataStorageError::RecoveryRequired
                 | ImmutableDataStorageError::AlreadyExists
                 | ImmutableDataStorageError::Pruned
                 | ImmutableDataStorageError::NotFound

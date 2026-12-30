@@ -1,6 +1,7 @@
 use crate::{
     ImmutableDataCompression, ImmutableDataStorageError as Error, StorageResult,
     backend::{PayloadRow, span_start},
+    metadata::SegmentRewind,
     storage::Segment,
 };
 use reth_nippy_jar::{
@@ -362,16 +363,45 @@ impl NippyJarStorage {
         }
     }
 
-    pub(crate) fn append(
+    fn create_shard(
+        &self,
+        segment: &Segment,
+        start: u64,
+        first_ordinal: u64,
+    ) -> StorageResult<ActiveFile> {
+        let header = FileHeader {
+            format: 1,
+            genesis_id: self.files.genesis_id,
+            segment: segment.id,
+            first_commit: start,
+            first_ordinal,
+        };
+        let path = self.files.path(segment, start)?;
+        let jar = NippyJar::new(segment.schema.columns().len(), &path, header);
+        let jar = match segment.compression {
+            ImmutableDataCompression::None => jar,
+            ImmutableDataCompression::Lz4 => jar.with_lz4(),
+            ImmutableDataCompression::Zstd => jar.with_zstd(false, 0),
+        };
+        let mut active = ActiveFile::new(jar)?;
+        // Even a zero-row shard must flush its initial offset and header.
+        active.writer.set_dirty();
+        Ok(active)
+    }
+
+    pub(crate) fn advance(&mut self, segment: &Segment, start: u64, end: u64) -> StorageResult<()> {
+        self.ensure_current(segment, start, Some(end))?;
+        Ok(())
+    }
+
+    /// Appends rotate on the first row. At a span boundary publication also
+    /// advances idle segments, checking the position against the staged ranges.
+    fn ensure_current(
         &mut self,
         segment: &Segment,
-        commit: u64,
-        row: &[&[u8]],
+        start: u64,
+        published_end: Option<u64>,
     ) -> StorageResult<u64> {
-        let start = span_start(commit, self.files.span)?;
-        if row.len() != segment.schema.columns().len() || row.len() > usize::BITS as usize {
-            return Err(Error::Invalid("invalid physical row arity"));
-        }
         // On the steady append path no directory scan, configuration read or
         // writer reopen is necessary. A commit number only selects a file span.
         let (previous, ordinal, existing) = if let Some(active) = self.active.get(&segment.id) {
@@ -392,29 +422,51 @@ impl NippyJarStorage {
         if previous.is_some_and(|p| start < p) {
             return Err(Error::Invalid("cannot append to an older commit span"));
         }
-        ordinal.checked_add(1).ok_or(Error::Overflow)?;
-        if previous != Some(start) {
-            if let Some(active) = self.active.get_mut(&segment.id) {
-                active.sync()?;
+        if let Some(expected) = published_end {
+            if ordinal != expected {
+                return Err(Error::Corrupt("published and physical ordinals disagree"));
             }
-            self.active.remove(&segment.id);
-            let header = FileHeader {
-                format: 1,
-                genesis_id: self.files.genesis_id,
-                segment: segment.id,
-                first_commit: start,
-                first_ordinal: ordinal,
+        } else {
+            ordinal.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        if previous != Some(start) {
+            let empty = if let Some(active) = self.active.get_mut(&segment.id) {
+                active.sync()?;
+                active.writer.rows() == 0
+            } else {
+                existing.is_some_and(|jar| jar.rows() == 0)
             };
-            let jar = NippyJar::new(row.len(), &self.files.path(segment, start)?, header);
-            let jar = match segment.compression {
-                ImmutableDataCompression::None => jar,
-                ImmutableDataCompression::Lz4 => jar.with_lz4(),
-                ImmutableDataCompression::Zstd => jar.with_zstd(false, 0),
-            };
-            self.active.insert(segment.id, ActiveFile::new(jar)?);
+            let mut next = self.create_shard(segment, start, ordinal)?;
+            if published_end.is_some() {
+                // Idle segment. Persist the new file without keeping the
+                // writer's buffers and descriptors until a future append.
+                next.sync()?;
+                self.active.remove(&segment.id);
+            } else {
+                self.active.insert(segment.id, next);
+            }
+            if let Some(old) = previous.filter(|_| empty) {
+                let _cleanup = self.files.lock_cleanup()?;
+                self.files
+                    .remove(segment, old, &["jar", "off", "conf", "tmp"])?;
+            }
         } else if let Some(jar) = existing {
             self.active.insert(segment.id, ActiveFile::new(jar)?);
         }
+        Ok(ordinal)
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        segment: &Segment,
+        commit: u64,
+        row: &[&[u8]],
+    ) -> StorageResult<u64> {
+        let start = span_start(commit, self.files.span)?;
+        if row.len() != segment.schema.columns().len() || row.len() > usize::BITS as usize {
+            return Err(Error::Invalid("invalid physical row arity"));
+        }
+        let ordinal = self.ensure_current(segment, start, None)?;
         let active = self
             .active
             .get_mut(&segment.id)
@@ -455,8 +507,15 @@ impl NippyJarStorage {
         self.active.remove(&segment.id);
         let starts = self.files.starts(segment)?;
         let mut keep = Vec::new();
+        let mut create_empty = None;
         // Validate every required file before removing any unpublished files.
         for (i, (&start, range)) in ranges.iter().enumerate() {
+            if range.is_empty() {
+                // This span has no published rows. It may never have existed
+                // or may still contain rows from before a committed rewind.
+                create_empty = Some((start, range.end));
+                continue;
+            }
             let jar = self.files.configuration(segment, start)?;
             let first = jar.user_header().first_ordinal;
             // Pruning may have swept the oldest kept span's first ranges.
@@ -496,14 +555,26 @@ impl NippyJarStorage {
         // when it contains no published rows. A missing config is possible when
         // the process died during initial file creation.
         for &start in &starts {
-            if !ranges.contains_key(&start)
+            if ranges.get(&start).is_none_or(Range::is_empty)
                 && self
                     .files
                     .path(segment, start)?
                     .with_extension("conf")
                     .exists()
             {
-                self.files.configuration(segment, start)?;
+                let jar = self.files.configuration(segment, start)?;
+                if create_empty == Some((start, jar.user_header().first_ordinal))
+                    && jar.rows() == 0
+                    && jar.data_path().is_file()
+                    && jar.offsets_path().is_file()
+                {
+                    match inspect_file(&jar) {
+                        Ok(FileState::Consistent) => create_empty = None,
+                        // An interrupted empty file has no published rows to lose.
+                        Ok(FileState::UnfinishedTail) | Err(Error::Corrupt(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
             }
         }
         for (jar, rows, offsets_len, data_len) in keep {
@@ -530,16 +601,21 @@ impl NippyJarStorage {
                 }
             }
         }
-        if let Some(&oldest) = ranges.keys().next() {
+        if let Some((&oldest, _)) = ranges.first_key_value().filter(|(_, r)| !r.is_empty()) {
             raise(&mut file_floors, segment.id, oldest);
         }
         for start in starts {
-            let extensions: &[&str] = if ranges.contains_key(&start) {
+            let extensions: &[&str] = if ranges.contains_key(&start)
+                && create_empty.is_none_or(|(current, _)| start != current)
+            {
                 &["tmp"]
             } else {
                 &["jar", "off", "conf", "tmp"]
             };
             self.files.remove(segment, start, extensions)?;
+        }
+        if let Some((start, end)) = create_empty {
+            self.create_shard(segment, start, end)?.sync()?;
         }
         File::open(&self.files.directory)?.sync_all()?;
         Ok(())
@@ -666,13 +742,30 @@ impl NippyJarStorage {
     }
 
     pub(crate) fn truncate(&mut self, segment: &Segment, from: u64) -> StorageResult<()> {
+        self.truncate_tail(segment, from, None)
+    }
+
+    pub(crate) fn rewind(
+        &mut self,
+        segment: &Segment,
+        target: &SegmentRewind,
+    ) -> StorageResult<()> {
+        self.truncate_tail(segment, target.end, Some(target))
+    }
+
+    fn truncate_tail(
+        &mut self,
+        segment: &Segment,
+        from: u64,
+        target: Option<&SegmentRewind>,
+    ) -> StorageResult<()> {
         let files = self.files.clone();
         let _cleanup = files.lock_cleanup()?;
         let limit = self.end_ordinal(segment)?;
         if from > limit {
             return Err(Error::Invalid("truncate exceeds physical end"));
         }
-        if from == limit {
+        if from == limit && target.is_none() {
             return Ok(());
         }
         if let Some(active) = self.active.get_mut(&segment.id) {
@@ -682,28 +775,51 @@ impl NippyJarStorage {
         // physical tail removal, not retention pruning or database rollback.
         let mut remove = Vec::new();
         let mut retain = None;
-        let mut found = from == 0;
+        // A sparse rewind can end in a span with no published rows. Check
+        // its predecessor only if the retention floor still requires it.
+        let empty_target = target.filter(|t| t.last_required != Some(t.current));
+        if let Some(start) = empty_target.and_then(|t| t.last_required) {
+            let jar = self.files.configuration(segment, start)?;
+            inspect_file(&jar)?;
+            if jar.rows() == 0 || end(&jar)? != from {
+                return Err(Error::Corrupt("missing truncate boundary"));
+            }
+        }
         for start in self.files.starts(segment)? {
+            if target.is_some_and(|t| start < t.current) {
+                break;
+            }
             let jar = self.files.configuration(segment, start)?;
             // Permit unfinished tails, but do not heal anything until the whole
             // suffix is validated. Removed files need no recovery; the retained
             // file is healed by ActiveFile::new before pruning its rows.
             inspect_file(&jar)?;
             let first = jar.user_header().first_ordinal;
-            if first >= from {
+            let discard = match target {
+                Some(t) => start > t.current,
+                None => first >= from,
+            };
+            if discard {
+                if first < from {
+                    return Err(Error::Corrupt("later shard overlaps retained rows"));
+                }
                 remove.push(jar);
                 continue;
             }
-            if end(&jar)? < from {
+            let valid_boundary = if empty_target.is_some() {
+                first == from
+            } else {
+                first < from && end(&jar)? >= from
+            };
+            if !valid_boundary {
                 return Err(Error::Corrupt("truncate boundary falls in missing data"));
             }
             let rows = usize::try_from(from - first).map_err(|_| Error::Overflow)?;
             validate_boundary(&jar, rows)?;
             retain = Some((jar, rows));
-            found = true;
             break;
         }
-        if !found {
+        if retain.is_none() && empty_target.is_none() && from != 0 {
             return Err(Error::Corrupt("missing truncate boundary"));
         }
         self.active.remove(&segment.id);
@@ -722,6 +838,8 @@ impl NippyJarStorage {
             active.writer.prune_rows(excess)?;
             active.sync()?;
             self.active.insert(segment.id, active);
+        } else if let Some(target) = empty_target {
+            self.create_shard(segment, target.current, from)?.sync()?;
         }
         File::open(&self.files.directory)?.sync_all()?;
         Ok(())
