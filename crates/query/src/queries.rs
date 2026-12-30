@@ -36,45 +36,16 @@ use crate::{
 pub struct Queries<S, H, O = FetchAndSort> {
     store: S,
     hasher: H,
-    max_query_depth: Option<u32>,
-    max_query_limit: Option<u32>,
-    max_sort_keys: Option<u32>,
     sorting: O,
 }
 
 impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
-    /// `max_query_depth` caps how many `And` / `Or` / `Not` levels a filter
-    /// nests (a leaf adds none): a deeper one fails as
-    /// [`QueryError::LimitExceeded`] at admission. Admission and evaluation recurse once per level, so with
-    /// no cap a deep enough filter overflows the stack, aborting the process.
-    ///
-    /// `max_query_limit` caps how many records a query returns, and so its
-    /// `limit`: a larger limit fails as [`QueryError::LimitExceeded`]. A query
-    /// with no limit that matches more still runs, and returns the first
-    /// `max_query_limit` matches in query order past its `offset`; the others
-    /// are not read. With no cap, any limit holds, and a query with none
-    /// returns every match past its offset.
-    ///
-    /// `max_sort_keys` caps how many keys a query sorts by: more fail as
-    /// [`QueryError::LimitExceeded`] at admission. With no cap, a query
-    /// sorts by any number.
-    ///
     /// `sorting` orders the matches of a query that sorts. Every strategy
     /// returns the same records; they differ in what they read.
-    pub fn new(
-        store: S,
-        hasher: H,
-        max_query_depth: Option<u32>,
-        max_query_limit: Option<u32>,
-        max_sort_keys: Option<u32>,
-        sorting: O,
-    ) -> Self {
+    pub fn new(store: S, hasher: H, sorting: O) -> Self {
         Self {
             store,
             hasher,
-            max_query_depth,
-            max_query_limit,
-            max_sort_keys,
             sorting,
         }
     }
@@ -88,16 +59,18 @@ impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
     /// order after the last or with no sort. The next page's offset is this
     /// one plus the records returned; an offset past the last match gives an
     /// empty page. A `limit` of 0 fails as [`QueryError::InvalidQuery`]; one
-    /// above `max_query_limit`, or more sort keys than `max_sort_keys`, as
-    /// [`QueryError::LimitExceeded`]. The budget is not enforced yet. Use
+    /// above `max_query_limit`, a filter deeper than `max_query_depth`, or
+    /// more sort keys than `max_sort_keys`, as [`QueryError::LimitExceeded`],
+    /// each cap from `limits`. The budget is not enforced yet. Use
     /// [`Self::query_report`] to retain the execution context on failure.
     pub fn query(
         &self,
         commit: Option<CommitId>,
         request: QueryRequest,
+        limits: QueryLimits,
         budget: Budget,
     ) -> Result<QueryPage> {
-        self.query_report(commit, request, budget).result
+        self.query_report(commit, request, limits, budget).result
     }
 
     /// Execute [`Self::query`] while retaining its pricing commit for receipts.
@@ -105,12 +78,13 @@ impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
         &self,
         commit: Option<CommitId>,
         request: QueryRequest,
+        limits: QueryLimits,
         _budget: Budget,
     ) -> Outcome<QueryPage, QueryError> {
         self.read_report(commit, |snapshot, head| {
-            let page_size = page_size(request.limit, self.max_query_limit)?;
-            let plan = Plan::admit(&request.filter, self.max_query_depth)?;
-            let sort = SortPlan::admit(&request.sort, self.max_sort_keys)?;
+            let page_size = page_size(request.limit, limits.max_query_limit)?;
+            let plan = Plan::admit(&request.filter, limits.max_depth())?;
+            let sort = SortPlan::admit(&request.sort, limits.max_sort_keys)?;
             let index = Index::new(&self.hasher);
             let postings = IndexSource::new(&index, snapshot);
             let matches = match_set(&postings, plan)?;
@@ -137,10 +111,18 @@ impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
     }
 
     /// The size of the filter's match set at `commit` (`None` for the head),
-    /// which `max_query_limit` does not cap. The budget is not enforced yet.
-    /// Use [`Self::count_report`] to retain the execution context on failure.
-    pub fn count(&self, commit: Option<CommitId>, filter: Filter, budget: Budget) -> Result<u64> {
-        self.count_report(commit, filter, budget).result
+    /// which `max_query_limit` does not cap. A filter deeper than the
+    /// `max_query_depth` of `limits` fails as [`QueryError::LimitExceeded`].
+    /// The budget is not enforced yet. Use [`Self::count_report`] to retain
+    /// the execution context on failure.
+    pub fn count(
+        &self,
+        commit: Option<CommitId>,
+        filter: Filter,
+        limits: QueryLimits,
+        budget: Budget,
+    ) -> Result<u64> {
+        self.count_report(commit, filter, limits, budget).result
     }
 
     /// Execute [`Self::count`] while retaining its pricing commit for receipts.
@@ -148,10 +130,11 @@ impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
         &self,
         commit: Option<CommitId>,
         filter: Filter,
+        limits: QueryLimits,
         _budget: Budget,
     ) -> Outcome<u64, QueryError> {
         self.read_report(commit, |snapshot, _| {
-            let plan = Plan::admit(&filter, self.max_query_depth)?;
+            let plan = Plan::admit(&filter, limits.max_depth())?;
             let index = Index::new(&self.hasher);
             Ok(match_set(&IndexSource::new(&index, snapshot), plan)?
                 .treemap()
@@ -195,9 +178,63 @@ impl<S: Store, H: HashProvider, O: SortingStrategy> Queries<S, H, O> {
     }
 }
 
+/// Caps on what one query may ask for, each failing as
+/// [`QueryError::LimitExceeded`], naming the cap. `None` sets no cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryLimits {
+    /// How many `And` / `Or` / `Not` levels a filter nests (a leaf adds
+    /// none): a deeper one fails at admission. No cap, or one above
+    /// [`Self::DEPTH_CEILING`], holds as the ceiling.
+    pub max_query_depth: Option<u32>,
+    /// How many records a query returns, and so its `limit`: a larger limit
+    /// fails. A query with no limit that matches more still runs, and returns
+    /// the first `max_query_limit` matches in query order past its `offset`;
+    /// the others are not read. With no cap, any limit holds, and a query
+    /// with none returns every match past its offset.
+    pub max_query_limit: Option<u32>,
+    /// How many keys a query sorts by: more fail at admission.
+    pub max_sort_keys: Option<u32>,
+}
+
+impl QueryLimits {
+    /// The deepest filter any `max_query_depth` admits. Admission and
+    /// evaluation recurse once per level, so a deep enough filter would
+    /// overflow the stack, aborting the process; filters this deep are known
+    /// to fit it.
+    pub const DEPTH_CEILING: u32 = 64;
+
+    /// [`Self::DEPTH_CEILING`] levels, 100 records and 4 sort keys.
+    pub const STANDARD: Self = Self {
+        max_query_depth: Some(Self::DEPTH_CEILING),
+        max_query_limit: Some(100),
+        max_sort_keys: Some(4),
+    };
+
+    /// Caps of `max_query_depth`, `max_query_limit` and `max_sort_keys`, each
+    /// a number or `None` for no cap.
+    pub fn new(
+        max_query_depth: impl Into<Option<u32>>,
+        max_query_limit: impl Into<Option<u32>>,
+        max_sort_keys: impl Into<Option<u32>>,
+    ) -> Self {
+        Self {
+            max_query_depth: max_query_depth.into(),
+            max_query_limit: max_query_limit.into(),
+            max_sort_keys: max_sort_keys.into(),
+        }
+    }
+
+    /// The depth cap admission applies: `max_query_depth`, held to
+    /// [`Self::DEPTH_CEILING`].
+    fn max_depth(self) -> u32 {
+        self.max_query_depth
+            .map_or(Self::DEPTH_CEILING, |depth| depth.min(Self::DEPTH_CEILING))
+    }
+}
+
 /// How many records a page holds at most: the query's `limit`, which must
 /// be at least 1 and at most `max_query_limit`; with no limit,
-/// `max_query_limit`; with neither, every match.
+/// `max_query_limit`, or every match with no cap.
 fn page_size(limit: Option<u64>, max_query_limit: Option<u32>) -> Result<usize> {
     match (limit, max_query_limit) {
         (Some(0), _) => Err(QueryError::InvalidQuery {
@@ -207,7 +244,6 @@ fn page_size(limit: Option<u64>, max_query_limit: Option<u32>) -> Result<usize> 
             limit: "query limit",
             max,
         }),
-        // A limit no `usize` holds takes every match, as no limit does.
         (Some(limit), _) => Ok(usize::try_from(limit).unwrap_or(usize::MAX)),
         (None, Some(max)) => Ok(max as usize),
         (None, None) => Ok(usize::MAX),
@@ -221,11 +257,6 @@ mod tests {
     #[test]
     fn with_no_limit_a_page_holds_up_to_the_page_size() {
         assert_eq!(page_size(None, Some(100)).unwrap(), 100);
-    }
-
-    #[test]
-    fn with_no_limit_and_no_page_size_a_page_holds_every_match() {
-        assert_eq!(page_size(None, None).unwrap(), usize::MAX);
     }
 
     #[test]
@@ -252,14 +283,8 @@ mod tests {
     }
 
     #[test]
-    fn with_no_page_size_any_limit_holds() {
-        assert_eq!(page_size(Some(1_000_000), None).unwrap(), 1_000_000);
-        assert_eq!(page_size(Some(u64::MAX), None).unwrap(), usize::MAX);
-    }
-
-    #[test]
     fn a_limit_of_zero_is_an_invalid_query() {
-        for max_query_limit in [None, Some(0), Some(100)] {
+        for max_query_limit in [Some(0), Some(100), None] {
             assert!(
                 matches!(
                     page_size(Some(0), max_query_limit),
@@ -268,5 +293,11 @@ mod tests {
                 "{max_query_limit:?}"
             );
         }
+    }
+
+    #[test]
+    fn with_no_cap_any_limit_holds() {
+        assert_eq!(page_size(None, None).unwrap(), usize::MAX);
+        assert_eq!(page_size(Some(u64::MAX), None).unwrap(), usize::MAX);
     }
 }

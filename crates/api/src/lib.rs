@@ -81,7 +81,8 @@ pub use golemdb_cells::{
 };
 pub use golemdb_index::TermError;
 pub use golemdb_query::{
-    Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryPage, SortKey, ValuesError,
+    Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryLimits, QueryPage, SortKey,
+    ValuesError,
 };
 pub use golemdb_record::{
     CreateEntry, PatchChange, PatchEntry, ReadTarget, Record, RecordKey, RecordLimits, RecordMeta,
@@ -111,10 +112,11 @@ pub trait Api {
     /// sort keys, ties and an unsorted query in record ID order, projected as
     /// `get` projects. A page skips the operation's offset, then holds the
     /// next matches in that order, up to the operation's limit, or with no
-    /// limit up to the implementation's page size; `total_matched` counts
+    /// limit up to the `max_query_limit` of its query limits, the operation's
+    /// own or else the database's; `total_matched` counts
     /// every match. An offset past the last match gives an empty page. A
-    /// limit of 0 returns InvalidQuery; one above the page size, or more sort
-    /// keys than the implementation's cap, LimitExceeded, naming the cap.
+    /// limit of 0 returns InvalidQuery; one above `max_query_limit`, or more
+    /// sort keys than `max_sort_keys`, LimitExceeded, naming the cap.
     /// Matching and materialization share one snapshot. `commit` names the
     /// commit to read, `None` the head; explicit non-head commits are not yet
     /// supported.
