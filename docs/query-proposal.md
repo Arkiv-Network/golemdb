@@ -106,6 +106,7 @@ A query's filter is an **abstract syntax tree**: `And`, `Or` and `Not` nodes ove
 #[non_exhaustive]
 pub enum Filter {
     Eq     { field: CellName, value: EqValue },          // one indexable value
+    Neq    { field: CellName, value: EqValue },          // one indexable value
     In     { field: CellName, values: InValues },        // one indexable type
     Range  { field: CellName, bounds: Bounds },          // one indexable type
     Prefix { field: CellName, prefix: String },          // str only
@@ -127,8 +128,14 @@ pub enum Filter {
 - **`Prefix` is `str` only.** It matches the strings that start with the prefix, byte by byte in
   UTF-8. A prefix over `bytesN` is left out for now; it can be added as a separate leaf if a
   use case appears.
-- **`Ne`, `!=` and "not in" are `Not(...)`.** Absent and other-typed cells match a `Not`
-  (MongoDB-style, D01 1.5).
+- **`Neq` is SQL's `<>`; `Not` of an `Eq` is MongoDB's `$ne`.** A `Neq` matches only records holding
+  the field in its value's type with another value: absent and other-typed cells do not match it.
+  "Not in", and inequality with absent and other-typed cells included, are `Not(...)`: absent and
+  other-typed cells match a `Not` (MongoDB-style, D01 1.5). A `Neq` is the run of its value's type
+  with its value's term left out: the `Range` scan below the value, then the one above it, their
+  terms' postings added to one set in ascending key order (D01 1.1's option C, offered as a leaf
+  beside `Not` rather than in place of it). Arkiv's `!=` compiles to `Neq`, and `!(a = v)` to
+  `Not(Eq)` (decided 2026-12-18).
 - **`Exists` needs no extra index:** with a type, it is a scan over all terms of one
   `(field, type)` run; with no type, over all terms of the field, every type's run in turn, so it
   matches a cell of any type. As for every leaf, only attribute cells are indexed.
@@ -205,21 +212,30 @@ The written order of the tree is the execution order. Cost and stopping point ar
    `Bounds` or `ExistsType` is built, before any query exists. Bounds that admit no value
    (inverted, or equal with a side excluded) are valid and match nothing.
 2. **Evaluate depth-first, children left to right.**
-3. **`And`:** the running set starts with the first positive child; each further positive child
-   intersects it, each `Not` child subtracts from it. When the running set becomes empty, the
-   remaining children are skipped and not charged.
+3. **`And`:** the running set starts with the first child's match set, whatever the child (a
+   `Not` first is standalone, rule 5); each further positive child intersects it, each further
+   `Not` child subtracts from it. When the running set becomes empty, the
+   remaining children are skipped and not charged. Each further child, and everything under it,
+   reads only the index containers in the **regions** of the running set before it, the blocks of
+   65 536 record IDs it occupies (D01 1.4-B): a container in any other region cannot change the
+   result, so it is neither loaded nor charged. The regions only narrow as the `And` proceeds, and a
+   nested `And` narrows them further for its own further children
+   ([metering D6.2](golemdb-metering.md#d62-query-reads)).
 4. **`Or`:** every child is evaluated in order and unioned; no early exit.
-5. **`Not`** needs a set to subtract from: inside an `And`, after a positive child, the running
-   set. A standalone `Not`, or one inside an `Or`, needs the set of all live records (product
-   decision P08): `NotImplemented` until then, or `InvalidQuery` if P08 says no.
+5. **`Not`** needs a set to subtract from: inside an `And`, after its first child, the running
+   set. A standalone `Not`, anywhere else, subtracts from the set of all live records, the
+   index's `#is_live` term ([design](golemdb-design.md#record-shape-the-is_live-cell)). That set is
+   read first; when it is empty, the `Not`'s child is skipped and not charged.
 6. **Set combination.** Every `And`, `Or` and `Not` is charged for combining its children's sets,
    per bitmap container processed, so the budget also bounds set work that nesting would
    otherwise multiply.
-7. **Leaves.** `Eq`: one term read. `In`: values given in strictly ascending order, in the
-   type's order as for `Range`, which is also term order; one term read each. Admission checks
-   the order in one pass, so its cost is linear in the number of values. `Range`, `Prefix`, `Exists`: step through the run's terms in ascending key order from the
-   lower bound, charging every term stepped; an `Exists` with no type steps through every run of
-   the field, in type tag order.
+7. **Leaves.** `Eq`: one term read. `In`: values in any order; `InValues`
+   sorts them in the type's order as for `Range`, which is also term order, and drops
+   duplicates; one term read per distinct value. `Range`, `Prefix`, `Exists`: step through the
+   run's terms in ascending key order from the lower bound, charging every term stepped; an
+   `Exists` with no type steps through every run of the field, in type tag order. `Neq`: step
+   through the run below its value, then the run above it, as two `Range` scans: every term of
+   the run but the value's, so a `Neq` costs about what an `Exists` of its type does.
 8. **Order.** With `sort`: fetch every matched record's first sort value; then, level by level,
    the next value of the records still tied in a group of ≥ 2 that holds a position of the page
    (design §12); each level in ascending record ID order. Charge `⌈N log₂ N⌉ × S` comparisons
@@ -334,8 +350,6 @@ Gaps against this proposal:
 - The budget is an optional step, neither required nor enforced; it becomes a constructor
   argument. No receipt, no caps.
 - `QueryOp::from_filter` is to be renamed to `QueryOp::filter`.
-- `In` accepts values in any order and deduplicates them; it is to require strictly ascending
-  values.
 - `max_bytes` and `#maxQueryBytes` do not exist yet.
 
 **Steps:**
@@ -343,8 +357,8 @@ Gaps against this proposal:
 | Step | Contents | Status |
 | --- | --- | --- |
 | Tree | `Filter`, `QueryOp`, `CountOp`, admission validation, caps | done except caps and the tree nodes |
-| Boolean | `And`, `Or`, `Not` inside `And`, `In` | `In` done |
-| Scans | `Range`, `Prefix`, `Exists` over a typed run | `Range` done |
+| Boolean | `And`, `Or`, `Not`, `In` | done; standalone `Not` over the `#is_live` term |
+| Scans | `Range`, `Prefix`, `Exists`, `Neq` over a typed run | done |
 | API | `query`, `count`, snapshot selection, record IDs → records, projection | done for the head |
 | Sort | multi-key, typed, absent below every value, record ID tie-break | done (fetch-and-sort); index walk open |
 | Paging | `limit`, `offset`, then the cursor | open |
@@ -352,13 +366,14 @@ Gaps against this proposal:
 | Tests | property tests against a naive reference evaluator | per leaf; tree-level open |
 
 A first cut (MVP): `Eq`, `In`, `Range`, `And`, materialization, `limit` / `offset`, `count`, and
-`NotImplemented` for the rest. Still missing from it: `And`, `limit` and `offset`. Standalone `Not` waits for P08, the cursor for D11.
+`NotImplemented` for the rest. Still missing from it: `And`, `limit` and `offset`. The cursor waits for D11.
 
 ## Decisions needed
 
 1. **The tree replaces the ordered DNF** assumed by the API spec and D01 (which recommends "flat
    DNF only"), for the reasons in [Why a tree](#why-a-tree).
-2. **Standalone `Not`:** wait for P08, or decide now.
+2. **Standalone `Not`:** implemented over the `#is_live` term, and kept: P08 decided 2026-12-18.
+   Arkiv's `!=` is `Neq`, so only `!` needs it.
 3. **The cap values,** and the code ceilings ([Caps](#caps)).
 4. **The cursor contract** (D11), before paging by cursor.
 

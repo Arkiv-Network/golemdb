@@ -22,7 +22,7 @@ and adapters.
 | `merkle` | Generic compressed hexary Patricia tries, branch codecs, traversal, immutable branch mutation, and hash providers. |
 | `storage` | Transactional ordered KV traits, cursors, shared scans, and `MemoryStore`. |
 | `storage-mdbx` | `MdbxStore`, native transactions and cursors, durability, and physical capacity settings. |
-| `integration-tests` | Contracts spanning crates, backend persistence, fault injection, and integration benchmarks. |
+| `integration-tests` | Contracts spanning crates, backend persistence, and fault injection. |
 
 `Database` delegates to an internal implementation parameterized by `S: Store`
 and `H: HashProvider`. Record and branch operations share the same branch manager.
@@ -513,9 +513,10 @@ range bounds within its span, not exact per-commit provenance.
 
 Physical truncate removes files/rows from a supplied global ordinal onward and
 reuses those ordinals; it never changes metadata. Physical reads do not enforce
-committed visibility. `recover(tx, commit)` restores physical tails to the supplied
-durable commit ranges without accessing head or changing metadata. It rejects
-missing committed data, trims unpublished tails and removes unpublished files.
+committed visibility. `recover(tx, commit, floor)` restores physical tails to the
+supplied durable commit ranges without accessing head or changing metadata. It
+rejects missing committed data, trims unpublished tails and removes unpublished
+files. Rows of commits before `floor` may be pruned; see the immutable-data README.
 Recovery trims/syncs offsets before data, then adjusts the native configuration;
 it is repeatable after interruption. NippyJar atomically replaces configuration
 after syncing data/offsets, so recovery needs no additional journal.
@@ -535,9 +536,9 @@ removes only the branch's pending suffix. Both work before/after seal, leave sea
 roots unchanged, and do not affect cell checkpoints, rollback or branch version.
 Each batch’s `first_ordinal` is resolved lazily using `metadata::end_ordinal_at` from the
 latest published range at/before origin in the same snapshot as the head check.
-Key uniqueness covers committed bindings and that branch's own batch; competing
-branches may reserve the same key/ordinal. Discard/stale invalidation release rows
-and keys. Errors leave staging unchanged. No files or KV metadata are written.
+A key already bound, published or staged, is rebound to the newest row at commit;
+competing branches may reserve the same ordinal. Discard/stale invalidation release
+rows. Errors leave staging unchanged. No files or KV metadata are written.
 
 The constructor owns the supplied storage and recovers under a store writer
 before use.
@@ -553,8 +554,8 @@ separate coordinator layer. Without immutable storage, commits rely on the store
 own writer serialization.
 The API owns an independent `ImmutableDataReader` and a shared store handle;
 branches own only the immutable writer. The reader's projected `get` and `rows_of`
-take one caller-owned published snapshot and the
-commit number from that snapshot, enforcing key/range/ordinal visibility without
+take one caller-owned published snapshot, the commit number from that snapshot
+and the earliest readable commit, enforcing key/range/ordinal visibility without
 locking or flushing the writer. Ordinal/key reads route through commit-range
 metadata, seeking before shard boundaries to skip older populated shards and
 empty spans. Only the selected shard's
@@ -576,7 +577,9 @@ keys and absent rows map to public domain errors; corrupt payloads remain intern
 through `OpenConfig::with_immutable_data_directory`. `open_memory` uses memory.
 `from_store` requires an explicit directory when segments are declared. Paths are
 local settings outside genesis identity. `None` disables immutable storage. Close all database clones before reopening the immutable directory.
-Retention/pruning, key expiry and digests remain deferred.
+With pruning on, publication prunes ranges and key bindings before the history
+floor, then deletes pruned files. Recovery also deletes pruned files. Reads of
+deleted files return `Pruned`. Digests remain deferred.
 
 ### History, proofs, and storage evolution
 
@@ -631,7 +634,7 @@ Rust edition is 2024; `rust-toolchain.toml` selects Rust 1.97 with rustfmt and C
 MDBX's pinned bindings are `libmdbx = 0.6.6` and `mdbx-sys = 13.11.0`; native builds
 require a C compiler and libclang. Unit tests live in the file they test, in an inline
 `#[cfg(test)] mod tests`; some crates keep older ones under `src/tests`. Cross-component tests
-and benchmarks live in `crates/integration-tests`.
+live in `crates/integration-tests`, whole-database benchmarks in `crates/bench`.
 
 ```sh
 cargo build --workspace --all-targets --all-features

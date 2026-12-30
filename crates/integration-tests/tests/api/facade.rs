@@ -19,6 +19,7 @@ fn config(hash_function: HashAlgorithm) -> OpenConfig {
             max_cells: 100,
             max_indexed_cells: 100,
         },
+        0,
         None,
         golemdb_api::PricingConfig::zero(),
     ))
@@ -54,11 +55,8 @@ fn get(api: &dyn Api, target: ReadTarget) -> Record {
 fn allocator(api: &dyn Api, target: ReadTarget) -> u64 {
     api.get(
         target,
-        RecordOp::get(
-            RecordKey(system::ALLOC.key),
-            golemdb_api::Budget::Limited(u64::MAX),
-        )
-        .only(["#nextRecordID"]),
+        RecordOp::get(RecordKey::ALLOC, golemdb_api::Budget::Limited(u64::MAX))
+            .only(["#nextRecordID"]),
     )
     .into_result()
     .unwrap()
@@ -98,8 +96,9 @@ fn crud_pending_reads_projections_and_recreation() {
         }
         let pending = get(api.as_ref(), ReadTarget::Branch(branch));
         assert_eq!(pending.key, KEY);
-        assert_eq!(pending.cells.len(), 4);
+        assert_eq!(pending.cells.len(), 5);
         assert_eq!(pending.cells[b"#key".as_slice()].as_bytes32(), Some(KEY.0));
+        assert_eq!(pending.cells[b"#is_live".as_slice()], CellValue::live());
         assert!(pending.cells[b"price".as_slice()].is_indexable());
         let selected = api
             .get(
@@ -134,7 +133,7 @@ fn crud_pending_reads_projections_and_recreation() {
             .get(
                 ReadTarget::Branch(branch),
                 RecordOp::get(
-                    RecordKey(system::RECORD_KEYS.key),
+                    RecordKey::RECORD_KEYS,
                     golemdb_api::Budget::Limited(u64::MAX),
                 )
                 .only([KEY.0]),
@@ -177,9 +176,12 @@ fn crud_pending_reads_projections_and_recreation() {
         assert_eq!(db.info().commit_id, golemdb_branch::CommitId::new(0)); // opening metadata is not a live head
         assert_eq!(db.head().unwrap(), golemdb_branch::CommitId::new(1));
         assert!(matches!(
-            api.get(ReadTarget::Commit(golemdb_branch::CommitId::new(0)), RecordOp::get(KEY, golemdb_api::Budget::Limited(u64::MAX))).into_result(),
-            Err(ApiError::CommitUnavailable {
-                requested, head }) if requested.get() == 0 && head.get() == 1
+            api.get(
+                ReadTarget::Commit(golemdb_branch::CommitId::new(0)),
+                RecordOp::get(KEY, golemdb_api::Budget::Limited(u64::MAX))
+            )
+            .into_result(),
+            Err(ApiError::NotFound)
         ));
         assert!(matches!(api.commit(other), Err(ApiError::Conflict)));
 
@@ -260,7 +262,7 @@ fn checkpoints_rollback_seal_and_discard_share_state_across_clones() {
         assert_eq!(db.head().unwrap(), golemdb_branch::CommitId::new(0));
         assert!(clone.branch_info(branch).unwrap().sealed);
         assert_eq!(get(&db, ReadTarget::Branch(branch)), before);
-        let roots_key = RecordKey(system::ROOTS.key);
+        let roots_key = RecordKey::ROOTS;
         let roots = db
             .get(
                 ReadTarget::Branch(branch),
@@ -516,7 +518,8 @@ fn empty_records_keep_identity_through_patch_rollback_commit_and_delete() {
         .unwrap();
         let empty = get(&db, ReadTarget::Branch(branch));
         assert_eq!(empty.key, KEY);
-        assert_eq!(empty.cells.len(), 2);
+        // #is_live, #key and #meta.
+        assert_eq!(empty.cells.len(), 3);
         assert_eq!(empty.cells[b"#key".as_slice()].as_bytes32(), Some(KEY.0));
         assert_eq!(allocator(&db, ReadTarget::Branch(branch)), 65);
         assert!(matches!(
@@ -545,6 +548,9 @@ fn empty_records_keep_identity_through_patch_rollback_commit_and_delete() {
             .into_result(),
             Err(ApiError::NotFound)
         ));
+        // The empty record's index holds only the live set.
+        let created = db.seal(branch).unwrap();
+        assert_ne!(created.index_root, db.info().index_root);
         db.commit(branch).unwrap();
         assert_eq!(get(&db, ReadTarget::Head), empty);
 
@@ -592,7 +598,8 @@ fn empty_records_keep_identity_through_patch_rollback_commit_and_delete() {
         .into_result()
         .unwrap();
         let seal = db.seal(branch).unwrap();
-        assert_eq!(seal.index_root, db.info().index_root); // Removing the last attribute empties the index.
+        // Removing the last attribute leaves the index as it was with the empty record.
+        assert_eq!(seal.index_root, created.index_root);
         assert_eq!(get(&db, ReadTarget::Branch(branch)), empty);
         db.commit(branch).unwrap();
         assert_eq!(get(&db, ReadTarget::Head), empty);
@@ -679,7 +686,7 @@ fn mdbx_reopens_empty_records_created_directly_or_by_removing_all_cells() {
                 )
                 .into_result()
                 .unwrap();
-            assert_eq!(record.cells.len(), 2);
+            assert_eq!(record.cells.len(), 3);
             assert_eq!(record.cells[b"#key".as_slice()].as_bytes32(), Some(key.0));
         }
         assert_eq!(allocator(&db, ReadTarget::Head), 66);

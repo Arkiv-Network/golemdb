@@ -20,6 +20,7 @@ impl<T> Metered<T> {
             Receipt {
                 cost: 0,
                 priced_at,
+                evaluated_at: None,
                 details: Details::default(),
                 ledger: Ledger::default(),
             },
@@ -48,6 +49,9 @@ pub struct Receipt {
     /// Charged read work, or write planning and approved mutations.
     pub cost: u64,
     pub priced_at: Option<CommitId>,
+    /// Selected data commit (the base commit for a branch), including on admission failure.
+    /// None for writes and reads that could not select a valid target.
+    pub evaluated_at: Option<CommitId>,
     pub details: Details,
     /// Counts per pricing weight, including charged work on failed calls.
     pub ledger: Ledger,
@@ -91,6 +95,7 @@ impl<T, E: Into<ApiError>> From<golemdb_record::Outcome<T, E>> for Metered<T> {
             receipt: Receipt {
                 cost: outcome.accounting.cost,
                 priced_at: outcome.priced_at,
+                evaluated_at: outcome.evaluated_at,
                 details: outcome.effects.into(),
                 ledger: outcome.accounting.ledger,
             },

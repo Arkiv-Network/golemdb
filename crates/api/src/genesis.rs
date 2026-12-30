@@ -9,16 +9,11 @@ use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction};
 
 use crate::{Genesis, OpenConfig, OpenError, OpenInfo, OpenMode, OpenResult};
 
-const SUPERBLOCK: Table = Table("Superblock");
-const FORMAT: u32 = 2;
-const ROARING: u16 = 1;
+/// Storage format this build reads and writes.
+pub const FORMAT: u32 = 2;
 
-fn hash_id(algorithm: HashAlgorithm) -> u16 {
-    match algorithm {
-        HashAlgorithm::Keccak256 => 1,
-        HashAlgorithm::Blake3 => 2,
-    }
-}
+const SUPERBLOCK: Table = Table("Superblock");
+const ROARING: u16 = 1;
 
 fn initial_cells(config: &Genesis) -> OpenResult<BTreeMap<CellKey, CellValue>> {
     let mut cells = BTreeMap::new();
@@ -43,6 +38,10 @@ fn initial_cells(config: &Genesis) -> OpenResult<BTreeMap<CellKey, CellValue>> {
             CellValue::from_u32(value),
         );
     }
+    cells.insert(
+        CellKey::new(system::PARAMS.id, reserved::MIN_RETENTION),
+        CellValue::from_u64(config.min_retention),
+    );
     for (name, value) in [
         (reserved::MAX_RECORD_CELLS, config.record_limits.max_cells),
         (
@@ -103,7 +102,7 @@ fn identity(
 ) -> Hash {
     let mut bytes = b"golemdb/genesis/v1\0".to_vec();
     bytes.extend_from_slice(&FORMAT.to_be_bytes());
-    bytes.extend_from_slice(&hash_id(config.hash_function).to_be_bytes());
+    bytes.extend_from_slice(&config.hash_function.id().to_be_bytes());
     bytes.extend_from_slice(&ROARING.to_be_bytes());
     bytes.extend_from_slice(&(cells.len() as u32).to_be_bytes());
     for (key, value) in cells {
@@ -140,10 +139,11 @@ pub(crate) fn prepare(
         tx.put(
             SUPERBLOCK,
             b"hash_fn",
-            &hash_id(config.genesis.hash_function).to_be_bytes(),
+            &config.genesis.hash_function.id().to_be_bytes(),
         )?;
         tx.put(SUPERBLOCK, b"roaring", &ROARING.to_be_bytes())?;
         tx.put(SUPERBLOCK, b"genesis_id", &genesis_id)?;
+        golemdb_pruning::Pruner::initialize(tx)?;
         let commit_id = CommitId::GENESIS;
         let update = Cells::new(hasher).apply(
             tx,
@@ -153,6 +153,8 @@ pub(crate) fn prepare(
                 .into_iter()
                 .map(|(key, value)| CellChange::Put { key, value }),
         )?;
+        // Commit zero is the baseline. Genesis cells have no absent pre-images;
+        // their first later change records their original value during seal.
         // Every genesis cell is a field, so IndexRoot is the canonical empty root.
         // #roots cannot contain its own roots and has no history entries at commit 0.
         let roots = Roots {
@@ -168,18 +170,17 @@ pub(crate) fn prepare(
         return Err(OpenError::UnsupportedFormat(format));
     }
     let hash = u16::from_be_bytes(metadata(tx, b"hash_fn")?);
-    if !matches!(hash, 1 | 2) {
-        return Err(OpenError::UnsupportedHash(hash));
-    }
+    let hash = HashAlgorithm::from_id(hash).ok_or(OpenError::UnsupportedHash(hash))?;
     let roaring = u16::from_be_bytes(metadata(tx, b"roaring")?);
     if roaring != ROARING {
         return Err(OpenError::UnsupportedRoaring(roaring));
     }
     let stored_id: Hash = metadata(tx, b"genesis_id")?;
-    if hash != hash_id(config.genesis.hash_function) || stored_id != genesis_id {
+    if hash != config.genesis.hash_function || stored_id != genesis_id {
         return Err(OpenError::GenesisMismatch);
     }
     let head = read_head_state(tx)?;
+    golemdb_pruning::Pruner::validate(tx, head.commit_id.get(), config.genesis.min_retention)?;
     validate_state(tx, &head, cells, hasher)?;
     if config.mode == OpenMode::CreateNew {
         return Err(OpenError::AlreadyInitialized);

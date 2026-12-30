@@ -21,6 +21,7 @@
 //!         max_cell_name_len: 32, max_str_len: 64, max_bytes_len: 128,
 //! },
 //!     golemdb_api::RecordLimits { max_cells: 100, max_indexed_cells: 100 },
+//!     0,
 //!     None,
 //!     golemdb_api::PricingConfig::zero(),
 //! ));
@@ -43,6 +44,7 @@ mod database;
 mod error;
 mod genesis;
 mod metered;
+mod metering_admin;
 mod open;
 mod open_error;
 mod pricing;
@@ -50,9 +52,12 @@ mod query_op;
 mod record_op;
 mod types;
 
+use std::ops::Range;
+
 pub use config::{Genesis, OpenConfig, OpenMode};
 pub use database::Database;
 pub use error::{ApiError, Result};
+pub use genesis::FORMAT;
 pub use golemdb_cells::CellLimits;
 pub use golemdb_immutable_data::{
     FromImmutableDataValue, ImmutableDataAddress, ImmutableDataColumn, ImmutableDataCompression,
@@ -62,21 +67,22 @@ pub use golemdb_immutable_data::{
 };
 pub use golemdb_merkle::HashAlgorithm;
 pub use golemdb_metering::{Budget, HostMeteringSchema, Ledger, PricingConfig, WeightName};
-pub use golemdb_pruning::PruningConfig;
+pub use golemdb_pruning::{PruningConfig, SegmentRetention};
 pub use golemdb_storage_mdbx::MdbxOptions;
 pub use metered::{Details, Metered, Receipt};
 pub use open::OpenInfo;
 pub use open_error::{OpenError, OpenResult};
-pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelWeights};
+pub use pricing::{MeteringModelInfo, MeteringModelMetadata, ModelInstallation, ModelWeights};
 pub use query_op::{CountOp, QueryOp};
 pub use record_op::{RecordOp, op};
 pub use types::SealInfo;
 
 pub use golemdb_branch::{BranchId, BranchInfo, CommitId};
 pub use golemdb_cells::{
-    CellKind, CellName, CellNameRef, CellType, CellValue, FloatWidth, NotNan32, NotNan64, Width,
-    marker,
+    CellKind, CellLimitError, CellName, CellNameError, CellNameRef, CellType, CellValue,
+    CellValueParseError, FloatWidth, NotNan32, NotNan64, Width, marker,
 };
+pub use golemdb_index::TermError;
 pub use golemdb_query::{
     Bounds, Direction, EqValue, ExistsType, Filter, InValues, QueryPage, SortKey, ValuesError,
 };
@@ -93,7 +99,8 @@ pub trait Api {
 
     /// Read pending or committed state. Head selection and materialization share
     /// one snapshot. Missing projected cells are omitted; an empty projection
-    /// still verifies existence. Explicit non-head commits are not yet supported.
+    /// still verifies existence. Commit targets read supported historical data at
+    /// current prices; future targets and targets outside retained history fail.
     fn get(&self, target: ReadTarget, operation: RecordOp<op::Get>) -> Metered<Record>;
 
     /// Atomically edit one record. Removing every user cell preserves its identity.
@@ -121,7 +128,7 @@ pub trait Api {
     fn count(&self, commit_id: Option<CommitId>, operation: CountOp) -> Metered<u64>;
 
     /// Unmetered committed pricing inspection. None selects head; explicit
-    /// non-head commits return CommitUnavailable until historical reads exist.
+    /// non-head commits return CommitUnavailable; pricing inspection is head-only.
     fn metering_model(&self, commit_id: Option<CommitId>) -> Result<MeteringModelInfo>;
 
     /// Weights (including host.*) at the selected commit. None selects its active
@@ -131,6 +138,15 @@ pub trait Api {
         commit_id: Option<CommitId>,
         version: Option<u64>,
     ) -> Result<ModelWeights>;
+
+    /// Stage an unmetered weight patch for the active model. The trusted host
+    /// controls access. Uses ordinary branch rollback/commit/history; calls on
+    /// the branch keep committed prices until its changes are published.
+    fn set_weight(&self, branch: BranchId, version: u64, name: &str, value: u64) -> Result<()>;
+
+    /// Reserved for future model upgrades. Always returns NotImplemented without
+    /// validating the request, changing branch state or affecting cached prices.
+    fn install_model(&self, branch: BranchId, model: ModelInstallation) -> Result<()>;
 
     // Branch lifecycle. IDs are valid only for their issuing engine.
     fn head(&self) -> Result<CommitId>;
@@ -156,8 +172,8 @@ pub trait Api {
     fn immutable_data_schema(&self, segment: &str) -> Result<ImmutableDataSchema>;
 
     /// Stage a complete typed row before or after seal, returning a provisional
-    /// segment ordinal. An optional key must be unique within committed bindings
-    /// and this branch's staged rows. Rows and keys become visible together at commit.
+    /// segment ordinal. An optional key already bound is rebound to the new row:
+    /// the newest row wins. Rows and keys become visible together at commit.
     fn immutable_data_append(
         &self,
         branch: BranchId,
@@ -167,7 +183,7 @@ pub trait Api {
     ) -> Result<ImmutableDataOrdinal>;
 
     /// Remove this branch's staged suffix beginning at `from_ordinal`, releasing
-    /// its keys and ordinals. Cannot truncate committed rows. Works after seal and
+    /// its ordinals. Cannot truncate committed rows. Works after seal and
     /// remains independent of live-state checkpoints and rollback.
     fn immutable_data_truncate(
         &self,
@@ -178,6 +194,7 @@ pub trait Api {
 
     /// Read a committed row by ordinal or key using one current published snapshot.
     /// Projections preserve caller order and reject empty, duplicate or unknown columns.
+    /// A pruned row returns Pruned by ordinal and NotFound by key.
     fn immutable_data_get(
         &self,
         segment: &str,
@@ -185,9 +202,30 @@ pub trait Api {
         options: &ImmutableDataReadOptions,
     ) -> Result<ImmutableDataRow>;
 
+    /// Resolve a key to its newest committed segment ordinal in one published
+    /// snapshot, without reading the row. Missing or pruned keys and unknown
+    /// segments return [`ApiError::NotFound`].
+    fn immutable_data_ordinal_of(
+        &self,
+        segment: &str,
+        key: ImmutableDataKey,
+    ) -> Result<ImmutableDataOrdinal>;
+
+    /// Return the half-open range of segment ordinals appended by this commit
+    /// in one published snapshot. An empty commit returns `end..end` at that
+    /// commit, or `0..0` before the first append. Unknown segments return
+    /// [`ApiError::NotFound`], future commits [`ApiError::CommitUnavailable`]
+    /// and pruned commits [`ApiError::Pruned`].
+    fn immutable_data_range_of(
+        &self,
+        segment: &str,
+        commit: CommitId,
+    ) -> Result<Range<ImmutableDataOrdinal>>;
+
     /// Read this commit's rows in append order using one published snapshot.
     /// Existing commits with no rows (including genesis) return an empty vector;
-    /// future commits return CommitUnavailable. Projection follows the get rules.
+    /// future commits return CommitUnavailable and pruned commits Pruned.
+    /// Projection follows the get rules.
     fn immutable_data_rows_of(
         &self,
         segment: &str,

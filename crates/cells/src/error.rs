@@ -4,6 +4,7 @@ use core::fmt;
 
 use crate::types::CellType;
 
+/// Why bytes are not a valid cell value, or a value cannot take a kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellValueParseError {
     /// No metadata byte.
@@ -64,6 +65,8 @@ impl core::error::Error for CellValueParseError {}
 /// the caller's write transaction; previously applied changes are not undone.
 #[derive(Debug, thiserror::Error)]
 pub enum CellError {
+    #[error(transparent)]
+    History(#[from] golemdb_history::HistoryError),
     #[error(transparent)]
     Storage(#[from] golemdb_storage::StorageError),
     #[error(transparent)]

@@ -1,13 +1,171 @@
-use std::iter::{FusedIterator, Peekable};
-
+use golemdb_history::{HistoryError, ReadOperation, ValueSource};
 use golemdb_merkle::{HashProvider, RootRef};
-use golemdb_storage::{Entry, ReadCursor, ReadTransaction, Scan, scan, scan_prefix};
+use golemdb_storage::{ReadCursor, ReadTransaction};
 
 use super::Index;
 use crate::{
-    Bitmap, BitmapContainer, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Result, TermRange, key,
-    tables,
+    Bitmap, BitmapContainer, ContainerScan, INDEX_TRIE_PATH_BYTES, IndexKey, IndexTerm, Regions,
+    Result, TermRange, TermScan, TermsWithin, confined, tables,
 };
+
+/// Committed container reads from one caller-owned snapshot, without a hash
+/// provider. These flat reads validate codecs but do not authenticate a root.
+/// Historical scans discover both live and deleted containers and resolve them
+/// independently before assembling each term's postings.
+pub struct IndexReader<'tx, R: ReadTransaction> {
+    tx: &'tx R,
+    target: Option<u64>,
+}
+
+impl<'tx, R: ReadTransaction> IndexReader<'tx, R> {
+    pub fn new(tx: &'tx R) -> Self {
+        Self { tx, target: None }
+    }
+
+    /// Read state after `commit`. The caller must validate target/head and
+    /// retention coverage using this same snapshot before using the reader.
+    pub fn at(tx: &'tx R, commit: u64) -> Self {
+        Self {
+            tx,
+            target: Some(commit),
+        }
+    }
+
+    pub fn container(&self, key: &IndexKey) -> Result<Option<BitmapContainer>> {
+        self.with_encoded_container(key, |bytes| {
+            bytes
+                .map(|bytes| BitmapContainer::decode(key.container_id, bytes))
+                .transpose()
+                .map_err(Into::into)
+        })?
+    }
+
+    /// Inspect selected borrowed bytes without work callbacks. See
+    /// [`Self::with_encoded_container_with_callbacks`] for upfront work authorization.
+    pub fn with_encoded_container<T>(
+        &self,
+        key: &IndexKey,
+        inspect: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> Result<T> {
+        self.with_encoded_container_with_callbacks(
+            key,
+            &mut (),
+            |_, _| Ok(()),
+            |_, bytes| Ok(inspect(bytes)),
+        )
+    }
+
+    /// Inspect borrowed bytes before domain parsing/copying. `before` authorizes
+    /// each lookup and commit-set package; a callback returning `Ok(())` permits
+    /// internal reads without charging. Empty pre-images mean absence; missing
+    /// selected changesets fail and empty live rows remain visible to validation.
+    pub fn with_encoded_container_with_callbacks<C, T, E>(
+        &self,
+        key: &IndexKey,
+        context: &mut C,
+        mut before: impl FnMut(&mut C, ReadOperation) -> std::result::Result<(), E>,
+        inspect: impl FnOnce(&mut C, Option<&[u8]>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<crate::IndexError> + From<HistoryError>,
+    {
+        let encoded = key.encode();
+        let key = encoded.as_slice();
+        let Some(target) = self.target else {
+            before(context, ReadOperation::Lookup(tables::INDEX))?;
+            return self
+                .tx
+                .with_value(tables::INDEX, key, |raw| inspect(context, raw))
+                .map_err(crate::IndexError::from)?;
+        };
+        tables::HISTORY.with_resolved_with_callbacks(
+            self.tx,
+            key,
+            target,
+            &mut (context, &mut before),
+            |(context, before), work| before(context, work),
+            |(context, before), source| match source {
+                ValueSource::Preimage(bytes) => inspect(context, bytes),
+                ValueSource::Live => {
+                    before(context, ReadOperation::Lookup(tables::INDEX))?;
+                    self.tx
+                        .with_value(tables::INDEX, key, |raw| inspect(context, raw))
+                        .map_err(crate::IndexError::from)?
+                }
+            },
+        )
+    }
+
+    /// Present containers of exactly one term, in `hi48` order. Also discovers
+    /// containers deleted since the target. No rows are fetched at construction.
+    pub fn containers_for_term(&self, term: &IndexTerm) -> Result<ContainerScan<'tx, R>> {
+        ContainerScan::for_term(self.tx, self.target, term)
+    }
+
+    /// Present containers in a term range, ordered by `(term, hi48)`.
+    /// Use the stream's work hooks before decoding or assembling large postings.
+    pub fn containers_for_range(&self, range: TermRange) -> Result<ContainerScan<'tx, R>> {
+        ContainerScan::for_range(self.tx, self.target, range)
+    }
+
+    /// A term exists if at least one container is present at the selected target.
+    /// Stops after the first present container, validating its canonical payload.
+    pub fn term_exists(&self, term: &IndexTerm) -> Result<bool> {
+        Ok(self
+            .containers_for_term(term)?
+            .next()
+            .transpose()?
+            .is_some())
+    }
+
+    /// Assemble an exact term's postings. Absent terms return `None`.
+    pub fn bitmap(&self, term: &IndexTerm) -> Result<Option<Bitmap>> {
+        Ok(TermScan::new(self.containers_for_term(term)?)
+            .next()
+            .transpose()?
+            .map(|(_, bitmap)| bitmap))
+    }
+
+    /// Assemble an exact term's postings; empty when the term is absent.
+    pub fn postings(&self, term: &IndexTerm) -> Result<Bitmap> {
+        Ok(self.bitmap(term)?.unwrap_or_default())
+    }
+
+    /// Each present term in the range with its bitmap, in term order.
+    pub fn terms(&self, range: TermRange) -> Result<TermScan<'tx, R>> {
+        Ok(TermScan::new(self.containers_for_range(range)?))
+    }
+
+    /// [`Self::postings`] confined to `regions`: the term's containers in
+    /// them, and no other is resolved or decoded. Equal to
+    /// `postings(term).within(regions)`. A leapfrog over the term's keys
+    /// from its first wanted region: a key of a region not wanted is passed
+    /// over, and the read then seeks to the next wanted region. So it seeks
+    /// at most once per wanted region and passes over at most one key per
+    /// wanted region, however many containers the term has. At a historical
+    /// target the keys are the live and history tables' merged, and a table
+    /// whose next key already lies past a seek is not sought.
+    pub fn postings_within(&self, term: &IndexTerm, regions: &Regions) -> Result<Bitmap> {
+        confined::postings_within(self.tx, self.target, term, regions)
+    }
+
+    /// [`Self::terms`] with each term's postings confined to `regions`:
+    /// every term in `range` with postings in them, in order, with those
+    /// postings; a term with none there is not yielded. Equal to `terms`
+    /// with each bitmap `within(regions)` and the empty ones left out. One
+    /// walk carries its position across the range, and each term is read
+    /// as [`Self::postings_within`] reads it, but on from the key that
+    /// ended the term before it, which, wanted or not, never makes the scan
+    /// seek. Past a term's last wanted region, the scan steps on, and seeks
+    /// past the term only once it passes over another of the term's keys.
+    pub fn terms_within<'r>(
+        &self,
+        range: TermRange,
+        regions: &'r Regions,
+    ) -> Result<TermsWithin<'tx, 'r, R>> {
+        TermsWithin::new(self.tx, self.target, range, regions)
+    }
+}
 
 /// Whether `term` has postings: one seek to its first container row, decoding
 /// only its key without copying the container, and without traversing the
@@ -35,80 +193,44 @@ impl<H: HashProvider> Index<'_, H> {
     /// Materialize a term's postings from its container rows; absent terms
     /// return None, never an empty bitmap.
     pub fn bitmap(&self, tx: &impl ReadTransaction, term: &IndexTerm) -> Result<Option<Bitmap>> {
-        // No other term starts with this one, so the scan holds only its rows.
-        let mut rows = TermScan::new(scan_prefix(tx, tables::INDEX, term.as_bytes().to_vec())?);
-        Ok(rows.next().transpose()?.map(|(_, bitmap)| bitmap))
+        IndexReader::new(tx).bitmap(term)
     }
 
     /// Materialize the postings of a term; empty when the term is absent.
     pub fn postings(&self, tx: &impl ReadTransaction, term: &IndexTerm) -> Result<Bitmap> {
-        Ok(self.bitmap(tx, term)?.unwrap_or_default())
+        IndexReader::new(tx).postings(term)
     }
 
     /// Ordered scan of the terms in `range`: each term with its postings, in
     /// one pass over the container rows.
-    pub fn terms<'a, T: ReadTransaction>(
-        &'a self,
-        tx: &'a T,
+    pub fn terms<'tx, R: ReadTransaction>(
+        &self,
+        tx: &'tx R,
         range: TermRange,
-    ) -> Result<TermScan<T::Cursor<'a>>> {
-        let (lower, upper) = key::bounds(range.bounds());
-        Ok(TermScan::new(scan(tx, tables::INDEX, lower, upper)?))
-    }
-}
-
-/// Lazy typed term scan over the container rows: one cursor walks the range,
-/// and each term's adjacent rows are grouped into its postings. Any storage
-/// or decoding error ends iteration.
-pub struct TermScan<C: ReadCursor> {
-    rows: Peekable<Scan<C>>,
-    done: bool,
-}
-
-impl<C: ReadCursor> TermScan<C> {
-    fn new(rows: Scan<C>) -> Self {
-        Self {
-            rows: rows.peekable(),
-            done: false,
-        }
+    ) -> Result<TermScan<'tx, R>> {
+        IndexReader::new(tx).terms(range)
     }
 
-    fn step(&mut self) -> Result<Option<(IndexTerm, Bitmap)>> {
-        let Some(row) = self.rows.next() else {
-            return Ok(None);
-        };
-        let (key, value) = row?;
-        let IndexKey { term, container_id } = IndexKey::decode(&key)?;
-        let mut containers = vec![BitmapContainer::decode(container_id, &value)?];
-        // The term ends unambiguously, so its rows are those it prefixes.
-        // An error may hide one of the term's rows, so it fails the term.
-        let same_term = |row: &golemdb_storage::Result<Entry>| {
-            row.as_ref()
-                .map_or(true, |(next, _)| next.starts_with(term.as_bytes()))
-        };
-        while let Some(row) = self.rows.next_if(same_term) {
-            let (next, value) = row?;
-            let container_id = key::container_id(&next[term.as_bytes().len()..])?;
-            containers.push(BitmapContainer::decode(container_id, &value)?);
-        }
-        Ok(Some((term, Bitmap::from_containers(containers)?)))
+    /// [`IndexReader::postings_within`] at the head.
+    pub fn postings_within(
+        &self,
+        tx: &impl ReadTransaction,
+        term: &IndexTerm,
+        regions: &Regions,
+    ) -> Result<Bitmap> {
+        IndexReader::new(tx).postings_within(term, regions)
+    }
+
+    /// [`IndexReader::terms_within`] at the head.
+    pub fn terms_within<'t, 'r, T: ReadTransaction>(
+        &self,
+        tx: &'t T,
+        range: TermRange,
+        regions: &'r Regions,
+    ) -> Result<TermsWithin<'t, 'r, T>> {
+        IndexReader::new(tx).terms_within(range, regions)
     }
 }
-
-impl<C: ReadCursor> Iterator for TermScan<C> {
-    type Item = Result<(IndexTerm, Bitmap)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let item = self.step().transpose();
-        self.done = !matches!(item, Some(Ok(_)));
-        item
-    }
-}
-
-impl<C: ReadCursor> FusedIterator for TermScan<C> {}
 
 #[cfg(test)]
 mod tests {

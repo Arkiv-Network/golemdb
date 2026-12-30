@@ -23,6 +23,14 @@ pub struct MeteringModelMetadata {
     pub host_code_version: u64,
 }
 
+/// Future model installation request. `Api::install_model` currently returns
+/// `NotImplemented`; no model cells are staged or activated by that call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInstallation {
+    pub metadata: MeteringModelMetadata,
+    pub weights: BTreeMap<String, u64>,
+}
+
 impl From<ModelMetadata> for MeteringModelMetadata {
     fn from(model: ModelMetadata) -> Self {
         Self {

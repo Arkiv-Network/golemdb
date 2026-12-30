@@ -48,7 +48,15 @@ fn committed_get_does_not_list_directory() {
                         "directory listing unavailable",
                     )))
                 },
-                || reader.get(&tx, 20, "events", address, &ImmutableDataReadOptions::all()),
+                || {
+                    reader.get(
+                        &tx,
+                        0..=20,
+                        "events",
+                        address,
+                        &ImmutableDataReadOptions::all(),
+                    )
+                },
             )
             .unwrap();
             assert_eq!(row.get::<Vec<u8>>("body").unwrap(), b"published");
@@ -102,6 +110,42 @@ fn reopened_file_tail_recovery_waits_for_live_mmaps() {
         wait_cleanup.recv_timeout(TIMEOUT).unwrap();
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn deleting_pruned_files_waits_for_live_mmaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = Segment {
+        id: 0,
+        schema: ImmutableDataSchema::new("events", vec![ImmutableDataColumn::new("body")]).unwrap(),
+        compression: ImmutableDataCompression::None,
+    };
+    let mut writer = NippyJarStorage::open(dir.path(), [7; 32], 4).unwrap();
+    writer.append(&segment, 1, &[b"pruned"]).unwrap();
+    writer.append(&segment, 5, &[b"kept"]).unwrap();
+    writer.sync().unwrap();
+    let files = writer.reader();
+    let reading = files.cleanup.read().unwrap();
+    let jar = files.configuration(&segment, 0).unwrap();
+    let mapped = jar.open_data_reader().unwrap();
+    let (contended, wait_contention) = mpsc::channel();
+    let (finished, wait_deletion) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        signal_contention(contended, || {
+            writer.delete_pruned_files(&segment, 8).unwrap();
+            finished.send(()).unwrap();
+        });
+    });
+    // Deletion reached the exclusive lock and found our live mapping guard.
+    wait_contention.recv_timeout(TIMEOUT).unwrap();
+    assert!(jar.data_path().exists());
+    let end = usize::try_from(mapped.offset(1).unwrap()).unwrap();
+    assert_eq!(mapped.data(0..end), b"pruned");
+    drop(mapped);
+    drop(reading);
+    wait_deletion.recv_timeout(TIMEOUT).unwrap();
+    worker.join().unwrap();
+    assert!(!jar.data_path().exists());
 }
 
 #[test]

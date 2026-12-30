@@ -24,14 +24,30 @@ pub fn model_cells(
         CellValue::from_bytes(&model),
     )];
     for (name, weight) in weights {
-        let mut key = version.to_vec();
-        key.extend_from_slice(name.as_bytes());
-        cells.push((
-            CellKey::new(system::MODEL_WEIGHT.id, CellNameRef::raw(&key)),
-            CellValue::from_u64(*weight),
-        ));
+        cells.push(weight_cell(metadata.version, name, *weight));
     }
     cells
+}
+
+pub(crate) fn weight_cell(version: u64, name: &str, weight: u64) -> (CellKey, CellValue) {
+    let mut key = version.to_be_bytes().to_vec();
+    key.extend_from_slice(name.as_bytes());
+    (
+        CellKey::new(system::MODEL_WEIGHT.id, CellNameRef::raw(&key)),
+        CellValue::from_u64(weight),
+    )
+}
+
+pub(crate) fn weight_name(key: &CellKey) -> Result<(u64, &str), ModelError> {
+    let bytes = key.name().as_bytes();
+    if bytes.len() <= 8 {
+        return Err(ModelError::CorruptState("weight key has no version/name"));
+    }
+    let version = decode_u64(&bytes[..8])?;
+    let name = std::str::from_utf8(&bytes[8..])
+        .map_err(|_| ModelError::CorruptState("weight name is not UTF-8"))?;
+    validate_weight_name(name).map_err(|_| ModelError::CorruptState("invalid weight name"))?;
+    Ok((version, name))
 }
 
 pub(crate) fn read_models<R: ReadTransaction>(
@@ -76,18 +92,10 @@ pub(crate) fn read_weights<R: ReadTransaction>(
         if key.name() == reserved::KEY {
             continue;
         }
-        let key = key.name();
-        let bytes = key.as_bytes();
-        if bytes.len() <= 8 {
-            return Err(ModelError::CorruptState("weight key has no version/name"));
-        }
-        let version = decode_u64(&bytes[..8])?;
+        let (version, name) = weight_name(&key)?;
         if !models.contains_key(&version) {
             return Err(ModelError::CorruptState("weight has no model"));
         }
-        let name = std::str::from_utf8(&bytes[8..])
-            .map_err(|_| ModelError::CorruptState("weight name is not UTF-8"))?;
-        validate_weight_name(name).map_err(|_| ModelError::CorruptState("invalid weight name"))?;
         let weight = value
             .as_u64()
             .filter(|_| !value.is_indexable())

@@ -200,11 +200,22 @@ fn field_filtering_names_and_unsupported_types() {
         "erc20:balance",
         "created-at",
         "snake_case",
+        "#is_live",
     ] {
         assert!(IndexTerm::from_cell(name, cell).unwrap().is_some());
     }
     for name in [
-        "", "$", "$$a", "a$b", "0name", "#key", "@admin", "a\0b", "a b", "é",
+        "",
+        "$",
+        "$$a",
+        "a$b",
+        "0name",
+        "#key",
+        "@admin",
+        "#is_live.x",
+        "a\0b",
+        "a b",
+        "é",
     ] {
         assert!(matches!(
             IndexTerm::from_cell(name, cell),
@@ -241,8 +252,9 @@ fn strict_term_decoding() {
 #[derive(Default)]
 struct Recorder(RefCell<Vec<Vec<u8>>>);
 impl HashProvider for Recorder {
-    fn hash_parts(&self, parts: &[&[u8]]) -> Hash {
-        self.0.borrow_mut().push(parts.concat());
+    fn hash_iter<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> Hash {
+        let preimage = parts.into_iter().flatten().copied().collect();
+        self.0.borrow_mut().push(preimage);
         [self.0.borrow().len() as u8; HASH_BYTES]
     }
 }

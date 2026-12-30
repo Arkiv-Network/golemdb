@@ -1,11 +1,12 @@
 //! Uncommitted-to-the-root metadata. Callers own publication and must abort their
 //! transaction on mutation errors. These helpers never inspect the database head.
 use crate::{ImmutableDataKey, ImmutableDataStorageError as Error, StorageResult};
-use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction};
-use std::ops::Range;
+use golemdb_storage::{ReadCursor, ReadTransaction, Table, WriteTransaction, scan};
+use std::ops::{Bound, Range};
 
 pub const KEYS: Table = Table("ImmutableDataKeys");
 pub const COMMIT_RANGES: Table = Table("ImmutableDataCommitRanges");
+pub const FLOORS: Table = Table("ImmutableDataFloors");
 
 const SEGMENT_ID_LEN: usize = size_of::<u32>();
 /// Commit range keys encode segment:u32_be || commit:u64_be (4 + 8 bytes).
@@ -23,10 +24,41 @@ fn reverse(segment: u32, ordinal: u64) -> Vec<u8> {
     bytes.extend(ordinal.to_be_bytes());
     bytes
 }
-fn range_key(segment: u32, commit: u64) -> Vec<u8> {
+pub(crate) fn range_key(segment: u32, commit: u64) -> Vec<u8> {
     let mut bytes = segment.to_be_bytes().to_vec();
     bytes.extend(commit.to_be_bytes());
     bytes
+}
+
+/// A segment's floor in a snapshot whose head is `head`: rows of commits before
+/// it may be pruned. 0 until raised; it never decreases or exceeds the head.
+pub fn floor(tx: &impl ReadTransaction, segment: u32, head: u64) -> StorageResult<u64> {
+    let floor = stored_floor(tx, segment)?;
+    if floor > head {
+        return Err(Error::Corrupt("segment floor exceeds published head"));
+    }
+    Ok(floor)
+}
+
+fn stored_floor(tx: &impl ReadTransaction, segment: u32) -> StorageResult<u64> {
+    let Some(bytes) = tx.get(FLOORS, &segment.to_be_bytes())? else {
+        return Ok(0);
+    };
+    Ok(u64::from_be_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| Error::Corrupt("invalid segment floor"))?,
+    ))
+}
+
+/// Raise a segment's floor to `to`, never lowering it; `to` must not exceed the
+/// head being published. Returns the floor.
+pub fn raise_floor(tx: &mut impl WriteTransaction, segment: u32, to: u64) -> StorageResult<u64> {
+    let current = stored_floor(tx, segment)?;
+    if to > current {
+        tx.put(FLOORS, &segment.to_be_bytes(), &to.to_be_bytes())?;
+    }
+    Ok(current.max(to))
 }
 
 /// Validate both directions of an existing key binding.
@@ -56,30 +88,82 @@ pub fn key_for_ordinal(
     let Some(bytes) = tx.get(KEYS, &reverse(segment, ordinal))? else {
         return Ok(None);
     };
-    let key = ImmutableDataKey(
-        bytes
-            .try_into()
-            .map_err(|_| Error::Corrupt("invalid reverse binding"))?,
-    );
+    let key = ImmutableDataKey::try_from(bytes.as_slice())
+        .map_err(|_| Error::Corrupt("invalid reverse binding"))?;
     if ordinal_for_key(tx, segment, key)? != Some(ordinal) {
         return Err(Error::Corrupt("reverse binding has no matching key"));
     }
     Ok(Some(key))
 }
+
+/// Bind `key` to `ordinal`, moving it off any row it was bound to: the last
+/// binding wins, and commit binds in increasing order, so the newest row wins.
+/// The ordinal itself must not be bound yet.
 pub fn bind_key(
     tx: &mut impl WriteTransaction,
     segment: u32,
     key: ImmutableDataKey,
     ordinal: u64,
 ) -> StorageResult<()> {
-    if tx.get(KEYS, &forward(segment, key))?.is_some()
-        || tx.get(KEYS, &reverse(segment, ordinal))?.is_some()
-    {
+    if tx.get(KEYS, &reverse(segment, ordinal))?.is_some() {
         return Err(Error::AlreadyExists);
     }
-    tx.insert(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
+    if let Some(bound) = ordinal_for_key(tx, segment, key)? {
+        tx.delete(KEYS, &reverse(segment, bound))?;
+    }
+    tx.put(KEYS, &forward(segment, key), &ordinal.to_be_bytes())?;
     tx.insert(KEYS, &reverse(segment, ordinal), &key.0)?;
     Ok(())
+}
+
+/// Delete a segment's key bindings below the first ordinal kept by `floor`
+/// and its ranges before the last range before `floor`, oldest first, at most
+/// `max_rows` rows, ranges first with at most half. The last range stays, as
+/// recovery and reads start from it.
+/// Returns the number of rows deleted.
+pub fn prune(
+    tx: &mut impl WriteTransaction,
+    segment: u32,
+    floor: u64,
+    max_rows: usize,
+) -> StorageResult<usize> {
+    let Some(before) = floor.checked_sub(1) else {
+        return Ok(0);
+    };
+    let Some((last, kept)) = last_range_at(tx, segment, before)? else {
+        return Ok(0);
+    };
+    let ranges = scan(
+        tx,
+        COMMIT_RANGES,
+        Bound::Included(range_key(segment, 0)),
+        Bound::Excluded(range_key(segment, last)),
+    )?
+    .take(max_rows / 2)
+    .map(|row| row.map(|(key, _)| key))
+    .collect::<golemdb_storage::Result<Vec<_>>>()?;
+    let bindings = scan(
+        tx,
+        KEYS,
+        Bound::Included(reverse(segment, 0)),
+        Bound::Excluded(reverse(segment, kept.end)),
+    )?
+    .take((max_rows - ranges.len()) / 2)
+    .map(|row| {
+        let (reverse_key, key) = row?;
+        let key = ImmutableDataKey::try_from(key.as_slice())
+            .map_err(|_| Error::Corrupt("invalid reverse binding"))?;
+        Ok((forward(segment, key), reverse_key))
+    })
+    .collect::<StorageResult<Vec<_>>>()?;
+    for (forward_key, reverse_key) in &bindings {
+        tx.delete(KEYS, forward_key)?;
+        tx.delete(KEYS, reverse_key)?;
+    }
+    for key in &ranges {
+        tx.delete(COMMIT_RANGES, key)?;
+    }
+    Ok(2 * bindings.len() + ranges.len())
 }
 
 /// Insert one nonempty range; empty batches should not call this helper. File
@@ -116,7 +200,9 @@ pub fn commit_range(
 /// Exclusive end from the latest recorded range at or before `commit`, or zero
 /// if this segment has no such range. The caller supplies a published snapshot
 /// and verifies commit visibility. No files or database head are consulted.
-/// Retention must preserve this allocation boundary; pruning is not implemented.
+/// Pruning keeps each segment's last range before its floor, so this boundary
+/// survives for commits from just before the floor on; readers and recovery
+/// depend on it. Older ranges may be pruned.
 pub fn end_ordinal_at(tx: &impl ReadTransaction, segment: u32, commit: u64) -> StorageResult<u64> {
     Ok(last_range_at(tx, segment, commit)?.map_or(0, |(_, range)| range.end))
 }
@@ -164,8 +250,9 @@ pub(crate) fn shard_start_for_ordinal(
             Some(before) => last_range_at(tx, segment, before)?,
             None => None,
         };
-        // Ordinals are contiguous across shards. Retention must preserve this
-        // boundary (or its equivalent) before older metadata can be pruned.
+        // Ordinals are contiguous across shards. If pruning swept the previous
+        // shard's ranges this falls back to 0; only refused ordinals lie below
+        // the first kept one.
         let first_ordinal = previous_last_batch
             .as_ref()
             .map_or(0, |(_, range)| range.end);
@@ -195,18 +282,20 @@ fn decode_range(bytes: &[u8]) -> StorageResult<Range<u64>> {
     Ok(start..end)
 }
 
-/// Temporary recovery inventory, grouped by file span. Reject gaps and future
-/// metadata rather than guessing a truncation boundary. Retention is not enabled.
+/// Recovery inventory, grouped by file span. Reject gaps and future metadata
+/// rather than guessing a truncation boundary. A first range before `floor` may
+/// start above ordinal 0; spans wholly before it are left out, except the newest.
 pub(crate) fn recovery_ranges(
     tx: &impl ReadTransaction,
     segment: u32,
     commit: u64,
     span: u64,
+    floor: u64,
 ) -> StorageResult<std::collections::BTreeMap<u64, Range<u64>>> {
     let prefix = segment.to_be_bytes();
     let mut cursor = tx.cursor(COMMIT_RANGES, &prefix)?;
     let mut ranges = std::collections::BTreeMap::<u64, Range<u64>>::new();
-    let mut end = 0;
+    let mut end = None;
     while let Some((key, value)) = cursor.next()? {
         if !key.starts_with(&prefix) {
             break;
@@ -223,16 +312,22 @@ pub(crate) fn recovery_ranges(
             return Err(Error::Corrupt("commit range exceeds published head"));
         }
         let range = decode_range(&value)?;
-        if range.start != end {
+        let contiguous = match end {
+            Some(end) => range.start == end,
+            None => range.start == 0 || id < floor,
+        };
+        if !contiguous {
             return Err(Error::Corrupt("noncontiguous published ranges"));
         }
-        end = range.end;
+        end = Some(range.end);
         let start = crate::backend::span_start(id, span)?;
         ranges
             .entry(start)
             .and_modify(|r| r.end = range.end)
             .or_insert(range);
     }
+    let newest = ranges.keys().next_back().copied();
+    ranges.retain(|&start, _| Some(start) == newest || start + span > floor);
     Ok(ranges)
 }
 

@@ -126,7 +126,7 @@ fn file_failures(store: impl Store + Clone + 'static, path: &Path, during_sync: 
     store
         .faults
         .after_key_inserts
-        .store(if during_sync { 4 } else { 2 }, Ordering::SeqCst);
+        .store(if during_sync { 2 } else { 1 }, Ordering::SeqCst);
     *store.faults.on_keys_written.lock().unwrap() =
         Some(Box::new(move || fs::create_dir(create).unwrap()));
     store.faults.before_write.lock().unwrap().extend([

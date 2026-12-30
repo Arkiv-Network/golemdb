@@ -8,8 +8,8 @@ use std::{
 
 use golemdb_cells::{CellNameRef, CellType, CellValue, Width};
 use golemdb_index::{
-    BitmapContainer, ContainerId, INDEX_TRIE_PATH_BYTES, Index, IndexError, IndexKey, IndexTerm,
-    PostingChange, TermRange, tables,
+    Bitmap, BitmapContainer, ContainerId, INDEX_TRIE_PATH_BYTES, Index, IndexError, IndexKey,
+    IndexTerm, PostingChange, Regions, TermRange, tables,
 };
 use golemdb_merkle::{HASH_BYTES, HashProvider, Keccak256Hasher, LeafRef, RootRef, Trie};
 use golemdb_storage::{MemoryStore, ReadTransaction, Store, WriteTransaction, scan_prefix};
@@ -457,6 +457,107 @@ fn run_scans_stay_in_their_run_and_load_each_bitmap() {
 }
 
 #[test]
+fn confined_reads_hold_the_containers_of_the_given_regions() {
+    let (_dir, db) = fixture::db();
+    let index = Index::new(&HASH);
+    // Three terms of `tag`, each in regions 0 to 7 and in one far region,
+    // and one of `tagz`, whose terms sort past all of `tag`'s: a range over
+    // `tag` ends at one of its rows.
+    let ids = |value: u8| {
+        (0..8)
+            .map(move |region| record_id(region, u16::from(value) + 1))
+            .chain([record_id(1 << 30, 7)])
+    };
+    let neighbour = IndexTerm::new("tagz", CellType::Str, b"a").unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let changes = (0..3)
+        .flat_map(|value| ids(value).map(move |id| add(&term(value), id)))
+        .chain(ids(0).map(|id| add(&neighbour, id)));
+    index.apply(&mut tx, 0, RootRef::Empty, changes).unwrap();
+    tx.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    let regions_of = |regions: &[u64]| {
+        let containers = regions
+            .iter()
+            .map(|&region| BitmapContainer::from_values(ContainerId::new(region).unwrap(), [0]));
+        Regions::of(&Bitmap::from_containers(containers).unwrap())
+    };
+    for wanted in [
+        &[3][..],
+        &[0, 1, 2],
+        &[1, 4, 7, 1 << 30],
+        &[8, 9, 1 << 31],
+        &[],
+    ] {
+        let regions = regions_of(wanted);
+        for value in 0..4 {
+            assert_eq!(
+                index
+                    .postings_within(&read, &term(value), &regions)
+                    .unwrap(),
+                index
+                    .postings(&read, &term(value))
+                    .unwrap()
+                    .within(&regions),
+                "{wanted:?}, {value}"
+            );
+        }
+        // Every term in the range with containers in the regions is yielded
+        // with them, and none past it. Each term holds all of regions 0 to 7
+        // and the far one, so either every term has some or none has.
+        let held = wanted.iter().any(|&region| region < 8 || region == 1 << 30);
+        for (range, terms) in [
+            (
+                Some(TermRange::all()),
+                vec![term(0), term(1), term(2), neighbour.clone()],
+            ),
+            (
+                TermRange::of_name(CellNameRef::raw(b"tag"), None).ok(),
+                vec![term(0), term(1), term(2)],
+            ),
+            (
+                tag_range(Bound::Included(1), Bound::Unbounded),
+                vec![term(1), term(2)],
+            ),
+            (
+                tag_range(Bound::Unbounded, Bound::Excluded(2)),
+                vec![term(0), term(1)],
+            ),
+            (
+                tag_range(Bound::Excluded(0), Bound::Included(1)),
+                vec![term(1)],
+            ),
+            (
+                TermRange::with_prefix(CellNameRef::raw(b"tag"), "c").ok(),
+                vec![term(2)],
+            ),
+        ] {
+            let range = range.expect("the bounds admit a term");
+            let confined = index
+                .terms_within(&read, range.clone(), &regions)
+                .unwrap()
+                .collect::<golemdb_index::Result<Vec<_>>>()
+                .unwrap();
+            let full = index
+                .terms(&read, range.clone())
+                .unwrap()
+                .map(|entry| entry.map(|(term, bitmap)| (term, bitmap.within(&regions))))
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .map_or(true, |(_, bitmap)| !bitmap.treemap().is_empty())
+                })
+                .collect::<golemdb_index::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(confined, full, "{wanted:?}, {range:?}");
+            let yielded: Vec<_> = confined.into_iter().map(|(term, _)| term).collect();
+            let expected = if held { terms } else { Vec::new() };
+            assert_eq!(yielded, expected, "{wanted:?}, {range:?}");
+        }
+    }
+}
+
+#[test]
 fn prefix_scans_hold_the_strings_that_start_with_the_prefix() {
     let (_dir, db) = fixture::db();
     let index = Index::new(&HASH);
@@ -631,6 +732,9 @@ fn writes_check_the_containers_they_touch_and_no_others() {
     // (container rewritten, its new value, record ID the write adds, detected)
     for (hi, value, id, detected) in [
         (0, Some(&other), 2, true),
+        // Adding an already-present offset is a no-op, but its corrupt origin
+        // still has to be checked against the root before returning no changes.
+        (0, Some(&other), 7, true),
         (0, None, 2, true),
         (2, Some(&other), record_id(2, 1), true),
         (1, Some(&other), 2, false),

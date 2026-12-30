@@ -14,6 +14,7 @@ use core::borrow::Borrow;
 use core::fmt;
 use std::collections::BTreeSet;
 
+/// Why bytes are not a valid cell name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellNameError {
     Empty,
@@ -175,6 +176,9 @@ pub mod reserved {
     pub const KEY: CellNameRef<'static> = CellNameRef(b"#key");
     /// A user record's four u64 counters, encoded as a bytes32 field.
     pub const META: CellNameRef<'static> = CellNameRef(b"#meta");
+    /// A user record's liveness marker: the bool attribute
+    /// [`CellValueRef::LIVE`](crate::CellValueRef::LIVE).
+    pub const IS_LIVE: CellNameRef<'static> = CellNameRef(b"#is_live");
     /// Maximum number of user cells per record (u64).
     pub const MAX_RECORD_CELLS: CellNameRef<'static> = CellNameRef(b"#maxRecordCells");
     /// Maximum number of indexed user cells per record (u64).
@@ -188,6 +192,8 @@ pub mod reserved {
     pub const MAX_BYTES_LEN: CellNameRef<'static> = CellNameRef(b"#maxBytesLen");
     /// Chain parameter: the cap [`CellNameRef::parse_user`] is given.
     pub const MAX_CELL_NAME_LEN: CellNameRef<'static> = CellNameRef(b"#maxCellNameLen");
+    /// Host consensus minimum retention window in commits.
+    pub const MIN_RETENTION: CellNameRef<'static> = CellNameRef(b"#minRetention");
     /// Global immutable-data shard span, in commits (u64).
     pub const SHARD_SPAN: CellNameRef<'static> = CellNameRef(b"#shardSpan");
     /// Canonical immutable segment declarations (bytes).
@@ -197,13 +203,18 @@ pub mod reserved {
     pub const ALL: &[CellNameRef<'static>] = &[
         KEY,
         META,
+        IS_LIVE,
         MAX_RECORD_CELLS,
         MAX_RECORD_INDEXED_CELLS,
         NEXT_RECORD_ID,
         MAX_STR_LEN,
         MAX_BYTES_LEN,
         MAX_CELL_NAME_LEN,
+        MIN_RETENTION,
         SHARD_SPAN,
         IMMUTABLE_DATA_SEGMENTS,
     ];
+
+    /// The engine names that are indexed. Every other engine cell is a field.
+    pub const INDEXED: &[CellNameRef<'static>] = &[IS_LIVE];
 }

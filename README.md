@@ -34,7 +34,7 @@ The unpublished integration-test package is a workspace member only.
   atomic memory/MDBX opening from typed or YAML genesis
   ([scope and usage](crates/api/README.md))
 - `crates/integration-tests` (package `golemdb-integration-tests`) — backend and
-  cross-layer integration tests, plus the index backend and write benchmarks
+  cross-layer integration tests
 
 ## Documentation
 
@@ -88,7 +88,7 @@ cargo test -p golemdb-branch --lib                  # branch unit tests, no MDBX
 cargo nextest run -p golemdb-integration-tests      # all integration suites
 cargo nextest run -p golemdb-integration-tests --test branch
 cargo test --workspace --doc                      # API examples
-cargo bench -p golemdb-integration-tests --bench index --no-run
+cargo bench -p golemdb-bench --bench index --no-run
 ```
 
 The workspace-wide test command includes both unit and integration tests. Keep

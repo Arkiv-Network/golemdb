@@ -4,13 +4,14 @@ use golemdb_metering::{Accounting, MeteringFailure};
 
 use crate::{RecordError, Result};
 
-/// Execution context captured by the owning layer, before admission. The API
+/// Execution context captured by the owning layer. The API
 /// maps this to its public receipt without opening another snapshot.
 #[derive(Debug)]
 #[must_use]
 pub struct Outcome<T, E> {
     pub result: std::result::Result<T, E>,
     pub priced_at: Option<CommitId>,
+    pub evaluated_at: Option<CommitId>,
     pub effects: Effects,
     pub accounting: Accounting,
 }
@@ -29,9 +30,15 @@ impl<T, E> Outcome<T, E> {
         Self {
             result,
             priced_at,
+            evaluated_at: None,
             effects,
             accounting: Accounting::default(),
         }
+    }
+
+    pub fn with_evaluated_at(mut self, target: CommitId) -> Self {
+        self.evaluated_at = Some(target);
+        self
     }
 
     /// Charges survive failure even though applied effects do not.

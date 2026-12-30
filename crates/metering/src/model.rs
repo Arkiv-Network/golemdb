@@ -70,6 +70,8 @@ pub struct ModelMetadata {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
+    #[error("pricing publication lock poisoned; reopen the database")]
+    Poisoned,
     #[error("invalid metering configuration: {0}")]
     InvalidConfig(String),
     #[error("malformed persisted pricing: {0}")]

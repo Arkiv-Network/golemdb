@@ -31,6 +31,7 @@ impl Default for TestDb {
                 max_cells: 100,
                 max_indexed_cells: 100,
             },
+            0,
             None,
             golemdb_api::PricingConfig::zero(),
         );
@@ -49,6 +50,21 @@ impl TestDb {
                 .create(branch, record)
                 .into_result()
                 .expect("create");
+        }
+        self.db.commit(branch).expect("commit");
+    }
+
+    /// Delete the records of `keys` in one branch and commit it.
+    pub fn delete(&self, keys: impl IntoIterator<Item = RecordKey>) {
+        let branch = self.db.begin().expect("branch");
+        for key in keys {
+            self.db
+                .delete(
+                    branch,
+                    RecordOp::delete(key, golemdb_api::Budget::Limited(u64::MAX)),
+                )
+                .into_result()
+                .expect("delete");
         }
         self.db.commit(branch).expect("commit");
     }
@@ -93,6 +109,15 @@ pub fn record(key: RecordKey, attributes: &[(&str, CellValue)]) -> RecordOp<op::
 /// runtime path: the value must be of an indexable type.
 pub fn eq(field: &str, value: CellValue) -> Filter {
     Filter::Eq {
+        field: CellNameRef::raw(field.as_bytes()).into(),
+        value: EqValue::try_from(value).expect("a value of an indexable type"),
+    }
+}
+
+/// Raw, so tests can also build names the grammar rejects. Through the
+/// runtime path: the value must be of an indexable type.
+pub fn neq(field: &str, value: CellValue) -> Filter {
+    Filter::Neq {
         field: CellNameRef::raw(field.as_bytes()).into(),
         value: EqValue::try_from(value).expect("a value of an indexable type"),
     }
@@ -265,6 +290,12 @@ pub fn indexable_type() -> impl Strategy<Value = CellType> {
 /// One value of each type [`small_value`] picks from: every indexable type.
 pub fn value_of_each_type() -> Vec<CellValue> {
     (0..TYPES).map(|ty| typed_value(ty, 1)).collect()
+}
+
+/// Another value of each type, in [`value_of_each_type`]'s order: each one
+/// differs from that function's value of its type.
+pub fn other_value_of_each_type() -> Vec<CellValue> {
+    (0..TYPES).map(|ty| typed_value(ty, -1)).collect()
 }
 
 /// `len` values of one random type, from [`small_value`]'s domain, so

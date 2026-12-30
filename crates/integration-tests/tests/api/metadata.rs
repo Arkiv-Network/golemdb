@@ -149,7 +149,7 @@ fn metadata_tracks_receipts_kind_changes_removals_rollback_and_query_projections
 fn cap_contract(db: Database) {
     let b = db.begin().unwrap();
     let target = ReadTarget::Branch(b);
-    let allocator = || get(&db, target, RecordKey(system::ALLOC.key));
+    let allocator = || get(&db, target, RecordKey::ALLOC);
     let initial_allocator = allocator();
     let initial_info = db.branch_info(b).unwrap();
     for create in [
@@ -221,6 +221,7 @@ fn genesis_caps_bound_final_records_without_consuming_ids_on_failure() {
                 max_cells: 2,
                 max_indexed_cells: 1,
             },
+            0,
             None,
             golemdb_api::PricingConfig::zero(),
         );
@@ -249,6 +250,7 @@ fn zero_caps_allow_empty_records_and_do_not_limit_system_records() {
             max_cells: 0,
             max_indexed_cells: 0,
         },
+        0,
         None,
         golemdb_api::PricingConfig::zero(),
     );

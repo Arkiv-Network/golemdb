@@ -95,12 +95,20 @@ fn head_selection_and_record_read_share_one_snapshot() {
         .result
         .unwrap();
     assert_eq!(latest.cells[b"name".as_slice()].as_str(), Some("after"));
-    assert!(matches!(
-        reader.get(ReadTarget::Commit(golemdb_branch::CommitId::new(1)), KEY, None, Budget::Unlimited).result,
-        Err(RecordError::CommitUnavailable {
-            requested, head
-        }) if requested.get() == 1 && head.get() == 2
-    ));
+    assert_eq!(
+        reader
+            .get(
+                ReadTarget::Commit(golemdb_branch::CommitId::new(1)),
+                KEY,
+                None,
+                Budget::Unlimited
+            )
+            .result
+            .unwrap()
+            .cells[b"name".as_slice()]
+        .as_str(),
+        Some("before")
+    );
     assert_eq!(
         reader
             .get(
@@ -186,6 +194,7 @@ fn initialize(db: &impl Store) {
         index: RootRef::Empty,
     };
     golemdb_branch::init_head(&mut tx, &roots, &hash).unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     tx.commit().unwrap();
 }
 
@@ -309,9 +318,10 @@ fn work_in_progress_is_isolated_and_projection_preserves_identity() {
         .get(ReadTarget::Branch(a), KEY, None, Budget::Unlimited)
         .result
         .unwrap();
-    assert_eq!(full.cells.len(), 3);
+    assert_eq!(full.cells.len(), 4);
     assert_eq!(full.cells[b"#key".as_slice()].as_bytes32(), Some(KEY.0));
     assert!(!full.cells[b"#key".as_slice()].is_indexable());
+    assert_eq!(full.cells[b"#is_live".as_slice()], CellValue::live());
     for target in [
         ReadTarget::Branch(b),
         ReadTarget::Commit(golemdb_branch::CommitId::new(0)),
@@ -373,12 +383,28 @@ fn work_in_progress_is_isolated_and_projection_preserves_identity() {
 }
 
 #[test]
+fn reserved_key_constants_match_the_catalogue() {
+    let constants = [
+        RecordKey::PARAMS,
+        RecordKey::ALLOC,
+        RecordKey::ROOTS,
+        RecordKey::RECORD_KEYS,
+        RecordKey::ROOT_INDEX,
+        RecordKey::METERING_MODEL,
+        RecordKey::MODEL_WEIGHT,
+    ];
+    let catalogue: Vec<_> = system::ALL.iter().map(|r| RecordKey(r.key)).collect();
+    assert_eq!(constants.as_slice(), catalogue);
+}
+
+#[test]
 fn reserved_records_are_readable_but_only_exact_keys_are_protected() {
     let (_, branches, records) = setup();
     let b = branches.begin().unwrap();
     let before = snapshot(&branches, b);
     for reserved in system::ALL {
         let key = RecordKey(reserved.key);
+        assert!(key.is_reserved());
         let result = records
             .get(ReadTarget::Branch(b), key, None, Budget::Unlimited)
             .result
@@ -420,6 +446,7 @@ fn reserved_records_are_readable_but_only_exact_keys_are_protected() {
     );
     let mut similar = system::PARAMS.key;
     similar[31] = 1;
+    assert!(!RecordKey(similar).is_reserved());
     records
         .create(
             b,
@@ -579,7 +606,7 @@ fn patches_update_cells_and_no_ops_add_no_journal_entries() {
         .get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited)
         .result
         .unwrap();
-    assert_eq!(record.cells.len(), 3);
+    assert_eq!(record.cells.len(), 4);
     assert_eq!(record.cells[b"replacement".as_slice()].as_u64(), Some(7));
 }
 
@@ -849,8 +876,9 @@ fn committed_cell_reader_keeps_one_snapshot_when_head_advances() {
         .unwrap()
         .collect::<golemdb_cells::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(stored.len(), 3);
-    assert_eq!(stored[2].1, text("before", true));
+    // #is_live, #key, #meta, then the user cell.
+    assert_eq!(stored.len(), 4);
+    assert_eq!(stored[3].1, text("before", true));
     assert_eq!(
         records
             .get(
@@ -867,7 +895,7 @@ fn committed_cell_reader_keeps_one_snapshot_when_head_advances() {
 }
 
 #[test]
-fn committed_reads_by_id_match_get_and_check_the_commit() {
+fn committed_reads_by_id_match_get_at_head() {
     let (db, branches, records) = setup();
     let b = branches.begin().unwrap();
     records
@@ -876,9 +904,9 @@ fn committed_reads_by_id_match_get_and_check_the_commit() {
         .unwrap();
     let head = branches.commit(b).unwrap();
 
-    let (tx, at) = crate::committed_snapshot(&db, None).unwrap();
-    assert_eq!(at, head);
-    let cell_reader = golemdb_cells::CellReader::new(&tx);
+    let context = crate::CommittedRead::new(db.begin_read().unwrap()).unwrap();
+    assert_eq!(context.head(), head);
+    let cell_reader = context.cells();
     let only_name = [name(b"name")];
     for projection in [None, Some(&only_name[..]), Some(&[][..])] {
         assert_eq!(
@@ -889,14 +917,6 @@ fn committed_reads_by_id_match_get_and_check_the_commit() {
                 .unwrap()
         );
     }
-
-    assert_eq!(crate::committed_snapshot(&db, Some(head)).unwrap().1, head);
-    let older = golemdb_branch::CommitId::new(head.get() - 1);
-    assert!(matches!(
-        crate::committed_snapshot(&db, Some(older)),
-        Err(RecordError::CommitUnavailable { requested, head: got })
-            if requested == older && got == head
-    ));
 }
 
 /// Callers pass IDs they know are live, so a record without a valid `#key`
@@ -926,8 +946,8 @@ fn committed_reads_by_id_reject_a_missing_or_invalid_key_cell() {
             .unwrap();
         branches.commit(b).unwrap();
 
-        let (tx, _) = crate::committed_snapshot(&db, None).unwrap();
-        let cell_reader = golemdb_cells::CellReader::new(&tx);
+        let context = crate::CommittedRead::new(db.begin_read().unwrap()).unwrap();
+        let cell_reader = context.cells();
         assert!(
             matches!(
                 crate::read_committed_by_id(&cell_reader, 64, None),
@@ -937,9 +957,9 @@ fn committed_reads_by_id_reject_a_missing_or_invalid_key_cell() {
         );
     }
     let (db, _, _) = setup();
-    let (tx, _) = crate::committed_snapshot(&db, None).unwrap();
+    let context = crate::CommittedRead::new(db.begin_read().unwrap()).unwrap();
     assert!(matches!(
-        crate::read_committed_by_id(&golemdb_cells::CellReader::new(&tx), 64, None),
+        crate::read_committed_by_id(&context.cells(), 64, None),
         Err(RecordError::CorruptState("record has no #key"))
     ));
 }
@@ -1023,6 +1043,60 @@ fn metadata_has_the_specified_encoding_and_equal_size_updates_do_not_rewrite_it(
             .meta(),
         Some(expected)
     );
+}
+
+#[test]
+fn deletes_require_the_live_marker_that_full_reads_report_unread() {
+    for bad in [
+        None,
+        Some(CellValue::from_bool(true)),
+        Some(
+            CellValue::from_bool(false)
+                .with_kind(golemdb_cells::CellKind::Attribute)
+                .unwrap(),
+        ),
+    ] {
+        let (_, branches, records) = setup();
+        let b = branches.begin().unwrap();
+        records
+            .create(b, KEY, create_entries(values("Alice")), Budget::Unlimited)
+            .result
+            .unwrap();
+        branches
+            .write(b, |writer| {
+                match bad.clone() {
+                    Some(value) => writer.put(CellKey::new(64, reserved::IS_LIVE), value),
+                    None => writer.delete(CellKey::new(64, reserved::IS_LIVE)),
+                }
+                Ok::<_, RecordError>(())
+            })
+            .unwrap();
+        let before = snapshot(&branches, b);
+        // Delete reads the cell before removing it, and refuses.
+        assert!(matches!(
+            records.delete(b, KEY, Budget::Unlimited).result,
+            Err(RecordError::CorruptState(_))
+        ));
+        assert_eq!(snapshot(&branches, b), before);
+        // A full read does not read it: it reports the fixed value.
+        let full = records
+            .get(ReadTarget::Branch(b), KEY, None, Budget::Unlimited)
+            .result
+            .unwrap();
+        assert_eq!(full.cells[b"#is_live".as_slice()], CellValue::live());
+        // A projection returns the stored cell as it is.
+        let projection = [name(b"#is_live")];
+        let record = records
+            .get(
+                ReadTarget::Branch(b),
+                KEY,
+                Some(projection.as_slice()),
+                Budget::Unlimited,
+            )
+            .result
+            .unwrap();
+        assert_eq!(record.cells.get(b"#is_live".as_slice()), bad.as_ref());
+    }
 }
 
 #[test]
@@ -1119,8 +1193,8 @@ fn projections_return_stored_metadata_while_full_reads_and_writes_require_valid_
             }
         }
         tx.commit().unwrap();
-        let (tx, _) = crate::committed_snapshot(&db, None).unwrap();
-        let reader = golemdb_cells::CellReader::new(&tx);
+        let context = crate::CommittedRead::new(db.begin_read().unwrap()).unwrap();
+        let reader = context.cells();
         assert!(matches!(
             records
                 .get(ReadTarget::Head, KEY, None, Budget::Unlimited)

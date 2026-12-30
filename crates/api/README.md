@@ -33,7 +33,9 @@ let config = OpenConfig::new(Genesis::new(
         max_bytes_len: 128,
     },
     golemdb_api::RecordLimits { max_cells: 100, max_indexed_cells: 100 },
+    0,
     None,
+    golemdb_api::PricingConfig::zero(), // Development example with explicit free prices.
 ));
 let db = Database::open("./golemdb-quickstart", &config)?;
 let branch = db.begin()?;
@@ -118,13 +120,14 @@ and failures before selecting a snapshot have no pricing commit. `receipt.detail
 counts actual user-cell changes and encoded bytes; it excludes system cells,
 no-ops, failed writes and reads. Rollback does not revoke earlier receipts.
 
-`get` charges `read.admission.base`, then each supplied projection entry and its
+Live and branch `get` charge `read.admission.base`, then each supplied projection entry and its
 name bytes (duplicates included), `read.base`, and `read.key`. Distinct projected
 names cost `read.cell` each, including absent cells; found cells also pay `read.byte`
 on encoded key + tagged value size, before decoding/copying. An empty projection
 only resolves the binding. `#key` consistency is checked when that cell is returned.
-A full user record reads `#key` and `#meta` (two `read.cell`), then atomically charges
-`meta.cells * read.cell_scan + (meta.cell_bytes + 91) * read.byte` before scanning.
+A full user record reads `#key` and `#meta` (two `read.cell`) and returns `#is_live`, whose value is
+fixed, without a read; it then atomically charges
+`meta.cells * read.cell_scan + (meta.cell_bytes + 109) * read.byte` before scanning.
 Its metadata must be valid. A full reserved record has no `#meta`: it charges scan
 attempts and returned bytes incrementally. Attempts include the terminating probe,
 overlay-only entries (including tombstones), and origin rows even when shadowed.
@@ -132,9 +135,18 @@ An overlay replacement shares the origin row's attempt. Reserved scan charges ca
 therefore differ from a scan of the committed result; user scans skip hidden runs.
 Every failed read retains spent accounting and returns no partial record.
 
+Historical `get` additionally charges `read.cell` for each history point lookup,
+`read.cell_scan` for each live/history cursor advance, and one atomic
+`read.commit_set + encoded_bitmap_bytes * read.byte` package per processed commit set.
+Selected binding lookups use `read.key`; selected ordinary cells use `read.cell`,
+whether their values come from live state or a pre-image. Full historical user records
+prepay returned bytes from `#meta` at the target commit, while traversal remains
+incremental. Metadata counts present cells, not the number of historical candidates.
+
 Target selection still precedes admission: invalid handles and unavailable commits
-cost zero. The selected snapshot supplies both data and committed prices; staged
-weights are never used. Admission-before-snapshot ordering and `evaluated_at` remain
+cost zero. One snapshot supplies the head, historical target validation and all data.
+Prices come from that head even for historical data; branch prices come from its origin.
+Staged weights are never used. Admission-before-snapshot ordering and `evaluated_at` remain
 deferred. No new public CRUD arguments or receipt fields are added.
 
 `receipt.ledger` contains charged units per weight name, in name order. It is
@@ -180,8 +192,13 @@ it. Removing/rejoining a term present at the origin adds no creation charge. Sea
 still applies the final index diff; these are deterministic per-call charges.
 
 `ReadTarget::Branch(id)` reads work in progress. `ReadTarget::Head` resolves head
-and reads the record in one storage snapshot. `ReadTarget::Commit(id)` currently
-accepts only that snapshot's head; historical reads are deferred.
+and reads the record in one storage snapshot. `ReadTarget::Commit(id)` reads that
+historical version within the node's supported interval. The interval respects the
+configured pruning window and any history already removed. Future commits return
+`CommitInFuture`, targets outside the interval return `CommitOutsideHistory`, and
+missing or corrupt history metadata returns `InvalidHistoryMetadata`.
+Explicitly selecting the snapshot's head uses the same live path and charges as `Head`.
+Queries and counts still accept only the head.
 `RecordOp::get(key, golemdb_api::Budget::Limited(u64::MAX))` reads all cells. Its `.only(names)` helper accepts text or raw
 byte names for reserved records. The builder preserves duplicates and input order;
 execution deduplicates and sorts after selecting the target. Calling `.only()` again
@@ -203,7 +220,7 @@ or discard.
 
 ## Empty records
 
-A record may have zero user cells. A full read still contains its system `#key` and `#meta`;
+A record may have zero user cells. A full read still contains its system `#key`, `#meta` and `#is_live`;
 its binding and identity remain until `delete`. Removing the last user cell does
 not delete the record. An empty projection returns no cells but still verifies
 that the record exists. Operation pricing remains deferred.
@@ -222,7 +239,9 @@ let config = OpenConfig::new(Genesis::new(
         max_bytes_len: 128,
     },
     golemdb_api::RecordLimits { max_cells: 100, max_indexed_cells: 100 },
+    0,
     None,
+    golemdb_api::PricingConfig::zero(), // Development example with explicit free prices.
 ))
 .with_mode(OpenMode::CreateNew);
 let db = Database::open("./golemdb-empty-records", &config)?;
@@ -282,7 +301,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_bytes_len: 1024,
         },
         golemdb_api::RecordLimits { max_cells: 100, max_indexed_cells: 100 },
+        0,
         None,
+        golemdb_api::PricingConfig::zero(),
     ))
     .with_mode(OpenMode::CreateNew);
     let db = Database::open("./golemdb-catalogue", &config)?;
@@ -396,7 +417,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(db.head()?, second_commit);
 
     // 4. Read again: laptop changed, keyboard stayed the same, monitor appeared,
-    //    and mouse disappeared. Use Head now; historical commit 1 is deferred.
+    //    and mouse disappeared. Head reads the latest state; Commit(first_commit)
+    //    would still return the earlier version while that history is supported.
     let updated_laptop = db.get(ReadTarget::Head, RecordOp::get(laptop, golemdb_api::Budget::Limited(u64::MAX))).into_result()?;
     assert_eq!(updated_laptop, pending_laptop);
     assert_eq!(updated_laptop.cells[b"stock".as_slice()].as_u32(), Some(5));
@@ -432,6 +454,7 @@ Provide immutable startup values explicitly, as `Genesis` or a caller-selected Y
 
 ```yaml
 hash_function: keccak-256
+min_retention: 0
 cell_limits:
   max_cell_name_len: 32
   max_str_len: 64
@@ -439,6 +462,10 @@ cell_limits:
 record_limits:
   max_cells: 100
   max_indexed_cells: 100
+metering:
+  golemdb_code_version: 2
+  host_code_version: 0
+  weights: {} # provide the deployment's prices; missing weights remain unpriced
 immutable_data:
   shard_span: 500000
   segments:
@@ -456,10 +483,22 @@ defaults to `bytes`. Duplicate and unknown fields are rejected.
 Use `Genesis::load(path)` or `Genesis::from_yaml(text)`; the loader
 does not search for files or read environment overrides.
 
-Typed construction uses `Genesis::new(hash, cell_limits, record_limits, None)` to disable
-immutable data, or `Genesis::new(hash, cell_limits, record_limits,
-Some(ImmutableDataConfig::new(shard_span, segments)))` to enable it. These
+Typed construction uses `Genesis::new(hash, cell_limits, record_limits, min_retention, None, pricing)`
+to disable immutable data, or passes
+`Some(ImmutableDataConfig::new(shard_span, segments))` as the fifth argument to enable it. These
 configuration types own their declarations and implement `Clone`, not `Copy`.
+
+Genesis stores the host's minimum retention window in `#params.#minRetention`.
+A node can disable pruning or set `OpenConfig::with_pruning(PruningConfig::new(window))`
+to retain at least that many previous commits plus the head. The local window can
+change on reopen. Each publication can prune a batch of old cell pre-images and a
+batch of index-container pre-images. Widening the window or disabling pruning
+afterward allows reads back to the earliest commit still covered by both histories.
+
+New databases use storage format 2. Older formats are rejected without migration
+or modification; use a new compatible database. The backend must accommodate
+changeset keys with an additional eight-byte commit prefix, including reserved
+and metering cell keys.
 
 `RecordLimits { max_cells, max_indexed_cells }` contains explicit `u32` caps,
 stored at genesis as `#params.#maxRecordCells` and `#params.#maxRecordIndexedCells`.
@@ -476,6 +515,13 @@ Projections return stored metadata. `Record::meta()` returns its decoded `Record
 or `None` if the cell is absent or malformed. Full `get`, patch and delete validate
 metadata before using its counters: missing or malformed metadata, or counter
 underflow, returns `Internal` without repair.
+
+Each user record also stores `#is_live`: the `bool` `true` as an attribute, the one indexed
+engine cell. Its single index term, `#is_live = true`, lists every live user record, the set a
+standalone `Not` subtracts from. `create` writes it and `delete` removes it; both pay for
+the cell and for joining or leaving its term, like any attribute. Filters and sort keys cannot
+name it. A full `get` returns it without reading it, as its value is fixed; delete reads it
+first, and a missing or different `#is_live` returns `Internal`.
 
 Segment names match `[a-z][a-z0-9_]{0,63}` and are rejected rather than normalized
 when invalid. Column names use the cell user-name grammar, independently of the
@@ -568,21 +614,31 @@ The API re-exports the immutable-data types and cell codecs:
 | --- | --- |
 | `immutable_data_schema(segment)` | Return the declared column names and types. |
 | `immutable_data_append(branch, segment, key, row)` | Stage a complete typed row and return its provisional `u64` ordinal. |
-| `immutable_data_truncate(branch, segment, from_ordinal)` | Remove only the branch's staged suffix, releasing its keys and ordinals. |
+| `immutable_data_truncate(branch, segment, from_ordinal)` | Remove only the branch's staged suffix, releasing its ordinals. |
 | `immutable_data_get(segment, address, &options)` | Read a committed row by ordinal or optional 32-byte key. |
+| `immutable_data_ordinal_of(segment, key)` | Return the ordinal of the newest committed row bound to this key in the segment. |
+| `immutable_data_range_of(segment, commit)` | Return the half-open range of ordinals appended by this commit, including rows without keys. |
 | `immutable_data_rows_of(segment, commit, &options)` | Read that commit's rows in append order; an existing empty commit returns no rows. |
 
 Append and truncate work before and after seal, independently of live-state
 checkpoints and rollback. Files are appended and synced during commit; MDBX then
 publishes live state, key bindings, commit ranges and head atomically. Losing and
-discarded branches publish no rows. Keys are unique per segment; duplicate keys
-return `AlreadyExists`. Cell size limits do not constrain immutable payloads.
+discarded branches publish no rows. A key is bound to the newest row appended
+with it; older rows stay readable by ordinal. Cell size limits do not constrain
+immutable payloads.
 
-Reads use one published snapshot. `ImmutableDataReadOptions::all()` selects every
+Each read uses one published snapshot. Separate calls can observe different commits.
+Both ordinal and range lookups use only metadata. An empty commit returns
+`end..end`, where `end` is the next ordinal at that commit. This is `0..0`
+before the first append and `5..5` after five rows, even if those rows have
+since been pruned. The commit itself must still be readable.
+
+`ImmutableDataReadOptions::all()` selects every
 column; `columns(["hash", "height"])` selects named columns in caller order.
 Explicitly empty, duplicate or unknown projections return `InvalidArgument`.
 Unknown segments and absent rows return `NotFound`; future commits return
-`CommitUnavailable`. Read rows own their values and layout metadata. Use
+`CommitUnavailable`; pruned rows return `Pruned` by ordinal or commit and
+`NotFound` by key. Read rows own their values and layout metadata. Use
 `row.get::<T>("column")` for checked native conversion, `value` for borrowed cell
 access, or `iter` for named values. Schema types remain exact when projecting.
 Row equality compares typed values in order, ignoring column names, schema and
@@ -596,17 +652,23 @@ use golemdb_api::{Api, CellValue, ImmutableDataAddress, ImmutableDataKey,
     ImmutableDataReadOptions, ImmutableDataRow};
 
 let branch = db.begin()?;
+let key = ImmutableDataKey([7; 32]);
 let ordinal = db.immutable_data_append(
     branch,
     "headers",
-    Some(ImmutableDataKey([7; 32])),
+    Some(key),
     ImmutableDataRow::new(vec![CellValue::from_u64(42), CellValue::from_bytes32([9; 32])]),
 )?;
 let commit = db.commit(branch)?;
+assert_eq!(db.immutable_data_ordinal_of("headers", key)?, ordinal);
+let range = db.immutable_data_range_of("headers", commit)?;
+assert_eq!(range, ordinal..ordinal + 1);
 let projection = ImmutableDataReadOptions::columns(["hash"]);
 let row = db.immutable_data_get("headers", ImmutableDataAddress::Ordinal(ordinal), &projection)?;
 let hash: [u8; 32] = row.get("hash")?;
 let rows = db.immutable_data_rows_of("headers", commit, &projection)?;
+let empty = db.commit(db.begin()?)?;
+assert_eq!(db.immutable_data_range_of("headers", empty)?, range.end..range.end);
 ```
 
 `Database::open` defaults to `<database>/immutable-data`; override with
@@ -616,26 +678,38 @@ directory when segments are declared; it cannot infer the supplied store's
 persistence. The directory is local configuration and does not change genesis
 identity. `Genesis::immutable_data: None` disables immutable storage and creates no files.
 Close all database clones before reopening the same immutable directory.
-Startup recovers unpublished tails against durable commit metadata.
+Startup recovers unpublished tails against durable commit metadata and deletes
+files of rows before each segment's floor.
 
-Retention/pruning, key expiry and digests remain deferred.
+With pruning on, commits prune ranges and key bindings before each segment's floor,
+then delete the files of rows before it. Digests remain deferred.
 
 ## Current scope
 
 Typed cells, record CRUD, branch lifecycle, atomic opening/genesis, and typed
 immutable data are implemented behind a cloneable `Database` with shared state.
-Queries support `Eq`, `In`, `Range`, `Prefix` and `Exists` filters, combined by `And` and `Or`
-trees, with full or projected records, and `count`. A filter nests at most 64 `And` / `Or`
-levels, a hardcoded cap until it is read from genesis; a deeper one returns
-`ApiError::LimitExceeded`. A query returns at most 100 records, the first matches in record ID
+Queries support `Eq`, `Neq`, `In`, `Range`, `Prefix` and `Exists` filters, combined by `And`, `Or`
+and `Not` trees, with full or projected records, and `count`. A `Not` child of an `And`, after its
+first child, removes its own child's matches from the `And`'s; a record with no attribute of the
+leaf's name, or one of another type, matches it, as does one holding the name as a field: fields
+are never indexed, so filters never see them. A `Not` anywhere else, standalone, removes its child's matches from
+every live record: it reads the index's `#is_live` term first, and when that is empty, skips its
+child. Every child of an `And` after its first, and everything under it, reads only the index
+containers in the regions (blocks of 65 536 record IDs) the `And`'s running set occupies, skipping
+the rest of each posting list. A filter nests at most 64 `And` / `Or` / `Not` levels, a
+hardcoded cap until it is read from genesis; a deeper one returns `ApiError::LimitExceeded`. A query returns at most 100 records, the first matches in record ID
 order, a hardcoded page size until it is read from genesis; `total_matched` and `count` still
 count every match. `limit(n)` returns at most `n` records: a `limit` of 0 returns
 `ApiError::InvalidQuery`, and one above the page size `ApiError::LimitExceeded`, whose `max` is
 the page size. `offset(n)` starts the page past the first `n` matches, so the next page's
 offset is the previous one plus the records returned; an offset past the last match returns an
-empty page. A `Prefix` matches `str` values only. An `Exists` matches the records
-holding an attribute of its name: of its type, or, with no type, of any type. `Eq` values, `In`
-values, `Range` bounds and `Exists` types are of one indexable type by construction:
+empty page. A `Neq` matches the records holding an attribute of its name, of its value's type,
+with another value, as SQL's `<>`: unlike a `Not` of the `Eq`, it keeps no record without that
+attribute or with one of another type. It reads every term of that type under the name but its
+value's, so its cost grows with their number, after an `And`'s first child too. A `Prefix`
+matches `str` values only. An `Exists` matches the records
+holding an attribute of its name: of its type, or, with no type, of any type. `Eq` and `Neq`
+values, `In` values, `Range` bounds and `Exists` types are of one indexable type by construction:
 `EqValue::of(marker::Str, "blue")`, `InValues::of(marker::U32, [1, 2])`,
 `Bounds::new(marker::Str, ..)` and `ExistsType::of(marker::U32)` take a cell-type marker, so mixed
 types or `bytes` do not compile; `EqValue::try_from`, `InValues::try_from`,
@@ -643,8 +717,10 @@ types or `bytes` do not compile; `EqValue::try_from`, `InValues::try_from`,
 converts into `ApiError::InvalidArgument`). A `Range` with two unbounded sides matches every cell
 of its type.
 Queries read committed state only: `None` reads the head, and an explicit commit
-other than the head returns `ApiError::CommitUnavailable`. Sort returns
-`ApiError::NotImplemented`. Query budgets are accepted but not enforced. Cost
+other than the head returns `ApiError::CommitUnavailable`. A sorted query orders its matches by
+each sort key in turn, records every key ties in ascending record ID order, and pages over that
+order. It sorts by at most 4 keys, a hardcoded cap until it is read from genesis; more return
+`ApiError::LimitExceeded`. Query budgets are accepted but not enforced. Cost
 receipts, generated keys, OCC, and transport serialization are deferred.
 
 Use scripted mocks for consumer error paths behind `Arc<dyn Api + Send + Sync>`. For tests, replace the storage opening with

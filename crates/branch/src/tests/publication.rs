@@ -75,6 +75,7 @@ pub(crate) fn seed(
     let index = Index::new(hash)
         .apply(&mut tx, id, RootRef::Empty, postings)
         .unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     head(&mut tx, hash, id, cells.root, index.root);
     tx.commit().unwrap();
 }
@@ -116,9 +117,9 @@ impl<S: Store> Store for ReadOnly<S> {
 
 struct PanicHasher(Arc<AtomicBool>);
 impl HashProvider for PanicHasher {
-    fn hash_parts(&self, parts: &[&[u8]]) -> Hash {
+    fn hash_iter<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> Hash {
         assert!(!self.0.load(Ordering::Relaxed), "injected hash panic");
-        Keccak256Hasher.hash_parts(parts)
+        Keccak256Hasher.hash_iter(parts)
     }
 }
 
@@ -248,12 +249,12 @@ fn stage<S: Store, H: HashProvider>(branches: &Branches<S, H>, text: &str) -> cr
 
 struct SwitchHash(Arc<AtomicBool>);
 impl HashProvider for SwitchHash {
-    fn hash_parts(&self, parts: &[&[u8]]) -> Hash {
+    fn hash_iter<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> Hash {
         assert!(
             !self.0.load(Ordering::Relaxed),
             "commit recalculated a sealed hash"
         );
-        Keccak256Hasher.hash_parts(parts)
+        Keccak256Hasher.hash_iter(parts)
     }
 }
 
@@ -264,9 +265,50 @@ fn explicit_seal_is_not_recomputed_by_commit() {
     let fail = Arc::new(AtomicBool::new(false));
     let branches = Branches::new(db, SwitchHash(fail.clone()), None, None).unwrap();
     let branch = stage(&branches, "Alice");
-    branches.seal(branch).unwrap();
+    let sealed = branches.seal(branch).unwrap();
     fail.store(true, Ordering::Relaxed);
+    assert!(Arc::ptr_eq(
+        &sealed,
+        &branches.prepare_commit(branch).unwrap()
+    ));
     assert_eq!(branches.commit(branch).unwrap(), crate::CommitId::new(1));
+}
+
+#[test]
+fn commit_preparation_freezes_cells_and_preserves_conflict_semantics() {
+    let db = MemoryStore::new();
+    seed(&db, &Keccak256Hasher, 0, &[]);
+    let branches = Branches::new(db, Keccak256Hasher, None, None).unwrap();
+    let prepared = stage(&branches, "Alice");
+    let stale = branches.begin().unwrap();
+    let sealed = branches.prepare_commit(prepared).unwrap();
+    assert_eq!(branches.head().unwrap(), crate::CommitId::GENESIS);
+    assert!(Arc::ptr_eq(
+        &sealed,
+        &branches.prepare_commit(prepared).unwrap()
+    ));
+    assert!(matches!(
+        branches.write(prepared, |_| Ok::<_, ()>(())),
+        Err(crate::OperationError::Branch(BranchError::Sealed))
+    ));
+    branches.commit(branches.begin().unwrap()).unwrap();
+    // Both initial preparation and final publication retain commit's stale error.
+    assert!(matches!(
+        branches.prepare_commit(stale),
+        Err(BranchError::Conflict)
+    ));
+    assert!(matches!(
+        branches.commit(prepared),
+        Err(BranchError::Conflict)
+    ));
+    assert!(matches!(
+        branches.prepare_commit(stale),
+        Err(BranchError::HandleInvalid)
+    ));
+    assert!(matches!(
+        branches.commit(prepared),
+        Err(BranchError::HandleInvalid)
+    ));
 }
 
 #[test]

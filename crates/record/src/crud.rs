@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
-use golemdb_branch::{BranchId, Branches, CellRead};
+use golemdb_branch::{BranchId, Branches, CellRead, CommitId};
 use golemdb_cells::CellName;
 use golemdb_merkle::HashProvider;
-use golemdb_metering::{Accounting, Budget, ReadMeter, WriteMeter};
-use golemdb_storage::Store;
+use golemdb_metering::{Accounting, Budget, PricingSnapshot, ReadMeter, WriteMeter};
+use golemdb_storage::{ReadTransaction, Store};
 
 use crate::{
     CreateEntry, Effects, Outcome, PatchEntry, ReadTarget, Record, RecordError, RecordKey, Result,
     WritePricing, admission,
-    committed::committed_snapshot,
+    committed::CommittedRead,
     plan::{self, WritePlan},
     read,
+    read_metering::MeteredCellFetcher,
 };
 
 /// Record semantics over guarded branch views. Every operation requires an
@@ -48,38 +49,94 @@ impl<S: Store, H: HashProvider> Records<S, H> {
         projection: Option<&[CellName]>,
         budget: Budget,
     ) -> Outcome<Record, RecordError> {
-        let mut priced_at = None;
-        let mut accounting = Accounting::default();
-        let mut read = |origin: golemdb_branch::CommitId, reader: &CellRead<'_, S::Read<'_>>| {
-            let snapshot = self.pricing.provider.snapshot(origin.get())?;
-            priced_at = Some(origin);
-            let mut meter = ReadMeter::new(&snapshot.model.schedule, budget);
-            let result = read::get(reader, key, projection, &mut meter);
-            accounting = meter.into_accounting();
-            result
+        // Lock before selecting storage, then release after capturing matching
+        // prices. Publication may advance while this call uses its immutable view.
+        let pricing = match self.pricing.provider.read() {
+            Ok(pricing) => pricing,
+            Err(error) => return Outcome::new(Err(error.into()), None, Effects::default()),
         };
-        let result = match target {
-            ReadTarget::Branch(branch) => self
-                .branches
-                .read_with_origin(branch, &mut read)
-                .map_err(Into::into),
+        match target {
+            ReadTarget::Branch(branch) => {
+                match self.branches.read_with_origin(branch, |origin, reader| {
+                    let snapshot = match pricing.snapshot(origin.get()) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            return Ok::<_, RecordError>(
+                                Outcome::new(Err(error.into()), None, Effects::default())
+                                    .with_evaluated_at(origin),
+                            );
+                        }
+                    };
+                    drop(pricing);
+                    let outcome = self.read_get(
+                        snapshot,
+                        MeteredCellFetcher::Branch(reader),
+                        key,
+                        projection,
+                        budget,
+                    );
+                    Ok::<_, RecordError>(outcome.with_evaluated_at(origin))
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => Outcome::new(Err(error.into()), None, Effects::default()),
+                }
+            }
             target => {
                 let commit = match target {
                     ReadTarget::Commit(c) => Some(c),
                     _ => None,
                 };
-                match committed_snapshot(self.branches.store(), commit) {
-                    Ok((tx, head)) => read(head, &CellRead::committed(&tx)),
-                    Err(error) => {
-                        if let RecordError::CommitUnavailable { head, .. } = &error {
-                            priced_at = Some(*head);
-                        }
-                        Err(error)
-                    }
+                let mut context = match self
+                    .branches
+                    .store()
+                    .begin_read()
+                    .map_err(RecordError::from)
+                    .and_then(CommittedRead::new)
+                {
+                    Ok(context) => context,
+                    Err(error) => return Outcome::new(Err(error), None, Effects::default()),
+                };
+                let head = context.head();
+                if let Err(error) = context.select_target(commit, self.branches.pruning()) {
+                    return Outcome::new(Err(error), Some(head), Effects::default());
                 }
+                // Historical data uses prices at this storage snapshot's head.
+                let snapshot = match pricing.snapshot(head.get()) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        return Outcome::new(Err(error.into()), None, Effects::default())
+                            .with_evaluated_at(context.target());
+                    }
+                };
+                drop(pricing);
+                self.read_get(
+                    snapshot,
+                    MeteredCellFetcher::Committed(context.cells()),
+                    key,
+                    projection,
+                    budget,
+                )
+                .with_evaluated_at(context.target())
             }
-        };
-        Outcome::new(result, priced_at, Effects::default()).with_accounting(accounting)
+        }
+    }
+
+    fn read_get<R: ReadTransaction>(
+        &self,
+        snapshot: PricingSnapshot,
+        reader: MeteredCellFetcher<'_, '_, R>,
+        key: RecordKey,
+        projection: Option<&[CellName]>,
+        budget: Budget,
+    ) -> Outcome<Record, RecordError> {
+        let mut meter = ReadMeter::new(&snapshot.model.schedule, budget);
+        let result = read::get(&reader, key, projection, &mut meter);
+        Outcome::new(
+            result,
+            Some(CommitId::new(snapshot.commit_id)),
+            Effects::default(),
+        )
+        .with_accounting(meter.into_accounting())
     }
 
     /// Admit and plan without writes, approve the complete cost, then apply.
@@ -146,13 +203,18 @@ impl<S: Store, H: HashProvider> Records<S, H> {
         let mut priced_at = None;
         let mut effects = Effects::default();
         let mut accounting = Accounting::default();
+        let committed_pricing = match self.pricing.provider.read() {
+            Ok(pricing) => pricing,
+            Err(error) => return Outcome::new(Err(error.into()), None, effects),
+        };
         let result = self
             .branches
             .write_with_origin(branch, |origin, writer| {
                 let pricing = &self.pricing;
-                // The branch guard has validated the origin against its storage snapshot.
-                // Record now captures cached pricing for that commit, before admission.
-                let snapshot = pricing.provider.snapshot(origin.get())?;
+                // Pricing was locked before branch/storage selection. Keep the
+                // captured immutable schedule and release the publication lock.
+                let snapshot = committed_pricing.snapshot(origin.get())?;
+                drop(committed_pricing);
                 priced_at = Some(origin);
                 let mut meter = WriteMeter::new(&snapshot.model.schedule, pricing.depths, budget);
                 let (value, plan) = match operation(&writer.as_read(), pricing, &mut meter) {

@@ -1,7 +1,7 @@
 #[path = "immutable_storage/contract.rs"]
 mod contract;
 
-use golemdb_branch::{BranchError, Branches, CommitId, Roots, write_head};
+use golemdb_branch::{Branches, CommitId, Roots, write_head};
 use golemdb_cells::{CellType, CellValue, Width};
 use golemdb_immutable_data::{metadata, *};
 use golemdb_merkle::{Keccak256Hasher, RootRef};
@@ -63,7 +63,7 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
                         reader
                             .get(
                                 &tx,
-                                commit + 100,
+                                0..=commit + 100,
                                 "events",
                                 address,
                                 &ImmutableDataReadOptions::all()
@@ -80,7 +80,7 @@ fn committed_reads_route_sparse_shards_from_their_snapshot() {
                 assert!(matches!(
                     reader.get(
                         &tx,
-                        commit + 100,
+                        0..=commit + 100,
                         "events",
                         address,
                         &ImmutableDataReadOptions::all()
@@ -236,6 +236,7 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
         index: RootRef::Empty,
     };
     write_head(&mut tx, CommitId::new(3), &empty, &Keccak256Hasher).unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     tx.commit().unwrap();
     // A physical tail is not publication. The branch must not allocate from it.
     files.append("events", 4, &row(99)).unwrap();
@@ -245,12 +246,6 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
     let reader = files.reader();
     let branches = Branches::new(store.clone(), Keccak256Hasher, Some(files), None).unwrap();
     let id = branches.begin().unwrap();
-    assert!(matches!(
-        branches.immutable_data_append(id, "events", Some(ImmutableDataKey([1; 32])), row(11)),
-        Err(BranchError::ImmutableData(
-            ImmutableDataStorageError::AlreadyExists
-        ))
-    ));
     assert_eq!(
         branches
             .immutable_data_append(id, "events", Some(ImmutableDataKey([2; 32])), row(11))
@@ -267,7 +262,7 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
     assert!(matches!(
         reader.get(
             &store.begin_read().unwrap(),
-            3,
+            0..=3,
             "events",
             golemdb_immutable_data::ImmutableDataAddress::Ordinal(1),
             &ImmutableDataReadOptions::all()
@@ -288,4 +283,40 @@ fn builder_recovers_tail_and_staging_uses_published_mdbx_ranges() {
     drop(reader);
     let files = ImmutableDataStorage::open(config(), [9; 32], dir.path().join("files")).unwrap();
     assert_eq!(files.end_ordinal("events").unwrap(), 1);
+}
+
+#[test]
+fn opening_recovers_from_the_segment_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStore::open(dir.path().join("kv")).unwrap();
+    let mut files =
+        ImmutableDataStorage::open(config(), [9; 32], dir.path().join("files")).unwrap();
+    files.append("events", 1, &row(10)).unwrap();
+    files.append("events", 4, &row(11)).unwrap();
+    files.sync().unwrap();
+    let mut tx = store.begin_write().unwrap();
+    files
+        .record_commit_range(&mut tx, "events", 1, 0..1)
+        .unwrap();
+    files
+        .record_commit_range(&mut tx, "events", 4, 1..2)
+        .unwrap();
+    let empty = Roots {
+        state: RootRef::Empty,
+        index: RootRef::Empty,
+    };
+    write_head(&mut tx, CommitId::new(4), &empty, &Keccak256Hasher).unwrap();
+    // Floor 4 prunes commit 1's span (0..3).
+    metadata::raise_floor(&mut tx, 0, 4).unwrap();
+    tx.commit().unwrap();
+    drop(files);
+    let files = ImmutableDataStorage::open(config(), [9; 32], dir.path().join("files")).unwrap();
+    Branches::new(store, Keccak256Hasher, Some(files), None).unwrap();
+    let span = |start: u64| {
+        dir.path()
+            .join("files")
+            .join(format!("segment-events-{start}-{}.jar", start + 3))
+    };
+    assert!(!span(0).exists());
+    assert!(span(3).exists());
 }

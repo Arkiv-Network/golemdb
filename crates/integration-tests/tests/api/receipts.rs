@@ -6,7 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 use golemdb_api::*;
-use golemdb_cells::{CellLimitError, CellNameError, CellValueParseError, system};
+use golemdb_cells::{CellLimitError, CellNameError, CellValueParseError};
 use golemdb_storage::{MemoryStore, StorageError, Store};
 use std::error::Error;
 
@@ -47,12 +47,15 @@ fn effects_follow_actual_user_changes_and_failed_patches_are_atomic() {
         assert_eq!(created.result.unwrap(), KEY);
         let details = created.receipt.details;
         assert_eq!(created.receipt.priced_at, Some(head));
+        assert_eq!(created.receipt.evaluated_at, None);
         assert_eq!(created.receipt.cost, 0);
         assert_eq!(created.receipt.ledger.count("write.admission.entry"), 2);
         assert_eq!(created.receipt.ledger.count("write.admission.byte"), 15);
-        assert_eq!(created.receipt.ledger.count("write.cell.create"), 5);
-        assert_eq!(created.receipt.ledger.count("write.cell_trie_update"), 30);
-        assert_eq!(created.receipt.ledger.count("read.term"), 1);
+        // Two user cells, then #meta, #key, #is_live and the binding.
+        assert_eq!(created.receipt.ledger.count("write.cell.create"), 6);
+        assert_eq!(created.receipt.ledger.count("write.cell_trie_update"), 36);
+        // `price`, then `#is_live`.
+        assert_eq!(created.receipt.ledger.count("read.term"), 2);
         assert_eq!(details.cells_created, 2);
         assert_eq!(details.cell_bytes_written, 33);
         assert_eq!(details.index_joins, 1);
@@ -104,6 +107,7 @@ fn effects_follow_actual_user_changes_and_failed_patches_are_atomic() {
         );
         let before = db.get(ReadTarget::Branch(branch), RecordOp::get(KEY, BUDGET));
         unchanged(&before, Some(head));
+        assert_eq!(before.receipt.evaluated_at, Some(head));
         assert_eq!(before.receipt.ledger.count("read.cell_scan"), 2);
         let before = before.result.unwrap();
         assert_eq!(
@@ -155,8 +159,9 @@ fn effects_follow_actual_user_changes_and_failed_patches_are_atomic() {
         let deleted = db.delete(branch, RecordOp::delete(KEY, BUDGET));
         deleted.result.unwrap();
         assert_eq!(deleted.receipt.cost, 0);
-        assert_eq!(deleted.receipt.ledger.count("read.cell"), 4);
-        assert_eq!(deleted.receipt.ledger.count("write.cell.delete"), 5);
+        // #meta, #key, #is_live and the two user cells.
+        assert_eq!(deleted.receipt.ledger.count("read.cell"), 5);
+        assert_eq!(deleted.receipt.ledger.count("write.cell.delete"), 6);
         let d = deleted.receipt.details;
         assert_eq!(
             (d.cells_deleted, d.cell_bytes_deleted, d.index_leaves),
@@ -202,7 +207,7 @@ fn handle_then_admission_then_record_state_and_failures_always_have_receipts() {
         assert!(matches!(sealed.result, Err(ApiError::Sealed)));
         let read = db.get(
             ReadTarget::Branch(branch),
-            RecordOp::get(RecordKey(system::ALLOC.key), BUDGET),
+            RecordOp::get(RecordKey::ALLOC, BUDGET),
         );
         unchanged(&read, Some(head));
         read.result.unwrap();
@@ -210,10 +215,7 @@ fn handle_then_admission_then_record_state_and_failures_always_have_receipts() {
         let dead = db.create(branch, invalid());
         unchanged(&dead, None);
         assert!(matches!(dead.result, Err(ApiError::HandleInvalid)));
-        let dead_reserved = db.delete(
-            branch,
-            RecordOp::delete(RecordKey(system::ALLOC.key), BUDGET),
-        );
+        let dead_reserved = db.delete(branch, RecordOp::delete(RecordKey::ALLOC, BUDGET));
         unchanged(&dead_reserved, None);
         assert!(matches!(dead_reserved.result, Err(ApiError::HandleInvalid)));
         let stale = db.begin().unwrap();
@@ -233,7 +235,7 @@ fn raw_admission_errors_preserve_input_order_causes_and_record_state() {
         let allocator = || {
             db.get(
                 ReadTarget::Branch(branch),
-                RecordOp::get(RecordKey(system::ALLOC.key), BUDGET),
+                RecordOp::get(RecordKey::ALLOC, BUDGET),
             )
             .result
             .unwrap()
@@ -334,8 +336,7 @@ fn raw_admission_errors_preserve_input_order_causes_and_record_state() {
         // Fixed target checks precede entry validation.
         let call = db.create(
             branch,
-            RecordOp::create(RecordKey(system::ALLOC.key), BUDGET)
-                .field("", CellValue::from_bool(true)),
+            RecordOp::create(RecordKey::ALLOC, BUDGET).field("", CellValue::from_bool(true)),
         );
         unchanged(&call, Some(head));
         assert!(matches!(call.result, Err(ApiError::Reserved)));
@@ -391,19 +392,25 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
         let query = db.query(None, QueryOp::from_filter(filter("color"), BUDGET));
         unchanged(&query, Some(head));
         assert!(query.receipt.ledger.is_empty());
-        assert_eq!(query.result.unwrap().records.len(), 1);
+        let page = query.result.unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.evaluated_at, head);
+        assert_eq!(query.receipt.evaluated_at, Some(page.evaluated_at));
         let count = db.count(None, CountOp::filter(filter("color"), BUDGET));
         unchanged(&count, Some(head));
         assert!(count.receipt.ledger.is_empty());
+        assert_eq!(count.receipt.evaluated_at, Some(head));
         assert_eq!(count.result.unwrap(), 1);
         let invalid = db.query(None, QueryOp::from_filter(filter("bad name"), BUDGET));
         unchanged(&invalid, Some(head));
+        assert_eq!(invalid.receipt.evaluated_at, Some(head));
         assert!(matches!(
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
         ));
         let invalid = db.count(None, CountOp::filter(filter("bad name"), BUDGET));
         unchanged(&invalid, Some(head));
+        assert_eq!(invalid.receipt.evaluated_at, Some(head));
         assert!(matches!(
             invalid.result,
             Err(ApiError::InvalidArgument { .. })
@@ -422,21 +429,26 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
         for requested in [CommitId::GENESIS, CommitId::new(head.get() + 1)] {
             let get = db.get(ReadTarget::Commit(requested), RecordOp::get(KEY, BUDGET));
             unchanged(&get, Some(head));
-            assert!(matches!(
-                get.result,
-                Err(ApiError::CommitUnavailable { .. })
-            ));
+            if requested == CommitId::GENESIS {
+                assert!(matches!(get.result, Err(ApiError::NotFound)));
+                assert_eq!(get.receipt.ledger.count("read.key"), 1);
+            } else {
+                assert!(matches!(get.result, Err(ApiError::CommitInFuture { .. })));
+                assert!(get.receipt.ledger.is_empty());
+            }
             let query = db.query(
                 Some(requested),
                 QueryOp::from_filter(filter("color"), BUDGET),
             );
             unchanged(&query, Some(head));
+            assert_eq!(query.receipt.evaluated_at, None);
             assert!(matches!(
                 query.result,
                 Err(ApiError::CommitUnavailable { .. })
             ));
             let count = db.count(Some(requested), CountOp::filter(filter("color"), BUDGET));
             unchanged(&count, Some(head));
+            assert_eq!(count.receipt.evaluated_at, None);
             assert!(matches!(
                 count.result,
                 Err(ApiError::CommitUnavailable { .. })
@@ -449,9 +461,16 @@ fn query_count_and_unavailable_history_report_the_selected_head() {
 fn boolean_admission_failures_retain_the_selected_head() {
     each_backend(|db| {
         let head = db.commit(db.begin().unwrap()).unwrap();
-        // Database currently caps And/Or nesting at 64 levels.
+        // Database currently caps And/Or/Not nesting at 64 levels.
         let too_deep = (0..65).fold(filter("color"), |child, _| Filter::And(vec![child]));
-        for filter in [Filter::And(vec![]), Filter::Or(vec![]), too_deep] {
+        // A standalone `Not` is admitted; an invalid tree under one is not.
+        let invalid_under_not = Filter::Not(Box::new(Filter::Or(vec![])));
+        for filter in [
+            Filter::And(vec![]),
+            Filter::Or(vec![]),
+            too_deep,
+            invalid_under_not,
+        ] {
             let query = db.query(None, QueryOp::from_filter(filter.clone(), BUDGET));
             let count = db.count(None, CountOp::filter(filter, BUDGET));
             unchanged(&query, Some(head));
@@ -553,6 +572,7 @@ fn paused_database() -> (Database, PausingStore) {
             max_cells: 100,
             max_indexed_cells: 100,
         },
+        0,
         None,
         golemdb_api::PricingConfig::zero(),
     ));
@@ -562,7 +582,17 @@ fn paused_database() -> (Database, PausingStore) {
 
 #[test]
 fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
-    for operation in ["get", "branch get", "query", "count"] {
+    let cases: &[(&str, &[u64])] = &[
+        ("get", &[]),
+        ("branch get", &[]),
+        ("get", &[3, 0]),
+        ("branch get", &[3, 0]),
+        ("get", &[3]),
+        ("branch get", &[3]),
+        ("query", &[3]),
+        ("count", &[3]),
+    ];
+    for &(operation, weight_updates) in cases {
         let (db, store) = paused_database();
         let branch = db.begin().unwrap();
         db.create(branch, create()).result.unwrap();
@@ -572,6 +602,9 @@ fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
         db.delete(deleting, RecordOp::delete(KEY, BUDGET))
             .result
             .unwrap();
+        for &value in weight_updates {
+            db.set_weight(deleting, 1, "read.cell", value).unwrap();
+        }
         let (captured_tx, captured_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
@@ -601,17 +634,47 @@ fn advancing_head_cannot_change_the_context_of_an_inflight_read() {
         captured_rx
             .recv_timeout(READ_TIMEOUT)
             .expect("reader captures its snapshot before the commit");
-        let new_head = db.commit(deleting).unwrap();
-        resume_tx
-            .send(())
-            .expect("resume the reader after the commit");
+        let publisher = db.clone();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let commit = std::thread::spawn(move || {
+            committed_tx.send(publisher.commit(deleting)).unwrap();
+        });
+        // CRUD holds the pricing guard while selecting its storage snapshot.
+        // Only changed prices require exclusion. Data-only and net-zero price
+        // commits must finish while CRUD still holds its pricing read guard.
+        let price = weight_updates.last().copied().unwrap_or(0);
+        let must_wait = price != 0 && matches!(operation, "get" | "branch get");
+        let early = committed_rx.recv_timeout(if must_wait {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        });
+        resume_tx.send(()).expect("resume snapshot/pricing capture");
+        assert_eq!(
+            early.is_ok(),
+            !must_wait,
+            "{operation}, updates {weight_updates:?}: {early:?}"
+        );
+        let new_head = match early {
+            Ok(result) => result.unwrap(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                committed_rx.recv_timeout(READ_TIMEOUT).unwrap().unwrap()
+            }
+            Err(error) => panic!("publication disconnected: {error}"),
+        };
         let outcome = completed_rx
             .recv_timeout(READ_TIMEOUT)
             .expect("reader completes after resuming");
         task.join().unwrap();
+        commit.join().unwrap();
         unchanged(&outcome, Some(old_head));
+        assert_eq!(outcome.receipt.evaluated_at, Some(old_head));
         assert_eq!(outcome.result.unwrap(), 1);
         assert!(new_head > old_head);
+        assert_eq!(
+            db.model_weights(None, None).unwrap().weights["read.cell"],
+            price
+        );
     }
 }
 
@@ -631,6 +694,7 @@ fn inability_to_select_a_snapshot_has_no_pricing_commit() {
     ];
     for call in calls {
         unchanged(&call, None);
+        assert_eq!(call.receipt.evaluated_at, None);
         assert!(matches!(call.result, Err(ApiError::Internal { .. })));
     }
 }

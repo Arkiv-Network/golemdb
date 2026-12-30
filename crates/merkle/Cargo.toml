@@ -6,16 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
 golemdb-storage.workspace = true
-thiserror.workspace = true
-sha3 = "0.10.9"
-blake3 = "1.8.5"
 serde.workspace = true
-serde-saphyr = { version = "1.3", default-features = false, features = ["deserialize"] }
+serde-saphyr.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 criterion.workspace = true
+proptest.workspace = true
 
 [[bench]]
 name = "merkle"

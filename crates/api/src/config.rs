@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use golemdb_cells::CellLimits;
+use golemdb_history::CHANGESET_PREFIX_LEN;
 use golemdb_immutable_data::ImmutableDataConfig;
 use golemdb_index::IndexKey;
 use golemdb_merkle::HashAlgorithm;
 use golemdb_metering::{HostMeteringSchema, PricingConfig};
-use golemdb_pruning::PruningConfig;
+use golemdb_pruning::{PruningConfig, SegmentRetention};
 use golemdb_record::RecordLimits;
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,8 @@ pub struct Genesis {
     pub hash_function: HashAlgorithm,
     pub cell_limits: CellLimits,
     pub record_limits: RecordLimits,
+    /// Minimum number of previous commits every node must retain for the host.
+    pub min_retention: u64,
     /// Initial model 1 and explicit weights; missing weights remain unpriced.
     pub metering: PricingConfig,
     /// None disables immutable storage. Some requires at least one segment.
@@ -36,6 +39,7 @@ impl Genesis {
         hash_function: HashAlgorithm,
         cell_limits: CellLimits,
         record_limits: RecordLimits,
+        min_retention: u64,
         immutable_data: Option<ImmutableDataConfig>,
         metering: PricingConfig,
     ) -> Self {
@@ -43,13 +47,15 @@ impl Genesis {
             hash_function,
             cell_limits,
             record_limits,
+            min_retention,
             immutable_data,
             metering,
         }
     }
 
     pub fn from_yaml(yaml: &str) -> OpenResult<Self> {
-        let genesis: Self = serde_saphyr::from_str(yaml).map_err(OpenError::Yaml)?;
+        let genesis: Self =
+            serde_saphyr::from_str(yaml).map_err(|error| OpenError::Yaml(error.into()))?;
         genesis.validate_immutable_data()?;
         Ok(genesis)
     }
@@ -67,17 +73,16 @@ impl Genesis {
                 "max_cell_name_len must be positive".into(),
             ));
         }
-        // A user cell's longest key is its index key, longer than its cell key
-        // (`recordID ‖ name`). Engine keys are fixed and assumed to fit; metering
-        // cell keys are checked below.
+        // The longest user key is an index key. Its changeset prepends the commit.
         let name = u64::from(limits.max_cell_name_len);
-        let key = IndexKey::max_len(name, limits.max_str_len.into());
+        let max_live_key_len = IndexKey::max_len(name, limits.max_str_len.into());
+        let required_key_len = CHANGESET_PREFIX_LEN as u64 + max_live_key_len;
         // The format reserves 16 KiB for fixed engine values: trie nodes, metadata,
         // root pairs, and canonical single-u16-domain Roaring containers.
         let value = (1 + u64::from(limits.max_bytes_len.max(limits.max_str_len))).max(16 * 1024);
-        if key > max_key as u64 {
+        if required_key_len > max_key as u64 {
             return Err(OpenError::InvalidConfig(format!(
-                "configured cells/index terms need {key}-byte keys; backend supports {max_key}"
+                "configured cells/index changesets need {required_key_len}-byte keys; backend supports {max_key}"
             )));
         }
         if value > max_value as u64 {
@@ -88,9 +93,15 @@ impl Genesis {
         // Reserved pricing names are not subject to user-cell caps, but their
         // actual encodings must fit this backend (including long host names).
         for (key, value) in crate::genesis::pricing_cells(&self.metering) {
-            if key.encode().len() > max_key || value.encoded_bytes().len() > max_value {
+            if key
+                .encode()
+                .len()
+                .checked_add(CHANGESET_PREFIX_LEN)
+                .is_none_or(|len| len > max_key)
+                || value.encoded_bytes().len() > max_value
+            {
                 return Err(OpenError::InvalidConfig(
-                    "metering cells exceed backend key/value limits".into(),
+                    "metering cells or their changesets exceed backend key/value limits".into(),
                 ));
             }
         }
@@ -150,6 +161,38 @@ impl OpenConfig {
         }
     }
 
+    pub(crate) fn validate_pruning(&self) -> OpenResult<()> {
+        let Some(pruning) = &self.pruning else {
+            return Ok(());
+        };
+        if pruning.window() < self.genesis.min_retention {
+            return Err(OpenError::InvalidConfig(format!(
+                "pruning window {} is below genesis min_retention {}",
+                pruning.window(),
+                self.genesis.min_retention
+            )));
+        }
+        for (name, retention) in pruning.segment_retentions() {
+            let declared = (self.genesis.immutable_data.iter())
+                .flat_map(|data| &data.segments)
+                .any(|segment| segment.name == name);
+            if !declared {
+                return Err(OpenError::InvalidConfig(format!(
+                    "pruning names undeclared immutable segment {name}"
+                )));
+            }
+            if let SegmentRetention::Window(window) = retention
+                && window < self.genesis.min_retention
+            {
+                return Err(OpenError::InvalidConfig(format!(
+                    "segment {name} window {window} is below genesis min_retention {}",
+                    self.genesis.min_retention
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub const fn with_mode(mut self, mode: OpenMode) -> Self {
         self.mode = mode;
         self
@@ -166,7 +209,7 @@ impl OpenConfig {
     }
 
     /// Prune inside every commit with `pruning`.
-    pub const fn with_pruning(mut self, pruning: PruningConfig) -> Self {
+    pub fn with_pruning(mut self, pruning: PruningConfig) -> Self {
         self.pruning = Some(pruning);
         self
     }

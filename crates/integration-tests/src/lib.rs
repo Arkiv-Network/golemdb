@@ -1,1 +1,1 @@
-//! Workspace integration tests and backend benchmarks. No production API.
+//! Workspace integration tests. No production API.

@@ -150,8 +150,7 @@ fn metadata_vectors_reverse_validation_and_invalid_ranges() {
         n.to_be_bytes()
     );
     metadata::record_commit_range(&mut tx, 7, 9, n..n + 2).unwrap();
-    let mut range_key = 7u32.to_be_bytes().to_vec();
-    range_key.extend(9u64.to_be_bytes());
+    let range_key = metadata::range_key(7, 9);
     let mut expected = n.to_be_bytes().to_vec();
     expected.extend((n + 2).to_be_bytes());
     assert_eq!(
@@ -644,7 +643,7 @@ fn recovery_resets_a_failed_active_writer_after_transient_sync_failure() {
             .reader()
             .get(
                 &tx,
-                1,
+                0..=1,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &ImmutableDataReadOptions::all()
@@ -768,7 +767,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
                 reader
                     .get(
                         &tx,
-                        9,
+                        0..=9,
                         "events_v1",
                         address,
                         &ImmutableDataReadOptions::columns(["number"])
@@ -781,14 +780,14 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
         }
         assert_eq!(
             reader
-                .rows_of(&tx, 9, "events_v1", 1, &ImmutableDataReadOptions::all())
+                .rows_of(&tx, 0..=9, "events_v1", 1, &ImmutableDataReadOptions::all())
                 .unwrap(),
             vec![row(42)]
         );
         assert!(matches!(
             reader.get(
                 &tx,
-                9,
+                0..=9,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(1),
                 &ImmutableDataReadOptions::all()
@@ -805,7 +804,7 @@ fn committed_reader_ignores_unflushed_and_partial_tails_without_flushing_writer(
             reader
                 .get(
                     &tx,
-                    9,
+                    0..=9,
                     "events_v1",
                     ImmutableDataAddress::Ordinal(0),
                     &ImmutableDataReadOptions::all()
@@ -844,7 +843,7 @@ fn reader_keeps_directory_owned_after_writer_drops() {
     assert_eq!(
         last.get(
             &db.begin_read().unwrap(),
-            1,
+            0..=1,
             "events_v1",
             ImmutableDataAddress::Ordinal(0),
             &ImmutableDataReadOptions::all()
@@ -884,7 +883,7 @@ fn committed_reader_decodes_high_expansion_columns_and_preserves_projection_orde
         let selected = reader
             .get(
                 &tx,
-                1,
+                0..=1,
                 "events_v1",
                 ImmutableDataAddress::Ordinal(0),
                 &ImmutableDataReadOptions::columns(["body", "number"]),
@@ -901,4 +900,359 @@ fn committed_reader_decodes_high_expansion_columns_and_preserves_projection_orde
             ["body", "number"]
         );
     }
+}
+
+#[test]
+fn segment_floors_never_decrease_or_exceed_the_head() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    assert_eq!(metadata::floor(&tx, 0, 0).unwrap(), 0);
+    assert_eq!(metadata::raise_floor(&mut tx, 0, 5).unwrap(), 5);
+    assert_eq!(metadata::raise_floor(&mut tx, 0, 3).unwrap(), 5);
+    assert_eq!(metadata::floor(&tx, 0, 5).unwrap(), 5);
+    assert_eq!(metadata::floor(&tx, 1, 9).unwrap(), 0);
+    assert!(matches!(
+        metadata::floor(&tx, 0, 4),
+        Err(ImmutableDataStorageError::Corrupt(
+            "segment floor exceeds published head"
+        ))
+    ));
+}
+
+#[test]
+fn rebinding_a_key_moves_it_to_the_newer_row() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    let key = ImmutableDataKey([3; 32]);
+    metadata::bind_key(&mut tx, 7, key, 1).unwrap();
+    metadata::bind_key(&mut tx, 7, key, 4).unwrap();
+    assert_eq!(metadata::ordinal_for_key(&tx, 7, key).unwrap(), Some(4));
+    assert_eq!(metadata::key_for_ordinal(&tx, 7, 1).unwrap(), None);
+    assert_eq!(metadata::key_for_ordinal(&tx, 7, 4).unwrap(), Some(key));
+    assert!(matches!(
+        metadata::bind_key(&mut tx, 7, ImmutableDataKey([5; 32]), 4),
+        Err(ImmutableDataStorageError::AlreadyExists)
+    ));
+}
+
+#[test]
+fn recovery_ranges_may_start_above_zero_only_before_the_floor() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    metadata::record_commit_range(&mut tx, 0, 5, 2..3).unwrap();
+    metadata::record_commit_range(&mut tx, 0, 9, 3..4).unwrap();
+    assert!(matches!(
+        metadata::recovery_ranges(&tx, 0, 9, 4, 5),
+        Err(ImmutableDataStorageError::Corrupt(
+            "noncontiguous published ranges"
+        ))
+    ));
+    assert_eq!(
+        metadata::recovery_ranges(&tx, 0, 9, 4, 6).unwrap(),
+        [(4, 2..3), (8, 3..4)].into()
+    );
+    // Spans wholly before the floor are left out, except the newest.
+    for floor in [8, 13] {
+        assert_eq!(
+            metadata::recovery_ranges(&tx, 0, 9, 4, floor).unwrap(),
+            [(8, 3..4)].into()
+        );
+    }
+}
+
+#[test]
+fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
+    // Each step appends rows at a commit; the shard span is 4 commits.
+    let steps = [(1, 2), (2, 1), (5, 1), (9, 1)];
+    let head = 13;
+    // (floor, kept shard starts, whether metadata was pruned first). Pruning
+    // removes the ranges before the last one before the floor: commit 1 for
+    // floor 3, commits 1 and 2 for floor 9, commits 1, 2 and 5 for floor 13.
+    let cases: [(u64, &[u64], bool); 4] = [
+        (3, &[0, 4, 8], true),
+        (9, &[8], false),
+        (9, &[8], true),
+        (13, &[8], true),
+    ];
+    for (floor, kept, pruned) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MemoryStore::new();
+        let mut storage =
+            ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+                .unwrap();
+        let mut tx = db.begin_write().unwrap();
+        let mut end = 0;
+        let mut appended = Vec::new();
+        for (commit, rows) in steps {
+            for _ in 0..rows {
+                storage.append("events_v1", commit, &row(end)).unwrap();
+                appended.push((commit, end));
+                end += 1;
+            }
+            let first = end - rows;
+            storage
+                .record_commit_range(&mut tx, "events_v1", commit, first..end)
+                .unwrap();
+        }
+        storage.sync().unwrap();
+        metadata::raise_floor(&mut tx, 0, floor).unwrap();
+        if pruned {
+            metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(storage);
+
+        let mut storage =
+            ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+                .unwrap();
+        storage.recover(&db.begin_read().unwrap(), head).unwrap();
+        for start in [0, 4, 8] {
+            assert_eq!(
+                path(dir.path(), start).exists(),
+                kept.contains(&start),
+                "{floor} {pruned}"
+            );
+        }
+        assert_eq!(
+            storage.end_ordinal("events_v1").unwrap(),
+            end,
+            "{floor} {pruned}"
+        );
+        // Every row of a kept file survives, including its swept prefix.
+        for &(commit, ordinal) in &appended {
+            if kept.contains(&(commit / 4 * 4)) {
+                assert_eq!(number(&storage, ordinal), ordinal, "{floor} {pruned}");
+            }
+        }
+        assert_eq!(storage.append("events_v1", 13, &row(end)).unwrap(), end);
+        assert_eq!(number(&storage, end), end);
+    }
+}
+
+#[test]
+fn reads_before_the_floor_are_refused_before_and_after_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryStore::new();
+    let mut storage =
+        ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+            .unwrap();
+    let key = |n: u64| ImmutableDataKey([n as u8; 32]);
+    let mut tx = db.begin_write().unwrap();
+    // Commit 1 appends rows 0 and 1, commit 5 row 2, commit 9 row 3.
+    for (commit, ordinals) in [(1, 0..2), (5, 2..3), (9, 3..4)] {
+        for ordinal in ordinals.clone() {
+            storage.append("events_v1", commit, &row(ordinal)).unwrap();
+            storage
+                .bind_key(&mut tx, "events_v1", key(ordinal), ordinal)
+                .unwrap();
+        }
+        storage.sync().unwrap();
+        storage
+            .record_commit_range(&mut tx, "events_v1", commit, ordinals)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let (head, floor) = (9, 9);
+    let check = |storage: &ImmutableDataStorage| {
+        let reader = storage.reader();
+        let tx = db.begin_read().unwrap();
+        let all = ImmutableDataReadOptions::all();
+        let get = |address| reader.get(&tx, floor..=head, "events_v1", address, &all);
+        for ordinal in 0..3 {
+            assert!(matches!(
+                get(ImmutableDataAddress::Ordinal(ordinal)),
+                Err(ImmutableDataStorageError::Pruned)
+            ));
+            assert!(matches!(
+                get(ImmutableDataAddress::Key(key(ordinal))),
+                Err(ImmutableDataStorageError::NotFound)
+            ));
+        }
+        assert_eq!(get(ImmutableDataAddress::Ordinal(3)).unwrap(), row(3));
+        assert_eq!(get(ImmutableDataAddress::Key(key(3))).unwrap(), row(3));
+        for commit in [1, 5, 8] {
+            assert!(matches!(
+                reader.rows_of(&tx, floor..=head, "events_v1", commit, &all),
+                Err(ImmutableDataStorageError::Pruned)
+            ));
+        }
+        assert_eq!(
+            reader
+                .rows_of(&tx, floor..=head, "events_v1", 9, &all)
+                .unwrap(),
+            [row(3)]
+        );
+    };
+    check(&storage);
+    // Prune commit 1's range and the keys of rows 0 to 2, keeping commit 5's
+    // range as the last before the floor, then let recovery delete the files of
+    // spans 0 and 4.
+    let mut tx = db.begin_write().unwrap();
+    metadata::raise_floor(&mut tx, 0, floor).unwrap();
+    metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
+    tx.commit().unwrap();
+    drop(storage);
+    let mut storage =
+        ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+            .unwrap();
+    storage.recover(&db.begin_read().unwrap(), head).unwrap();
+    assert!(!path(dir.path(), 0).exists() && !path(dir.path(), 4).exists());
+    check(&storage);
+    // Here a read below `earliest` reaches the deleted file, and gets `Pruned`.
+    assert!(matches!(
+        storage.reader().get(
+            &db.begin_read().unwrap(),
+            0..=head,
+            "events_v1",
+            ImmutableDataAddress::Ordinal(0),
+            &ImmutableDataReadOptions::all()
+        ),
+        Err(ImmutableDataStorageError::Pruned)
+    ));
+}
+
+#[test]
+fn prune_drops_ranges_and_keys_before_the_floor_but_the_last_range() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    let key = |n: u64| ImmutableDataKey([n as u8; 32]);
+    for (commit, range) in [(1, 0..2), (2, 2..3), (5, 3..4), (9, 4..5)] {
+        for ordinal in range.clone() {
+            metadata::bind_key(&mut tx, 0, key(ordinal), ordinal).unwrap();
+        }
+        metadata::record_commit_range(&mut tx, 0, commit, range).unwrap();
+    }
+    assert_eq!(metadata::prune(&mut tx, 0, 0, 100).unwrap(), 0);
+    assert_eq!(metadata::prune(&mut tx, 0, 1, 100).unwrap(), 0);
+    // Floor 9 prunes commits 1, 2 and 5; commit 5's range is the last before it.
+    // A cap of four rows deletes the ranges of commits 1 and 2, then one key.
+    assert_eq!(metadata::prune(&mut tx, 0, 9, 4).unwrap(), 4);
+    assert_eq!(metadata::commit_range(&tx, 0, 1).unwrap(), None);
+    assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(0)).unwrap(), None);
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), Some(1));
+    // Then the keys of rows 1 to 3.
+    assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 6);
+    assert_eq!(metadata::prune(&mut tx, 0, 9, 100).unwrap(), 0);
+    assert_eq!(metadata::commit_range(&tx, 0, 5).unwrap(), Some(3..4));
+    assert_eq!(metadata::commit_range(&tx, 0, 9).unwrap(), Some(4..5));
+    for ordinal in 0..4 {
+        assert_eq!(
+            metadata::ordinal_for_key(&tx, 0, key(ordinal)).unwrap(),
+            None
+        );
+        assert_eq!(metadata::key_for_ordinal(&tx, 0, ordinal).unwrap(), None);
+    }
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(4)).unwrap(), Some(4));
+    // Recovery and reads still find where the kept ordinals start.
+    assert_eq!(metadata::end_ordinal_at(&tx, 0, 8).unwrap(), 4);
+    assert_eq!(
+        metadata::recovery_ranges(&tx, 0, 9, 4, 9).unwrap(),
+        [(8, 4..5)].into()
+    );
+}
+
+#[test]
+fn metadata_lookups_enforce_visibility_before_key_cleanup_finishes() {
+    let store = MemoryStore::new();
+    let mut tx = store.begin_write().unwrap();
+    let key = |n: u8| ImmutableDataKey([n; 32]);
+    for n in 0..3 {
+        metadata::bind_key(&mut tx, 0, key(n), u64::from(n)).unwrap();
+    }
+    metadata::record_commit_range(&mut tx, 0, 1, 0..2).unwrap();
+    metadata::record_commit_range(&mut tx, 0, 2, 2..3).unwrap();
+    metadata::raise_floor(&mut tx, 0, 2).unwrap();
+    // The batch limit allows deletion of just one forward/reverse pair.
+    assert_eq!(metadata::prune(&mut tx, 0, 2, 2).unwrap(), 2);
+    tx.commit().unwrap();
+
+    // No physical rows exist. Both lookups need only the published metadata.
+    let reader = ImmutableDataStorage::in_memory(config(ImmutableDataCompression::None), [7; 32])
+        .unwrap()
+        .reader();
+    let tx = store.begin_read().unwrap();
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(1)).unwrap(), Some(1));
+    assert!(matches!(
+        reader.ordinal_of(&tx, 2..=2, "events_v1", key(1)),
+        Err(ImmutableDataStorageError::NotFound)
+    ));
+    assert_eq!(
+        reader.ordinal_of(&tx, 2..=2, "events_v1", key(2)).unwrap(),
+        2
+    );
+    assert_eq!(reader.range_of(&tx, 2..=2, "events_v1", 2).unwrap(), 2..3);
+}
+
+#[test]
+fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryStore::new();
+    let mut storage =
+        ImmutableDataStorage::open(config(ImmutableDataCompression::None), [7; 32], dir.path())
+            .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    // Commits 1, 5 and 9 append rows 0, 1 and 2, one span (of 4 commits) each.
+    for (ordinal, commit) in [1, 5, 9].into_iter().enumerate() {
+        let ordinal = ordinal as u64;
+        storage.append("events_v1", commit, &row(ordinal)).unwrap();
+        storage
+            .bind_key(
+                &mut tx,
+                "events_v1",
+                ImmutableDataKey([ordinal as u8; 32]),
+                ordinal,
+            )
+            .unwrap();
+        storage
+            .record_commit_range(&mut tx, "events_v1", commit, ordinal..ordinal + 1)
+            .unwrap();
+    }
+    storage.sync().unwrap();
+    tx.commit().unwrap();
+    // A reader whose snapshot predates the floor still reads every row.
+    let reader = storage.reader();
+    let tx = db.begin_read().unwrap();
+    let all = ImmutableDataReadOptions::all();
+    let get = |ordinal| {
+        reader.get(
+            &tx,
+            0..=9,
+            "events_v1",
+            ImmutableDataAddress::Ordinal(ordinal),
+            &all,
+        )
+    };
+    assert_eq!(get(0).unwrap(), row(0));
+    // Floor 13 puts every span before it; the newest file stays, unread.
+    let mut write = db.begin_write().unwrap();
+    metadata::raise_floor(&mut write, 0, 13).unwrap();
+    write.commit().unwrap();
+    assert_eq!(
+        storage
+            .delete_pruned_files(&db.begin_read().unwrap(), 13)
+            .unwrap(),
+        2
+    );
+    for (start, kept) in [(0, false), (4, false), (8, true)] {
+        assert_eq!(path(dir.path(), start).exists(), kept);
+    }
+    for ordinal in 0..3 {
+        assert!(matches!(
+            get(ordinal),
+            Err(ImmutableDataStorageError::Pruned)
+        ));
+    }
+    // A key that snapshot resolves to a deleted row is not found.
+    assert!(matches!(
+        reader.get(
+            &tx,
+            0..=9,
+            "events_v1",
+            ImmutableDataAddress::Key(ImmutableDataKey([0; 32])),
+            &all
+        ),
+        Err(ImmutableDataStorageError::NotFound)
+    ));
+    assert_eq!(storage.append("events_v1", 13, &row(3)).unwrap(), 3);
 }

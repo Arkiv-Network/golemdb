@@ -50,6 +50,7 @@ fn seed(store: &impl Store) {
         index: RootRef::Empty,
     };
     init_head(&mut tx, &empty, &Keccak256Hasher).unwrap();
+    golemdb_pruning::Pruner::initialize(&mut tx).unwrap();
     tx.commit().unwrap();
 }
 fn read(
@@ -60,7 +61,7 @@ fn read(
     options: &ImmutableDataReadOptions,
 ) -> golemdb_branch::Result<ImmutableDataRow> {
     let tx = store.begin_read()?;
-    Ok(reader.get(&tx, read_head(&tx)?.get(), segment, address, options)?)
+    Ok(reader.get(&tx, 0..=read_head(&tx)?.get(), segment, address, options)?)
 }
 fn rows_of(
     store: &impl Store,
@@ -70,7 +71,13 @@ fn rows_of(
     options: &ImmutableDataReadOptions,
 ) -> golemdb_branch::Result<Vec<ImmutableDataRow>> {
     let tx = store.begin_read()?;
-    Ok(reader.rows_of(&tx, read_head(&tx)?.get(), segment, commit.get(), options)?)
+    Ok(reader.rows_of(
+        &tx,
+        0..=read_head(&tx)?.get(),
+        segment,
+        commit.get(),
+        options,
+    )?)
 }
 fn number(store: &impl Store, reader: &ImmutableDataReader, n: u64) -> u64 {
     read(
@@ -400,16 +407,24 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     let id = b.begin().unwrap();
     b.immutable_data_append(id, "events", Some(key(2)), row(2))
         .unwrap();
+    // Staged twice: the key binds to this later row.
+    b.immutable_data_append(id, "events", Some(key(2)), row(4))
+        .unwrap();
     b.immutable_data_append(id, "receipts", Some(key(2)), row(3))
         .unwrap();
     let cell = CellKey::new(64, CellNameRef::raw(b"retry"));
     b.write(id, |cells| {
-        cells.put(cell.clone(), CellValue::from_u64(9));
+        cells.put(
+            cell.clone(),
+            CellValue::from_u64(9)
+                .with_kind(golemdb_cells::CellKind::Attribute)
+                .unwrap(),
+        );
         Ok::<_, ()>(())
     })
     .unwrap();
-    // Fail the reverse key insert after the physical append and forward insert.
-    store.faults.key_inserts.store(2, Ordering::SeqCst);
+    // Fail the reverse key insert after the physical append and forward put.
+    store.faults.key_inserts.store(1, Ordering::SeqCst);
     assert!(matches!(
         b.commit(id),
         Err(BranchError::ImmutableData(
@@ -423,6 +438,37 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), None);
     assert_eq!(metadata::commit_range(&tx, 0, 2).unwrap(), None);
     assert_eq!(tx.get(tables::CELL, &cell.encode()).unwrap(), None);
+    assert_eq!(tx.get(tables::CELL_HISTORY, &cell.encode()).unwrap(), None);
+    let index_key = golemdb_index::IndexKey {
+        term: golemdb_index::IndexTerm::new(
+            "retry",
+            CellType::Uint(Width::W8),
+            &9u64.to_be_bytes(),
+        )
+        .unwrap(),
+        container_id: golemdb_index::ContainerId::new(0).unwrap(),
+    };
+    assert_eq!(
+        tx.get(golemdb_index::tables::INDEX_HISTORY, &index_key.encode())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.get(
+            tables::CELL_CHANGE_SET,
+            &golemdb_history::changeset_key(2, &cell.encode())
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.get(
+            golemdb_index::tables::INDEX_CHANGE_SET,
+            &golemdb_history::changeset_key(2, &index_key.encode())
+        )
+        .unwrap(),
+        None
+    );
     drop(tx);
     // Failure after all file fsyncs must roll back both segment tails.
     store.faults.mode.store(1, Ordering::SeqCst);
@@ -436,7 +482,48 @@ fn failures(store: impl Store + Clone + 'static, path: &Path) {
     // A reported commit error with a published result is success, not rollback.
     store.faults.mode.store(2, Ordering::SeqCst);
     assert_eq!(b.commit(id).unwrap().get(), 2);
+    let tx = store.begin_read().unwrap();
+    assert_eq!(
+        tx.get(
+            tables::CELL_CHANGE_SET,
+            &golemdb_history::changeset_key(2, &cell.encode())
+        )
+        .unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(
+        tx.get(
+            golemdb_index::tables::INDEX_CHANGE_SET,
+            &golemdb_history::changeset_key(2, &index_key.encode())
+        )
+        .unwrap(),
+        Some(vec![])
+    );
+    assert!(
+        golemdb_cells::CellReader::at(&tx, 1)
+            .get(&cell)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        golemdb_index::IndexReader::at(&tx, 1)
+            .container(&index_key)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        golemdb_index::IndexReader::at(&tx, 2)
+            .container(&index_key)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [64]
+    );
     assert_eq!(number(&store, &reader, 1), 2);
+    let tx = store.begin_read().unwrap();
+    assert_eq!(metadata::ordinal_for_key(&tx, 0, key(2)).unwrap(), Some(2));
+    drop(tx);
     assert!(matches!(b.branch_info(id), Err(BranchError::HandleInvalid)));
 }
 #[test]
@@ -660,7 +747,7 @@ fn concurrent_visibility(
     assert!(matches!(
         reader.get(
             &old,
-            old_commit,
+            0..=old_commit,
             "events",
             ImmutableDataAddress::Ordinal(u64::from(baseline)),
             &ImmutableDataReadOptions::all()
@@ -670,7 +757,7 @@ fn concurrent_visibility(
     assert!(matches!(
         reader.get(
             &old,
-            old_commit,
+            0..=old_commit,
             "events",
             ImmutableDataAddress::Key(key(baseline + 1)),
             &ImmutableDataReadOptions::all()

@@ -80,6 +80,7 @@ The metering layer itself (property 7 in §1) is out of scope here: it is specif
   - [The Cell Key](#the-cell-key)
   - [Record Identity: the `#key` Cell](#record-identity-the-key-cell)
   - [Record Shape: the `#meta` Cell](#record-shape-the-meta-cell)
+  - [Record Shape: the `#is_live` Cell](#record-shape-the-is_live-cell)
   - [Cell Names](#cell-names)
   - [Cell Kinds and Types](#cell-kinds-and-types)
   - [Benefits and Trade-offs of the Cell Decomposition](#benefits-and-trade-offs-of-the-cell-decomposition)
@@ -213,7 +214,7 @@ is built to deliver.
 | 2   | **Filtering and querying**       | Records are queryable by cell value, with equality, **range** and **prefix** predicates, plus sorting and paging — served by a reverse index over index terms rather than by scanning ([§5](#5-indexing-cells-for-filtering)).           |
 | 3   | **State commitment with proofs** | Every state has a single 32-byte root, and any cell or index term in it can be proved against that root to a party holding nothing but the root ([§8](#8-state-commitment-and-global-root)).                                             |
 | 4   | **Determinism**                  | The same content written in the same order yields byte-identical state and therefore an identical commitment, on every implementation and every machine — which is what makes the root agreeable between mutually distrusting parties.   |
-| 5   | **History within a retention window** | Every state within the retention window is retained and directly addressable: point-in-time reads and queries at any commit in the window, and proofs against the root as of that commit, without replaying intermediate states ([§7](#7-point-in-time-history)). The minimum window is the instance parameter `#minRetention`, in commits ([§4](#params-recordid-0)); beyond it the consensus-path API refuses a historical read identically on every node, whatever a node retains. Longer history is served by a separate archival surface, not yet designed. Mechanism: `CHANGES.md` D05. |
+| 5   | **History within a retention window** | Every state within the retention window is retained and directly addressable: point-in-time reads and queries at any commit in the window, and proofs against the root as of that commit, without replaying intermediate states ([§7](#7-point-in-time-history)). The host sets the deployment-wide minimum `#minRetention` in commits ([§4](#params-recordid-0)) to cover its consensus requirements, including reorg depth. Each node may retain more and serve older historical reads through the same API according to its local window and available history. |
 | 6   | **Branches**                     | Several write transactions run concurrently over the head state, each seeing its own work in progress, with reversible checkpoints inside them and exactly one winner at commit.                                                         |
 | 7   | **Budget-bounded execution**     | Every data-plane operation is priced in cost units against a versioned schedule and capped by a caller-supplied budget: exceeding it aborts with the cost spent and **no partial results**, so no call can consume unbounded work.       |
 
@@ -691,6 +692,39 @@ proof of that subtree at commit _c_ shows that a whole-record read at _c_ withho
 is not needed for it. Projections use per-name non-inclusion proofs, and index queries are a
 separate question (D06).
 
+### Record Shape: the `#is_live` Cell
+
+Every user record carries a third reserved cell, a liveness marker. It is the one engine cell that
+is an `attribute`, so the index holds the set of live user records:
+
+```
+Cell:  recordID ‖ "#is_live"                          →   typeTag(attribute, bool) ‖ 0x01
+Term:  "#is_live" ‖ 0x00 ‖ typeTag(attribute, bool) ‖ 0x01   →   every live user record's ID
+```
+
+A negation needs a set to subtract from. Inside an `And`, after its first child, the running set
+serves; a standalone `Not`, anywhere else, subtracts from this term's postings: every live record
+(product decision P08).
+
+- **A `bool`, always `true`.** The value only has to be the same for every live record, so its one
+  term lists them all. `bool` is the smallest attribute type, one payload byte against four for
+  the narrowest integer, and its codec rejects any byte but `0x00` and `0x01`. Only `true` is valid:
+  a `false`, or any other value, is corrupt state.
+- **User records only.** System and admin records carry no `#is_live`, as they carry no `#meta`.
+- **Engine-maintained.** `create` writes it, `delete` removes it with the record, and seal
+  derives its postings from the cell diff as for any attribute. The name starts with `#`, so no user
+  cell can take it and the data plane cannot write it. A filter or sort key cannot name it either:
+  the engine reads the term itself. Seal rejects any other `#is_live` write as a broken invariant:
+  a value other than the attribute `true`, a field `true` included, or a marker on a system or
+  admin record.
+- **The only indexed engine name.** An index term's name is a user name or `#is_live`. Any other
+  engine cell is a `field`, and an indexed one is rejected at seal as a broken invariant.
+- **Charged as a system cell**, together with its term's join on `create` and leave on `delete`
+  ([metering](golemdb-metering.md#record-model)). It is not counted in `#meta`.
+- **Read with `get`**: a full read includes `#is_live`, so a whole-record read still withholds no
+  cell. It returns the fixed value without reading it, and charges its bytes. `delete` reads it
+  before removing it: a missing or different `#is_live` on a live record is corrupt state.
+
 ### Cell Names
 
 User-supplied cell names follow an ASCII identifier grammar. The length cap is `#maxCellNameLen`, a
@@ -1035,7 +1069,7 @@ anything, roots before it can prove anything, and mappings last.
 | `#maxRecordCells` | `u32` (BE) | cap on user cells per user record ([metering D5](golemdb-metering.md#d5-record-shape-and-deletion-bound)) |
 | `#maxRecordIndexedCells` | `u32` (BE) | cap on `attribute` cells per user record ([metering D5](golemdb-metering.md#d5-record-shape-and-deletion-bound)) |
 | `#minActivationDelay` | `u32` (BE) | minimum commits between installing a metering model and its activation: install requires `A ≥ head + 1 + #minActivationDelay` ([`@meteringModel`](#meteringmodel-recordid-32), metering D9) |
-| `#minRetention`   | `u64` (BE) | minimum retention window, in commits: the consensus-path API refuses reads at commits before `head − #minRetention`, identically on every node ([§1](#1-fundamentals) property 5; mechanism D05) |
+| `#minRetention`   | `u64` (BE) | host-defined minimum number of previous commits each node must retain in addition to head. A node's configured pruning window must be at least this large. Historical reads use the node's own supported interval ([§1](#1-fundamentals) property 5). |
 | `#shardSpan`      | `u64` (BE) | commits per segment shard file ([§11](#genesis-declaration)) |
 | `#immutableDataSegments` | layout open (D09) | segment declarations `(name, columns, compression)` ([§11](#genesis-declaration)) |
 
@@ -1089,7 +1123,7 @@ single-winner commit — no bespoke allocator rules.
 
 `#liveCells` and `#indexTerms` are the **global counters** from which metering derives the modeled
 trie depth ([metering D3](golemdb-metering.md#d3-write-metering-and-modeled-trie-depth)). They
-count every leaf of each trie, across all record classes — user cells, `#key` and `#meta` cells,
+count every leaf of each trie, across all record classes — user cells, `#key`, `#meta` and `#is_live` cells,
 bindings, root history, weights, and these counters themselves — because the depth they model is
 the depth of the whole trie. They are not per-record counts; those are in
 [`#meta`](#record-shape-the-meta-cell). The engine updates them once per commit, from the net diff
@@ -1160,10 +1194,10 @@ trailing name):
 - **Staging for free.** The pending model's weights are built up in advance under its own
   `modelVersion` prefix, invisible to pricing until `@meteringModel` flips — and a name whose
   _meaning_ changed across models can never silently reuse the old value.
-- **Tuning is a `patch`,** effective next commit; the superseded weight lands in the change-set, so
-  the engine's own history mechanism versions the weights and no explicit weight-version scheme is
-  needed. The flip side, accepted deliberately: deep pricing audit is a _historical_ read, and past
-  the retention window it becomes an archival-node service.
+- **Tuning uses `set_weight`,** effective after a successful commit; the superseded weight lands in
+  the change-set, so the engine's own history mechanism versions the weights and no explicit
+  weight-version scheme is needed. The flip side, accepted deliberately: deep pricing audit is a
+  _historical_ read, and past the retention window it becomes an archival-node service.
 - **Weight names are a fixed list coded with each code version (`G`, `H`).** A patch of the active model
   that names a weight its code does not declare, or removes one, is reverted with
   `InvalidArgument`. At a new model's activation, a declared weight without a value is
@@ -1172,7 +1206,7 @@ trailing name):
 
 **Lifecycle rules, spanning the two records:**
 
-1. **Install, then validate at activation.** Creating model `v+1` writes, in one admin commit, its
+1. **Install, then validate at activation.** Creating model `v+1` writes, in one commit, its
    `@meteringModel` entry with activation `A ≥ head + 1 + #minActivationDelay` and its `@modelWeight` set. At
    install, only what _any_ node can check is checked — `v+1` > current, `A` within that bound,
    cells parseable — because a node not yet
@@ -1181,9 +1215,10 @@ trailing name):
    is unpriced rather than failing the activation, so nothing halts or splits and the admin
    repairs it with a patch; nodes not running code for its `G` and `H` halt at `A` ("upgrade
    required"); a model on the active `(G, H)` changes weights only and halts no node.
-2. **Current model → immediate only.** Weight patches on the active model take effect at the next
-   commit; there is no future scheduling for the current model, so no queue of pending tweaks can
-   race or contradict. Future work is staged only under the pending model's prefix.
+2. **Current model → immediate only.** Weight patches on the active model take effect after the
+   commit containing them succeeds; there is no future scheduling for the current model, so no
+   queue of pending tweaks can race or contradict. Future work is staged only under the pending
+   model's prefix.
 3. **Priced at branch base, never re-priced.** An operation applies the model and weights live at its
    branch's base commit, and the receipt records that commit. This keeps pricing deterministic for
    branches in flight when a change lands.
@@ -1258,14 +1293,10 @@ Left to the host, by design:
 
 Ergonomics that make the invariants easy to honour — not security boundaries:
 
-- **Separate handles.** `open()` returns a data handle and a metering/admin handle; the host wires
-  each where it belongs (the embedded analogue of a migrations user vs. an app user). Admin
-  operations take no branch — each forms its own single-purpose commit — which makes the next rule
-  structural rather than validated.
-- **No mixing.** A commit contains either admin operations or data operations, never both (the
-  commit-level analogue of activating fork rules only at block boundaries). Every commit is
-  homogeneous: pricing and model changes exist only _between_ data commits, an admin change can never
-  hide inside a data batch, and "which operations in this commit saw the new weights" is unaskable.
+- **Branch-scoped weight updates.** `set_weight` uses the ordinary database handle and a branch.
+  A branch may contain both data operations and weight updates; the host controls access to the
+  metering API. All calls on the branch use its committed base's prices, and the new weights take
+  effect only after the commit succeeds.
 - **Read-only opens.** MDBX's `RDONLY` mode is inherited directly: query-serving replicas and tooling
   open the environment read-only and are physically unable to write (the reth pattern — node process
   `RW`, CLI and external readers `RO`). The one operational caveat is MDBX's: a long-lived read
@@ -1327,7 +1358,9 @@ To support filtering queries on cell values (`WHERE Price = 100`, `WHERE Price >
 Price <= 500`), the engine maintains an index over those values in the `Index` table. Each row holds
 one bounded Roaring container of the records matching an _index term_, so a term's posting list is
 the run of rows the term prefixes; `IndexTrie` commits to every container
-([§6](#6-merkleizing-the-posting-list)).
+([§6](#6-merkleizing-the-posting-list)). Besides user attributes, the index holds one engine term:
+`#is_live = true`, which lists every live user record
+([§3](#record-shape-the-is_live-cell)).
 
 > **Notation.** `WHERE …`, `SELECT …`, `FIND RECORDS … AT COMMIT …` and similar fragments throughout
 > this document are illustrative pseudo-syntax for a predicate, projection or historical read. Golem
@@ -1409,6 +1442,11 @@ motivated strongly enough to be worth its complexity:
   metered as a flat cost per container touched, with no need to account for how long the posting list
   behind it is. Cost then scales with how many containers a write touches rather than with how many
   records already match the term — a far easier quantity to price deterministically.
+- **Confined reads.** A query intersects or subtracts most posting lists with a running set
+  already in hand, and only the containers in that set's regions can change the result. Keyed by
+  `term ‖ hi48`, those containers are reached by a seek each and the rest are skipped, so a
+  selective first condition makes every later one cheap, however long its posting list
+  ([query proposal](query-proposal.md#execution-rules-normative), rule 3).
 
 Accordingly, the engine splits the bitmap into **16-bit Roaring containers**, one `Index` row each,
 keyed by the term and the container's region, and commits each container as a leaf of `IndexTrie`
@@ -3512,11 +3550,11 @@ onto chapters.
 
 | ID | Question | Where it bites |
 | --- | --- | --- |
-| D01 | How predicates combine (conjunction only, ordered DNF, negation, match-all); bounds on groups, predicates, nesting; cost shape; whether a negated literal matches records where the cell is absent or of another type (MongoDB-style, recommended) or only records that have it (SQL-style) | §5 |
+| D01 | How predicates combine (conjunction only, ordered DNF, negation, match-all); bounds on groups, predicates, nesting; cost shape; whether a negated literal matches records where the cell is absent or of another type (MongoDB-style, recommended) or only records that have it (SQL-style). Both are offered: `Not` is MongoDB-style, the `Neq` leaf SQL-style, and `!=` compiles to `Neq` | §5 |
 | D02 | `rewind(to)` is **not in v1** (decided 2026-09-30), but its semantics are to be specified now, so the feature can be enabled later without a contract change. Open: what it undoes (cells, index, tries, history, `#roots`, segments); ordering across MDBX and segments; what happens to handles, cursors and caches; commit identity after rewind | §10, §11 |
 | D03 | Crash recovery: restart from the `Superblock` head; segment truncation; behaviour on segment-fsync or MDBX-write failure; retry idempotence; already-issued receipts | §10, §11 |
 | D04 | Concurrency contract: one MDBX read snapshot per branch and per query; where the commit guard's critical section starts relative to segment appends; arbitration of two sealed candidates | §10 |
-| D05 | Retention. **Decided (P06):** the minimum window is `#minRetention`, in commits, in `#params`, and the consensus path refuses beyond it on every node. Open: which structures survive per read class (point, filtered, proof, segments); earliest supported commit; reader and cursor protection from GC; `Pruned` vs `NotFound`; discovering terms and cell names deleted since T; where a shard's starting mark survives once the previous system-segment shard is pruned | §7, §11, §13 |
+| D05 | Retention. The deployment sets `#params.#minRetention` in commits. Every node's pruning window must cover that minimum. Historical reads can reach further on nodes that retain more. Open: which structures survive per read class (point, filtered, proof, segments); earliest supported commit; reader and cursor protection from GC; `Pruned` vs `NotFound`; discovering terms and cell names deleted since T; where a shard's starting mark survives once the previous system-segment shard is pruned | §7, §11, §13 |
 | D06 | Proof scope: which classes are proven (membership, non-inclusion; not range completeness — though whole-record completeness follows from a proof of the record's `CellTrie` subtree, [§3](#record-shape-the-meta-cell)); how the server obtains a mismatching virtual leaf's tagged value at head and historically; cost | §8 |
 | D07 | Branch transitions: delete visibility over real overlay values; the net diff with restored or no-op entries after rollback; history of cancelled changes; create-then-delete in one commit | §10 |
 | D09 | The normative encoding profile: Roaring version, container selection and run-opt rule; odd-nibble padding; `EMPTY_ROOT`; `typeTag` for reserved-record layouts; the absent pre-image encoding for `IndexChangeSet`; `bool` byte forms; the shipped type-id map; change-set key caps | §2, §3, §4, §6, §8 |
@@ -3527,11 +3565,10 @@ onto chapters.
 | D17 | Are segment columns typed? As written, no: a column is raw bytes and the application owns the format, which keeps the engine ignorant of what a receipt is. The alternative declares a §3 type per column, so a column carries a `typeTag` as a cell does — self-describing segments, tooling without application code, a complete record/cell parallel — at the cost of dragging the type system into a structure built for opaque payloads and pinning at genesis an encoding the application may want to version independently | §11 |
 | D19 | Per-commit log digest (requirement SE-1): how a digest of each segment's appended rows is defined, and whether the engine commits it (lag-one, in `#logDigests`, record 5) or the host does | §4, §11 |
 | D21 | Content addressing for large values: store a large `bytes` (or `str`) value once under its hash, with the cell holding its length and hash, so repeated values are stored only once and record scans can skip payloads. Worth it only if large repeated values are common; costs a second row per such cell, reference counting or garbage collection, and changes to history, change sets and proofs | §3, §7, §8 |
-| P08 | **Standalone negation.** Arkiv's live DSL accepts `status != "open"` and `!` on its own; the API admits negated literals; nothing here says what a negation-only query is a complement *of*. Beside a positive predicate, negation is set difference from the running intermediate and needs nothing new. Standalone negation, `EXISTS` and match-all all need a posting list of every live record — an engine-maintained `#live` index term, one container write per create and per delete. Adopt it, or drop standalone `!=` from the product. Either way, record whether the live DSL's `!=` includes records without the attribute (D01) | §5, §6, §12 |
 | P09 | **Glob `~`.** The live DSL has it; a general glob has no bounded, deterministic cost shape. Proposed: a literal with one trailing wildcard compiles to the §5 prefix scan; anything else is `InvalidQuery` | §5 |
 | T01, T02 | reth claims to verify against source: NippyJar's format properties; static-file write ordering | §11 |
 
-Product decisions P01–P07 are decided and their text has landed (`CHANGES.md`, Closed).
+Product decisions P01–P08 are decided and their text has landed (`CHANGES.md`, Closed).
 
 Two things are **not** open, though they read as parameters: the hash function
 ([§2](#note-on-hashing)) and the concrete type-id assignment ([§3](#the-type-grid)) are deployment

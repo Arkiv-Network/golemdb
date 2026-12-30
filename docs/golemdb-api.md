@@ -3,9 +3,9 @@
 The Rust interface GolemDB presents to the layer above it (crate `golemdb-api`): **what a caller
 can say and what comes back.** Its shape was worked out in an experimental implementation on
 branch `matthiaszimmermann/feat/record-ops` (revision `cb323d8`), and the sections up to
-[Errors](#errors) are precise enough to reproduce that experiment: signatures, rules, check order,
-encodings and errors. [Specified, not yet implemented](#specified-not-yet-implemented) covers what
-neither implementation builds yet, such as queries, proofs and the metering admin API.
+[Errors](#errors) pin its signatures, rules, check order, encodings and errors, including the
+agreed changes made since. [Specified, not yet implemented](#specified-not-yet-implemented) covers
+future contracts, such as proofs and model activation.
 
 The implementation that counts is `feature/golem-db-api`. It matches this spec in its lower layers
 but not yet in the record-call surface and the stored format; [api-priorities.md](api-priorities.md)
@@ -20,7 +20,6 @@ Related documents:
 - [golemdb-design.md](golemdb-design.md): data model, reserved records, commitment, branches.
   Cited as _design §n_.
 - [golemdb-metering.md](golemdb-metering.md): costs, budgets, receipts. Cited as _metering Dn_.
-  Metering is not implemented: every cost is 0 and budgets are not enforced.
 
 ## Contents
 
@@ -86,7 +85,7 @@ see it, reserved names, internal rows, trusted code, and MDBX itself; each now h
 | `internals` feature: `open_store`, `OpenedStore` | the lower opening layer | Public only on request, so ordinary consumers see one way to open a database. |
 | `RecordKeys`: `CallerAssigned`, `Generated { seed }` | the key mode, in `Genesis::record_keys` | Says who makes the key. `Generated` replaces the spec's `EngineAssigned` and matches what the README already called generated keys. |
 | `RecordOp<op::Create \| Patch \| Get \| Delete>` | one operation on one record | One builder for all four calls; the operation marker decides which methods exist. The markers live in `op` so that generic names like `Get` stay out of the crate root. Replaced `RecordInput`, `PatchInput` and `Projection`. |
-| `attribute(name, value)`, `field(name, value)` | write an indexed or a stored-only cell | The design's two cell kinds: a call site shows which writes touch the index. A patch's `set(name, value)` keeps the stored cell's kind instead, and fails with `CellNotFound` if the cell does not exist ([Agreed changes](#agreed-changes-not-yet-implemented)). |
+| `attribute(name, value)`, `field(name, value)` | write an indexed or a stored-only cell | The design's two cell kinds: a call site shows which writes touch the index. A patch's `set(name, value)` keeps the stored cell's kind instead, and fails with `CellNotFound` if the cell does not exist. |
 | `Metered<T>`, `Receipt`, `Details` | a record call's outcome with its cost, pricing commit and effects | "Metered" says the outcome carries its metering; "receipt" is the term metering uses; "details" are metering D4's receipt details. |
 | `RecordMeta`, `Record::meta()` | the decoded `#meta` counts | Mirrors the cell name `#meta`. |
 | `ApiError::StoreFull` | the store reached its size cap | Names the store, not MDBX: it is a property of one node's store, and it must never become a result other nodes see. |
@@ -294,8 +293,8 @@ Initialization writes, in one store transaction:
 3. **The cell trie** over those cells. `head = (0, StateRoot, IndexRoot)` with
    `IndexRoot = H("")`, the empty root, since no genesis cell is indexed.
 
-`#roots` and `#rootIndex` hold only their identity cells. The two metering records hold only
-their identities and bindings.
+`#roots` and `#rootIndex` hold only their identity cells. The two metering records hold their
+identities and bindings, and model 1 with its weights.
 
 **Genesis identity:**
 
@@ -339,7 +338,7 @@ Failures are `CorruptState`. This is startup validation, not an audit of every u
 | `GenesisMismatch` | the supplied genesis differs from the stored one |
 | `CorruptState(&str)` | incomplete or inconsistent stored state |
 | `UnsupportedFormat(u32)`, `UnsupportedHash(u16)`, `UnsupportedRoaring(u16)` | unknown format identifiers |
-| `Storage`, `Cells`, `Branch`, `Index` | lower-layer failures, as sources |
+| `Internal` | lower-layer failures, as sources |
 
 ---
 
@@ -347,16 +346,17 @@ Failures are `CorruptState`. This is startup validation, not an audit of every u
 
 ### Records
 
-A record is its key, zero or more user cells, and two cells the database maintains:
+A record is its key, zero or more user cells, and three cells the database maintains:
 
 | Cell | Written by | Content |
 | --- | --- | --- |
 | user cells | the caller, through `create` and `patch` | typed values |
 | `#key` | the database | the record key, `bytes32` field |
 | `#meta` | the database | four counts over the user cells ([`#meta`](#meta)) |
+| `#is_live` | the database | `true`, a `bool` attribute: its one index term lists every live record |
 | binding in `#recordKeys` | the database | record key → record ID, `u64` field |
 
-So `create` writes n + 3 cells and `delete` removes n + 3. **Empty records are legal:** a
+So `create` writes n + 4 cells and `delete` removes n + 4. **Empty records are legal:** a
 create may name no cells and a patch may remove the last one. Only `delete` removes a record.
 
 Records are addressed internally by a dense `u64` ID, allocated from `#nextRecordID` and never
@@ -459,11 +459,14 @@ ASCII, zero-padded to 32 bytes. The implemented catalogue:
 | 2 | `#roots` | one cell per earlier commit: name = `commitNr` (`u64` BE), value = `StateRoot ‖ IndexRoot` (64-byte `bytes` field), written lag-one by each commit |
 | 3 | `#recordKeys` | bindings: name = raw record key, value = record ID (`u64`) |
 | 4 | `#rootIndex` | identity only |
-| 32 | `@meteringModel` | identity only |
-| 33 | `@modelWeight` | identity only |
+| 32 | `@meteringModel` | one cell per model version: its activation commit and code versions (metering D9) |
+| 33 | `@modelWeight` | one `u64` per model version and weight name (metering D9) |
 
 `create`, `patch` and `delete` on a reserved key return `Reserved`. `get` works on reserved
 records like on any other; a full read returns all their cells.
+
+Reserved keys are constants on `RecordKey` (`RecordKey::ALLOC`, …); `RecordKey::is_reserved`
+checks a key.
 
 ### `#meta`
 
@@ -506,7 +509,7 @@ pub mod op { pub enum Create {} pub enum Patch {} pub enum Get {} pub enum Delet
 | Constructor | Methods | Notes |
 | --- | --- | --- |
 | `RecordOp::create(budget)` | `.key(k)`, `.attribute(n, v)`, `.field(n, v)` | key per key mode |
-| `RecordOp::patch(k, budget)` | `.attribute(n, v)`, `.field(n, v)`, `.remove(n)`; agreed: `.set(n, v)` | `set` keeps the stored kind ([Agreed changes](#agreed-changes-not-yet-implemented)) |
+| `RecordOp::patch(k, budget)` | `.attribute(n, v)`, `.field(n, v)`, `.remove(n)`, `.set(n, v)` | `set` keeps the stored kind |
 | `RecordOp::get(k, budget)` | `.only(names)` | default: all cells |
 | `RecordOp::delete(k, budget)` | – | |
 
@@ -526,7 +529,7 @@ Inspection, for mocks, adapters and policy wrappers that receive an operation:
 ```rust
 pub enum Change<'a> {
     Write(&'a CellValue),   // attribute or field: the kind is the value's
-    Set(&'a CellValue),     // set: keep the stored cell's kind (agreed, see Agreed changes)
+    Set(&'a CellValue),     // set: keep the stored cell's kind
     Remove,
 }
 ```
@@ -560,12 +563,10 @@ Every call checks in three stages, as metering D2 specifies; the first failure i
 | Stage | Checks | Cost |
 | --- | --- | --- |
 | 1. Handle | writes and branch reads: the branch handle is valid and, for writes, not sealed. Reads of `Head` or a commit select their snapshot instead | 0 |
-| 2. Admission | builder errors, reserved keys, key mode, genesis limits; no record state is read | admission |
+| 2. Admission | reserved keys, key mode, then per entry genesis limits and builder errors; no record state is read | admission |
 | 3. Record state | the binding, then `#meta`, cells and index terms; caps, once added | state reads |
 
-So a bad operation on a dead branch reports `HandleInvalid` and costs nothing. Both the experiment
-and `feature/golem-db-api` deviate today: they check reserved keys before the handle, and
-`patch` checks the limits after `NotFound` ([Agreed changes](#agreed-changes-not-yet-implemented)).
+So a bad operation on a dead branch reports `HandleInvalid` and costs nothing.
 
 ### `create`
 
@@ -576,17 +577,16 @@ is written:
 
 1. Handle: unknown or consumed handle, or stale origin → `HandleInvalid`; sealed → `Sealed`.
 2. Admission:
-   1. builder error → `InvalidArgument`;
-   2. caller-assigned key equal to a reserved key → `Reserved`;
-   3. key mode → `KeyModeMismatch`;
-   4. each name against `#maxCellNameLen` and each `str` / `bytes` value against its limit, in
-      name order → `InvalidArgument`.
+   1. caller-assigned key equal to a reserved key → `Reserved`;
+   2. key mode → `KeyModeMismatch`;
+   3. each entry, in the caller's order: its name against `#maxCellNameLen` and its `str` /
+      `bytes` value against its limit, then builder errors → `InvalidArgument`.
 3. Record state:
    1. allocate the ID from `#nextRecordID`; derive the key in generated mode;
    2. key already bound → `AlreadyExists` in caller-assigned mode; corrupt state in generated
       mode.
 
-On success it writes the user cells, `#key`, `#meta`, the binding and the advanced allocator
+On success it writes the user cells, `#key`, `#meta`, `#is_live`, the binding and the advanced allocator
 as one atomic branch operation, and returns the key.
 
 ### `get`
@@ -601,13 +601,16 @@ pub enum ReadTarget { Head, Branch(BranchId), Commit(CommitId) }
 - `Branch(id)`: work in progress, including every successful uncommitted mutation. A sealed
   branch stays readable and shows exactly the sealed state, except that `#roots` does not show
   the new root until commit.
-- `Commit(c)`: only the current head is supported. Any other commit is
-  `CommitUnavailable { requested, head }`.
+- `Commit(c)`: the record as of commit `c`. Commits from the earliest retained one, which the
+  pruning window sets, through the head are readable. A later commit is
+  `CommitInFuture { requested, head }`; an earlier one is
+  `CommitOutsideHistory { requested, earliest, head }`.
 
-Order of checks: the target first, at no cost (an invalid branch handle → `HandleInvalid`; an
-unavailable commit → `CommitUnavailable`); then the binding (`NotFound`); then the cells.
+Order of checks: the target first, at no cost (an invalid branch handle → `HandleInvalid`; a
+later commit → `CommitInFuture`, an earlier one → `CommitOutsideHistory`); then the binding
+(`NotFound`); then the cells.
 
-A full read returns every cell, `#key` and `#meta` included. With `.only(names)`, missing
+A full read returns every cell, `#key`, `#meta` and `#is_live` included. With `.only(names)`, missing
 cells are omitted, and an empty list returns no cells but still checks that the record exists.
 A missing record is `NotFound`. For committed reads, the binding and `#key` must agree, or the
 read reports corrupt state.
@@ -619,8 +622,8 @@ read reports corrupt state.
 Order of checks ([three stages](#order-of-checks)):
 
 1. Handle → `HandleInvalid` / `Sealed`.
-2. Admission: builder error → `InvalidArgument`; reserved key → `Reserved`; names and values
-   against the limits → `InvalidArgument`.
+2. Admission: reserved key → `Reserved`; then each entry, in the caller's order: its name and
+   value against the limits, then builder errors → `InvalidArgument`.
 3. Record state: key not bound → `NotFound`; then `#meta` and each named cell, in name order,
    as below.
 
@@ -633,8 +636,8 @@ Per named cell, in name order:
 | present, different | `attribute` / `field` | update |
 | present | remove | delete |
 | missing | remove | no-op |
-| present | `set` (agreed) | the new value with the stored cell's kind; a no-op if type and payload are also unchanged, an update otherwise |
-| missing | `set` (agreed) | **`CellNotFound { name }`**; the whole patch fails and nothing is written |
+| present | `set` | the new value with the stored cell's kind; a no-op if type and payload are also unchanged, an update otherwise |
+| missing | `set` | **`CellNotFound { name }`**; the whole patch fails and nothing is written |
 
 An empty patch is valid on an existing record. Removing the last user cell leaves an empty
 record. `#meta` is rewritten only if its counts change. The whole patch is one atomic branch
@@ -646,7 +649,7 @@ operation.
 
 Order of checks: handle → `HandleInvalid` / `Sealed`; reserved key → `Reserved`; key not bound
 → `NotFound`.
-It then removes every live cell of the record, `#key` and `#meta` included, and the binding.
+It then removes every live cell of the record, `#key`, `#meta` and `#is_live` included, and the binding.
 The allocator does not move back; re-creating the key gives a new ID.
 
 ---
@@ -663,7 +666,9 @@ pub struct Metered<T> { pub result: Result<T, ApiError>, pub receipt: Receipt }
 // into_result() drops the receipt.
 
 #[non_exhaustive]
-pub struct Receipt { pub cost: u64, pub priced_at: Option<CommitId>, pub details: Details }
+pub struct Receipt {
+    pub cost: u64, pub priced_at: Option<CommitId>, pub details: Details, pub ledger: Ledger,
+}
 
 #[non_exhaustive]
 pub struct Details {
@@ -676,7 +681,8 @@ pub struct Details {
 
 Rust's `?` works only on `Result`, so callers write `.into_result()?` or `.result?`.
 
-**`cost`** is always 0 until metering is implemented.
+**`cost`** is the call's charge as the metering spec defines it; **`ledger`** counts the
+charged units per weight name, and `cost` is their weighted sum.
 
 **`priced_at`** is the commit whose cost schedule prices the call:
 
@@ -696,7 +702,7 @@ Looking up the origin for a receipt never invalidates a branch, and an origin ne
 so receipts cannot race with commits.
 
 **`details`** are the call's effects on the record's user cells, counted as in metering D4.
-System cells (`#key`, `#meta`, the binding) are not counted:
+System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted:
 
 | Effect | Counts |
 | --- | --- |
@@ -706,13 +712,18 @@ System cells (`#key`, `#meta`, the binding) are not counted:
 
 Sizes are as for `#meta`. Effects, not requests: a no-op counts nothing. Failed calls and
 reads report all zeros. Details are always present; metering R9 allows a transport to make
-them opt-in. "Index terms created" is not reported yet: it needs the index-term reads that
-come with metering (metering D2 step 4).
+them opt-in. "Index terms created" is not reported yet.
 
-**Budget.** `feature/golem-db-api`'s `RecordOp` has no budget yet; it becomes a constructor
-argument ([Explicit budgets](#agreed-changes-not-yet-implemented)), not enforced at first. `OutOfBudget`
-exists and is never returned yet; when it is, the amount spent is the receipt's `cost`, and the
-error carries `required` ([Agreed changes](#agreed-changes-not-yet-implemented)).
+**Budget.** Every metered call carries a budget, and there is no default:
+
+```rust
+pub enum Budget { Limited(u64), Unlimited }
+```
+
+`Unlimited` must be stated, never implied by omission; it is for host-authorized estimation
+(metering D8). Every `RecordOp` takes its budget as a constructor argument, so an operation
+without a budget does not compile, and the call enforces it: a call its budget cannot cover fails
+with `OutOfBudget { required }`, and the amount spent is the receipt's `cost`.
 
 ---
 
@@ -785,7 +796,7 @@ or unknown segments. Nothing is validated, staged, allocated, read or written.
 ```rust
 pub type ImmutableDataOrdinal = u64;          // dense per segment; provisional until commit
 pub type ImmutableDataRow = Vec<Vec<u8>>;     // one opaque byte array per column
-pub struct ImmutableDataKey(pub [u8; 32]);    // optional, unique within a segment
+pub struct ImmutableDataKey(pub [u8; 32]);    // optional; the newest row with a key wins
 pub enum ImmutableDataAddress { Ordinal(ImmutableDataOrdinal), Key(ImmutableDataKey) }
 ```
 
@@ -820,19 +831,37 @@ internal failures keep their causes as sources.
 | --- | --- |
 | `NotImplemented { operation }` | an immutable-data call |
 | `NotFound` | the record key is not bound |
-| `CellNotFound { name }` (agreed) | a patch's `set` names a cell the record does not have |
+| `CellNotFound { name }` | a patch's `set` names a cell the record does not have |
 | `AlreadyExists` | a caller-assigned create names a bound key |
 | `KeyModeMismatch` | a create's key does not match the key mode |
-| `OutOfBudget { required: Option<u64> }` (agreed shape) | the call's budget cannot cover its next step or its total; not returned yet |
+| `OutOfBudget { required: Option<u64> }` | the call's budget cannot cover its next step or its total |
 | `Reserved` | create, patch or delete addresses a reserved key |
 | `InvalidArgument { message, source }` | a builder problem, a name or value over a genesis limit, or a query `str` operand containing `0x00` |
 | `HandleInvalid` | an unknown, consumed or stale branch handle, on any call including `commit` |
 | `Conflict` | reserved for an optimistic-concurrency mismatch, should record versioning be added ([Open items](#open-items)); not raised today |
 | `Sealed` | a record write, checkpoint or rollback on a sealed branch; the handle stays valid |
 | `NoFrameToRollback` | rollback with every frame already rolled back |
-| `CommitUnavailable { requested, head }` | `get` on a commit other than the head |
+| `CommitUnavailable { requested, head }` | `query` or `count` on a commit other than the head |
+| `CommitInFuture { requested, head }` | `get` on a commit after the head |
+| `CommitOutsideHistory { requested, earliest, head }` | `get` on a commit before the earliest retained one |
+| `InvalidHistoryMetadata { reason }` | `get` on a commit, when the history metadata is missing or corrupt |
+| `Pruned` | an immutable-data row or commit is before the earliest retained commit; a pruned key gives `NotFound` |
 | `StoreFull` | the store reached its size cap; the commit wrote nothing. Environmental, not deterministic: it must never become part of a result other nodes see |
 | `Internal { source }` | corrupt state or another lower-layer failure |
+
+**`OutOfBudget { required: Option<u64> }`.** The spent cost is in the receipt, as for every
+outcome; the error adds only what a retry would need (metering D8):
+
+| Outcome | `receipt.cost` | `required` |
+| --- | --- | --- |
+| stopped at a planning checkpoint, before the total is known | completed steps | `None` |
+| planning completed, total above the budget | planning work done | `Some(total)` |
+| cost arithmetic overflows `u64` | completed steps | `None` |
+| a read runs out of budget | work done so far | `None`: reads stop as they go |
+
+`required` holds for the inspected state only: a retry succeeds with it only if nothing changed in
+between. Other failures, such as `InvalidArgument` or `NotFound`, carry no `required`; their
+receipt states what they cost.
 
 ---
 
@@ -841,51 +870,9 @@ internal failures keep their causes as sources.
 Decided after the experiment, against the metering spec. Neither the experiment nor
 `feature/golem-db-api` implements them yet.
 
-**Explicit budgets.** Every metered call carries a budget, and there is no default:
-
-```rust
-pub enum Budget { Limited(u64), Unlimited }
-```
-
-`Unlimited` must be stated, never implied by omission; it is for host-authorized estimation
-(metering D8). Every operation takes it as a constructor argument: `RecordOp::get(k, budget)`,
-`QueryOp::filter(f, budget)`, `CountOp::filter(f, budget)`, so an operation without a budget does
-not compile. The budget is part of the request: the immutable-data calls, which have no operation
-type, take it as an argument; an `ImmutableDataOp`, should those calls gain optional parts, would
-take it in its constructor like the others.
-
-**`priced_at` from the head.** A committed read prices against the head's schedule, also when
-it fails ([Receipts](#receipts)). The experiment reports `priced_at = c` when `get(Commit(c))`
-fails with `CommitUnavailable { requested, head }`; the fix is to use `head`, which the error
-already carries. `feature/golem-db-api` has no receipts yet, so it gets this right when they are
-added.
-
-**Bad handles cost 0.** A call on an unknown, consumed, stale or sealed handle is rejected
-before admission and charged nothing (metering D8). Today's receipts already report cost 0.
-
-**No-op means same type, kind and value.** As in both implementations; metering D2 now says the same.
-
-**`set` keeps the stored kind; no `insert`.** A patch's `set(name, value)` writes the new value
-with the kind the stored cell already has, so changing a value never changes whether it is
-indexed. If the record has no such cell, the patch fails with the new error
-`CellNotFound { name }`, distinct from the record-level `NotFound`, and writes nothing. The
-stored kind is known from the cell read that patch planning performs anyway (metering D2
-step 4), so `set` costs no extra read. `create` has only `attribute` and `field`: a new record
-has no stored kind to keep. `feature/golem-db-api` today has `insert` and `set` that keep the
-*value's* kind, which the plain `CellValue` constructors set to field; those are replaced.
-
-**Order of checks.** Handle first, then admission, then record state
-([Order of checks](#order-of-checks), metering D2). Both implementations check reserved keys
-before the handle, and `patch` validates names and values after resolving the key; both move.
-
 **A stale branch is `HandleInvalid` everywhere** (decision D15). Both implementations return
 `Conflict` when `commit` is the first call to detect a stale branch; that call returns
 `HandleInvalid` instead.
-
-**Builder steps never fail.** As described in [`RecordOp`](#recordop): the first invalid step is
-kept and reported by the call, with a receipt, so input errors are charged as admission
-(metering D2). `feature/golem-db-api` today returns `Result<Self>` from every step; that is
-replaced.
 
 **Immutable-data target signatures.** Budgeted, and returning a receipt like the record calls
 (metering D7):
@@ -902,34 +889,21 @@ fn immutable_data_rows_of(&self, segment: &str, commit: CommitId, budget: Budget
     -> Metered<Vec<ImmutableDataRow>>;
 ```
 
-Row keys stay, with newest-wins lookup and no uniqueness check (design §11,
-[Row keys](golemdb-design.md#row-keys)). The doc comment on `feature/golem-db-api`'s
-`immutable_data_append` says "unique segment-local key"; it should say that uniqueness is the
-host's job.
-
-**`OutOfBudget { required: Option<u64> }`.** The spent cost is in the receipt, as for every
-outcome; the error adds only what a retry would need (metering D8):
-
-| Outcome | `receipt.cost` | `required` |
-| --- | --- | --- |
-| stopped at a planning checkpoint, before the total is known | completed steps | `None` |
-| planning completed, total above the budget | planning work done | `Some(total)` |
-| cost arithmetic overflows `u64` | completed steps | `None` |
-| a read runs out of budget | work done so far | `None`: reads stop as they go |
-
-`required` holds for the inspected state only: a retry succeeds with it only if nothing changed in
-between. Other failures, such as `InvalidArgument` or `NotFound`, carry no `required`; their
-receipt states what they cost. Today `OutOfBudget` is a variant without fields.
+The budget is part of the request: these calls, which have no operation type, take it as an
+argument; an `ImmutableDataOp`, should they gain optional parts, would take it in its constructor
+like `RecordOp`.
 
 ---
 
 ## Specified, not yet implemented
 
-Neither the experiment nor `feature/golem-db-api` builds the following yet. The subsections below
-carry over the previous spec's contracts for them; their Rust signatures are not pinned.
+The list below identifies deferred features; the subsections describe their contracts and any
+available subset.
 
-- Metering: real costs, budget enforcement, the cost ledger, the metering admin API.
-- History and change-sets: historical `get`, `begin(at?)`, `rewind`.
+- Metering: query/count pricing and model installation/activation. CRUD pricing,
+  committed pricing inspection and active-model weight updates are implemented;
+  see [Administration](#administration--the-metering-api).
+- History and change-sets: `begin(at?)`, `rewind`.
 - `branch_hash`, `roots(at?)`, `params()`.
 - `query` and `count`.
 - Proofs, including `id_of` / `key_of`.
@@ -955,7 +929,8 @@ Every new genesis cell above changes the genesis identity when added.
   _choice_ is the host's job.
 - **Reads on a branch are point reads only.** `query` and `count` target committed state; a
   branch cannot query its own uncommitted writes.
-- **A commit is homogeneous:** either data operations or admin operations, never both.
+- **A branch may mix data and weight updates.** The host controls access to the
+  weight API; all calls on that branch use its committed origin's prices.
 - **`branch_hash`** answers the block-validation case: a node re-executing a proposed block needs
   the resulting root before it accepts the header. It is **not incremental and not O(1)**: the
   database merkleizes once at commit, so the call runs one pass over the branch's net touched
@@ -995,9 +970,16 @@ right, so a condition shared by several branches is written, and read, once.
 
 - **`And`:** children intersect in written order, carrying a running set; the node stops early
   when that set is empty, and its remaining children are not read. This is the caller's main
-  optimization lever. A `Not` child subtracts from the running set; a standalone `Not`, or one
-  under an `Or`, needs the set of all live records and waits on product decision
-  [P08](CHANGES.md).
+  optimization lever. A `Not` child after the first subtracts from the running set. Every further
+  child, and everything under it, reads only the index containers in the regions (blocks of
+  65 536 record IDs) the running set occupies, so a selective first child makes every later one
+  cheaper, not only an empty one; records created around the same time share regions.
+- **A standalone `Not`**, one with no running set (the whole filter, under an `Or` or another
+  `Not`, or an `And`'s first child), subtracts its child's matches from every live record. It
+  reads the set of live records first, from the index's `#is_live` term
+  ([design](golemdb-design.md#record-shape-the-is_live-cell)), and skips its child when that set is
+  empty. That read grows with the database, one container per 65 536 live records, so a `Not`
+  after a selective positive child of an `And` is cheaper.
 - **`Or`:** children evaluate in written order and union, with no early exit. The order is pinned
   so that the abort point, and so `OutOfBudget`, is deterministic.
 - **Early exit applies to unsorted queries only.** A sorted query costs O(N) whatever page was
@@ -1005,6 +987,14 @@ right, so a condition shared by several branches is written, and read, once.
   `total_matched` is required.
 - A record matching several children of an `Or` is returned **once**.
 - **Predicates are typed:** a cell of another type under the same name is treated as absent.
+- **Predicates see attributes only:** fields are never indexed, so a leaf never matches a field,
+  and a `Not` of it matches a record holding the same name and value as a field.
+- **`Neq` is SQL's `<>`, `Not` of an `Eq` MongoDB's `$ne`:** a `Neq` matches only records holding
+  an attribute of its name, in its value's type, with another value; a `Not` of the `Eq` also
+  matches records with no such attribute, or one of another type. A `Neq` steps through every
+  term of its value's type under the name but the value's, so its cost grows with the number of
+  distinct values, also after a selective first child of an `And`, where a `Not` of the `Eq`
+  reads one term.
 - `LimitExceeded` caps the nesting depth.
 
 **The database performs no statistics-based planning**: work is a pure function of
@@ -1151,33 +1141,39 @@ API writes. Several model versions can share the same code versions and differ o
 
 | op | signature | meaning |
 | --- | --- | --- |
-| `install_model` | `(version, activation: CommitId, golemdb_code: u64, host_code: u64, weights: map) → ()` | installs a future model version, its code versions and its complete weight set, in one admin commit |
-| `set_weight` | `(version, name, weight) → ()` | patches one weight |
-| `metering_model` | `(at?: CommitId) → {active_version, golemdb_code, host_code, pending?}` | the active model, its code versions and any pending activation |
-| `model_weights` | `(version?) → map<name, u64>` | the weights of a model version, `host.*` included; absent = active |
+| `install_model` | `(branch: BranchId, model: ModelInstallation) → Result<()>` | reserved for future model installation; returns `NotImplemented { operation: "install_model" }` without changing state |
+| `set_weight` | `(branch: BranchId, version: u64, name: &str, value: u64) → Result<()>` | stages one weight of the active model |
+| `metering_model` | `(commit_id: Option<CommitId>) → Result<MeteringModelInfo>` | resolved commit, active metadata and optional pending metadata |
+| `model_weights` | `(commit_id: Option<CommitId>, version: Option<u64>) → Result<ModelWeights>` | resolved commit/version and weights, including `host.*`; absent version = active |
 
-Lifecycle rules; a violation is `InvalidArgument`:
+These methods are on the ordinary `Api`/`Database` handle and are unmetered.
+`set_weight` is host-funded and stages a weight change with normal branch and history
+semantics. A branch may contain both data operations and weight updates; the host controls
+who may call the metering API.
 
-1. **Install, then validate at activation.** `install_model` requires `version` > current,
-   `activation ≥ head + 1 + #minActivationDelay` (a genesis parameter), and parseable cells.
-   Weight names cannot be checked by every node at install; the admin tool, running the new
-   version's code, rejects unknown or missing names before sending it. At activation, a missing
-   weight is **unpriced**: calls needing it fail with `OutOfBudget`, and a warn log names it.
-   Nodes without code for its GolemDB or host code version halt at activation; a model on the
-   active code versions changes weights only and halts no node.
-2. **Weight names are a fixed list coded with each code version.** `set_weight` on the active
-   model with a name its GolemDB or host code version does not declare is reverted with
-   `InvalidArgument`.
-3. **The active model takes immediate patches only.** `set_weight` on it takes effect at the
-   next committed head, after the admin commit succeeds, never mid-branch. There is no
-   scheduling for the current model; future work is staged under the pending version.
-4. **Capture pricing once, never re-price in flight** ([Receipts](#receipts), metering D9).
-5. **At most one pending model** at a time.
+Rules for `set_weight`:
 
-**Surface separation.** Opening returns a data handle and a separate admin handle. Admin
-operations take no branch: each forms its own single-purpose commit, which makes commit
-homogeneity structural. **Authorization is the host's:** the database validates the lifecycle
-rules, not who may call the API.
+1. The version must be active at the branch's origin. Unknown versions return `NotFound`;
+   known non-active versions return `InvalidArgument`. Metadata and code versions do not change.
+2. Names must be declared by the active GolemDB or host schema; otherwise `InvalidArgument`.
+   A missing declared weight can be supplied and zero is valid. Storage limits apply;
+   user record caps do not.
+3. Weight changes take effect only after a successful commit. Calls on the branch use its
+   committed origin's prices; failed commits, rollback and discard do not change those prices.
+4. Calls already in progress keep their captured prices ([Receipts](#receipts), metering D9).
+
+Inspection reads committed state, never branch overlays. `None` selects head; explicit
+non-head commits currently return `CommitUnavailable`. Related inspection calls should use
+the same explicit commit. Unknown stored names remain inspectable but are ignored by pricing.
+
+Publish weight changes through one `Database` instance or its clones; concurrent publication
+through independently opened instances is not supported.
+
+`ModelInstallation` contains `metadata: MeteringModelMetadata` (version, activation commit,
+GolemDB and host code versions) and `weights: BTreeMap<String, u64>`.
+
+Model installation and activation remain deferred; their intended lifecycle is specified in
+[metering D9](golemdb-metering.md#d9-cost-schedules).
 
 > **Consensus note.** A weight change moves the boundary between success and `OutOfBudget`, so it
 > affects outcomes in blockchain mode. Model activations must be coordinated by the chain
@@ -1201,7 +1197,6 @@ rules, not who may call the API.
 | --- | --- |
 | `InvalidQuery` | a predicate the type's index class does not support, or a cursor whose fingerprint does not match |
 | `LimitExceeded` | a filter nests deeper than its depth cap |
-| `Pruned` | an immutable-data ordinal existed but is beyond the retention window; a pruned key gives `NotFound` |
 
 ### Open items
 
@@ -1251,6 +1246,6 @@ Four ideas run through the differences below:
 | Rollback | not idempotent, multi-frame | multi-frame, with `NoFrameToRollback` when exhausted | A rollback past the first frame is reported, not ignored, so a host's batch bookkeeping cannot silently drift from the branch. |
 | `branch_info` | `{origin, frame_depth}` | `{commit_id, branch_id, version, sealed}` | Reports what the branch layer tracks today; `commit_id` is the previous spec's `origin`. Not a deliberate design change; to be aligned. |
 | `expected_version?` | provisional OCC guard on patch and delete | not present | Idea 4. Record versioning is undecided ([Open items](#open-items)); the guard follows that decision. |
-| Immutable data | ordinal addressing | adds optional per-segment row keys, newest wins; not implemented | Lets a host such as Arkiv serve lookups by its own identifier, such as a transaction hash, without a separate index in cells. Uniqueness is left to the host, so appends never fail on keys and no outcome depends on retention. Now in design §11. |
+| Immutable data | ordinal addressing | adds optional per-segment row keys, newest wins | Lets a host such as Arkiv serve lookups by its own identifier, such as a transaction hash, without a separate index in cells. Uniqueness is left to the host, so appends never fail on keys and no outcome depends on retention. Now in design §11. |
 | Opening | not covered | `Genesis`, `Config`, `StoreConfig`, constructors, genesis contents and identity | Idea 3. Every node must open the same deployment reproducibly, and a misconfigured node must fail at startup, not diverge later. Store settings stay node-local and outside the identity, so nodes can size their stores independently. |
 | `StoreFull` | not in the error set | present | A full disk is a fact about one node, not about the state. Naming it lets a host stop committing instead of recording a failure other nodes would never see. |

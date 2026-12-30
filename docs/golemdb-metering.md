@@ -8,7 +8,7 @@ Status: draft for discussion, 2026-10-09; D6 restructured into core and query re
 - **Foundation:** [D1. Where Metering Happens](#d1-where-metering-happens)
 - **Cell store**
   - Writes: [D2. Write Cost Model](#d2-write-cost-model) · [D3. Modeled Trie Depth](#d3-write-metering-and-modeled-trie-depth) · [D4. Storage and Size Counting](#d4-storage-and-size-counting) · [D5. Record Shape and Deletion Bound](#d5-record-shape-and-deletion-bound)
-  - Reads: [D6. Read Cost Model](#d6-read-cost-model): [Read Call Frame](#the-read-call-frame) · [D6.1 Core Reads](#d61-core-reads) · [D6.2 Query Reads](#d62-query-reads) · [D6.3 Pricing Formula and Cost Compilation](#d63-pricing-formula-and-cost-compilation) · [D6.4 API Impact](#d64-api-impact)
+  - Reads: [D6. Read Cost Model](#d6-read-cost-model): [Read Call Frame](#the-read-call-frame) · [D6.1 Core Reads](#d61-core-reads) · [D6.2 Historical Cell Reads](#d62-historical-cell-reads) · [D6.3 Query Reads](#d63-query-reads) · [D6.4 Pricing Formula and Cost Compilation](#d64-pricing-formula-and-cost-compilation) · [D6.5 API Impact](#d65-api-impact)
 - **Immutable log:** [D7. Immutable-Log Metering](#d7-immutable-log-metering)
 - **Cross-cutting:** [D8. Budget, Rollback and Commit](#d8-budget-rollback-and-commit) · [D9. Cost Schedules](#d9-cost-schedules) · [D10. GolemDB Weights](#d10-golemdb-weights)
 - **Illustration and open points:** [Worked Example: Writes](#worked-example-create-patch-delete) · [Worked Example: Reads](#worked-example-reads) · [Open Questions](#open-questions)
@@ -67,8 +67,8 @@ budget-aborted reads. Arkiv's purge depends on the equality and absent-term char
 pinned first.
 
 **Progress (2026-10-20).** D6 now separates the core reads that write metering shares (D6.1) from
-the query reads (D6.2), gives every read call's cost as a formula with the charge unit of each step
-(D6.3), and states the API impact (D6.4). Still open: the proposed items of the
+the query reads (D6.3), gives every read call's cost as a formula with the charge unit of each step
+(D6.4), and states the API impact (D6.5). Still open: the proposed items of the
 [Read Cost Items](#read-cost-items) list, the container size (item 21), the conformance vectors, and
 calibrated weight values.
 
@@ -94,7 +94,7 @@ Cost properties:
 
 Budget:
 
-- **R7:** every call requires a budget, with no default. A call without one does not compile: the budget is a constructor argument of every operation (D6.4); a caller who wants no limit passes `Budget::Unlimited` explicitly, which D8 reserves for host-authorized estimation. Every step has a known charge, checked before the step runs: a write's planning steps (D2), a read's execution steps (D6). If a step's charge exceeds the remaining limited budget, that step is not performed and the call stops, with no writes and no partial results. `OutOfBudget{spent, required?}` reports work already performed. For writes, `required` is present only when planning has established the full representable cost; a read stops as it goes and reports none. D8 defines explicit unlimited planning for host-authorized estimation.
+- **R7:** every call requires a budget, with no default. A call without one does not compile: the budget is a constructor argument of every operation (D6.5); a caller who wants no limit passes `Budget::Unlimited` explicitly, which D8 reserves for host-authorized estimation. Every step has a known charge, checked before the step runs: a write's planning steps (D2), a read's execution steps (D6). If a step's charge exceeds the remaining limited budget, that step is not performed and the call stops, with no writes and no partial results. `OutOfBudget{spent, required?}` reports work already performed. For writes, `required` is present only when planning has established the full representable cost; a read stops as it goes and reports none. D8 defines explicit unlimited planning for host-authorized estimation.
 
 Coverage and reporting:
 
@@ -126,21 +126,23 @@ A record is implemented as a flat list of cells. Each cell is a key-value pair:
 - **Key:** the record's ID prefix (`u64`, 8 bytes) followed by the cell name.
 - **Value:** a type tag (1 byte) followed by the encoded value.
 
-Every user record has two system cells:
+Every user record has three system cells:
 
 - `#key`: maps the record to its record key.
 - `#meta`: four counters describing the record's user cells ([below](#the-meta-cell)).
+- `#is_live`: the bool attribute `true`. Its one index term lists every live user record
+  ([design §3](golemdb-design.md#record-shape-the-is_live-cell)).
 
-Both have fixed-length encodings. Empty user records are legal: `create` may supply
+All three have fixed-length encodings. Empty user records are legal: `create` may supply
 zero user-defined cells, and `patch` may remove the last one without deleting the
-record. Such a record still has `#key` and `#meta`, with all four user counts in `#meta`
+record. Such a record still has `#key`, `#meta` and `#is_live`, with all four user counts in `#meta`
 equal to zero, plus its binding in `#recordKeys`. `get` succeeds for the existing record;
 only `delete` removes it and its binding from live state.
 
-Empty records are not free: creating one pays admission, record-base and the three
-system-cell creates (binding, `#key`, `#meta`), with no user-cell or index operations.
-Deleting an empty record pays the corresponding admission, record-base and system-cell
-deletion costs. A host may impose stricter content requirements without GolemDB doing so.
+Empty records are not free: creating one pays admission, record-base, the four
+system-cell creates (binding, `#key`, `#meta`, `#is_live`) and the index join of `#is_live`,
+with no user-cell operations. Deleting an empty record pays the corresponding admission,
+record-base and system-cell deletion costs, and the index leave of `#is_live`. A host may impose stricter content requirements without GolemDB doing so.
 
 The reverse mapping, record key → record ID, lives in the system record `#recordKeys`: one binding cell per live record, keyed by the 32-byte record key, holding the record ID.
 
@@ -306,11 +308,11 @@ covered by their own weights; including either would charge it twice.
 
 | Record operation | System cell operations |
 | --- | --- |
-| `create` | create binding, create `#key`, create `#meta`; no reads, the record is new and the binding read is in the record base |
+| `create` | create binding, create `#key`, create `#meta`, create `#is_live` and join its term; no cell reads, the record is new and the binding read is in the record base |
 | `patch` | read `#meta` (`read.cell`), even for empty patches; update it only when a count changes |
-| `delete` | delete binding (read in the record base), read and delete `#key`, read and delete `#meta` |
+| `delete` | delete binding (read in the record base), read and delete `#key`, read and delete `#meta`, read and delete `#is_live` and leave its term |
 
-System cells have fixed-length encodings, so their byte terms are constants. They are not included in `#meta`'s counts or the receipt's user-cell counts (D4).
+System cells have fixed-length encodings, so their byte terms are constants. They are not included in `#meta`'s counts or the receipt's user-cell counts (D4). The `#is_live` term is joined and left like a user attribute's: a `read.term`, then a `write.index.join` (with `write.index_term_create` for the first live record) or a `write.index.leave`.
 
 **Cell operations.** On `create`, every user cell is a cell create, without a read: the record is new. On `patch` and `delete`, a read of each touched user cell decides the operation:
 
@@ -354,7 +356,7 @@ Bytes written are made live and charged (D4). Bytes deleted leave live state but
 - A batch, such as a host transaction, costs the sum of its record op costs. Reads are metered separately (D6).
 - Repeated touches of the same record or cell are charged per touch. An implementation may merge the work, never the charge.
 - These weights aggregate finer structural op classes, which remain the calibration basis (D10).
-- Every receipt carries the call's ledger, its count per weight name ([D6.3](#cost-and-ledger), [D6.4](#d64-api-impact)); in process it is always present, a transport may make it opt-in per call (R9).
+- Every receipt carries the call's ledger, its count per weight name ([D6.4](#cost-and-ledger), [D6.5](#d65-api-impact)); in process it is always present, a transport may make it opt-in per call (R9).
 
 **Calibration and verification.** Deterministic operation counts alone do not establish
 that weights adequately price the work. Weights must be calibrated against measured
@@ -379,7 +381,7 @@ In D2, these modeled path rewrites are the depth terms of every cell and index o
 
 **Global counters.** This model requires GolemDB to track two database-wide counters, the cells `#liveCells` and `#indexTerms` of [`#alloc`](golemdb-design.md#alloc-recordid-1):
 
-- **Live cells:** the number of `CellTrie` leaves, across all record classes: user cells, `#key` and `#meta` cells, bindings, root history, weights, and the counters themselves.
+- **Live cells:** the number of `CellTrie` leaves, across all record classes: user cells, `#key`, `#meta` and `#is_live` cells, bindings, root history, weights, and the counters themselves.
 - **Distinct index terms:** the number of `IndexTrie` leaves.
 
 Their only purpose is to determine the modeled trie depth. They differ from the per-record counts in [`#meta`](#the-meta-cell), which cover one record's user cells and serve caps, deletion bounds and the host. The counters are committed state, so every node derives the same depth, also after a restart. GolemDB updates them once per commit from the branch's net changes, as host-funded commit overhead (D8).
@@ -440,7 +442,8 @@ By D2, deleting a record costs:
 
 ```
 delete cost = admission cost + read.key + write.record.delete
-            + system cell deletes                        (binding, #key, #meta; fixed size)
+            + system cell deletes                        (binding, #key, #meta, #is_live; fixed size)
+            + the #is_live leave (read.term + write.index.leave + index_trie_depth × write.index_trie_update)
             + cells         × (read.cell + write.cell.delete + cell_trie_depth  × write.cell_trie_update)
             + indexed cells × (read.term + write.index.leave + index_trie_depth × write.index_trie_update)
 ```
@@ -464,21 +467,22 @@ step as the work happens. Every step has a known charge, checked before the step
 charge the remaining budget cannot pay stops the call without performing that step, with no
 partial result and the cost spent so far (R7).
 
-D6 has two parts with different users, plus the rules that turn both into a cost:
+D6 has three parts with different users, plus the rules that turn their steps into a cost:
 
 | Part | Covers | Used by |
 | --- | --- | --- |
 | [The read call frame](#the-read-call-frame) | the order of checks, the call base and admission of a read call | `get`, `query`, `count` |
 | [D6.1 Core reads](#d61-core-reads) | point reads of one record's cells and of one index term | `get`, write planning (D2), query materialization, `id_of` / `key_of` |
-| [D6.2 Query reads](#d62-query-reads) | query admission, term scans, posting lists, set combination, sort, paging | `query` and `count` only |
-| [D6.3 Pricing formula and cost compilation](#d63-pricing-formula-and-cost-compilation) | the cost of each read call as a formula, and how an implementation accumulates it while executing | every read call |
-| [D6.4 API impact](#d64-api-impact) | what read metering adds to the API: budgets, receipts, the ledger, errors | callers and hosts |
+| [D6.2 Historical cell reads](#d62-historical-cell-reads) | historical cell resolution, traversal and charge checkpoints | historical record reads; public `get` integration pending |
+| [D6.3 Query reads](#d63-query-reads) | query admission, term scans, posting lists, set combination, sort, paging | `query` and `count` only |
+| [D6.4 Pricing formula and cost compilation](#d64-pricing-formula-and-cost-compilation) | the cost of each read call as a formula, and how an implementation accumulates it while executing | every read call |
+| [D6.5 API impact](#d65-api-impact) | what read metering adds to the API: budgets, receipts, the ledger, errors | callers and hosts |
 
 D6.1 is the part write metering depends on: its steps and weights are the ones D2 charges for
-the reads a write's planning performs. D6.2 can change, or grow with new query features, without
+the reads a write's planning performs. D6.3 can change, or grow with new query features, without
 touching the price of a write.
 
-Rules for both parts:
+Rules for all three parts:
 
 - **Logical steps only.** The counted work is the reference execution, whether or not an
   implementation short-circuits it (D1, R5): a cached term, a warm node or a held result never
@@ -517,7 +521,7 @@ frame, D2's admission and record base, and charges none of this.
 4. **Snapshot**, charged `read.base`: one storage snapshot is opened, or for a branch the base
    snapshot the overlay sits on, and a requested commit is checked against its head
    (`CommitUnavailable`). Every state read uses that snapshot.
-5. **Reads**: the core reads (D6.1), and for `query` and `count` the query reads (D6.2).
+5. **Reads**: the core reads (D6.1), and for `query` and `count` the query reads (D6.3).
 
 **Admission** has D2's three-part shape, with weights of its own that start at D2's values:
 `read.admission.base` once per call, then entries and bytes:
@@ -525,12 +529,12 @@ frame, D2's admission and record base, and charges none of this.
 | Request part | Entries | Bytes inspected |
 | --- | --- | --- |
 | a filter node: a leaf, an `And`, an `Or` or a `Not` | 1 | the leaf's field name |
-| a leaf's operand | 1 per value: an `Eq` value, each `In` value, each bounded side of a `Range`, a `Prefix` string; none for `Exists` | the value's bytes |
+| a leaf's operand | 1 per value: an `Eq` or `Neq` value, each `In` value, each bounded side of a `Range`, a `Prefix` string; none for `Exists` | the value's bytes |
 | a projected name, a sort key | 1 each | the name |
 | the record key of a `get` | none: fixed size, covered by the base | – |
 
-Operands arrive valid: an `In`'s values are distinct and ascending, and every operand has one
-indexable type, when the operand is built
+Operands arrive valid: every operand has one indexable type, and an `In`'s values are sorted and
+deduplicated, when the operand is built
 ([query proposal](query-proposal.md#ast-query-format)), so admission inspects them once each and
 stays linear.
 
@@ -543,9 +547,10 @@ with them, and a query materializes its records with them.
 | Step | Reads | Weight |
 | --- | --- | --- |
 | Key resolution | the binding of one record key in `#recordKeys`, present or absent | `read.key` |
-| Cell point read | one cell row by record and name, present or absent | `read.cell` |
-| Cell scan step | one cell row of a full-record scan | `read.cell_scan` |
-| Bytes returned | per byte of each cell returned to the caller, on the D4 basis | `read.byte` |
+| Cell point read | one selected cell row or a point lookup in `CellHistory`, present or absent | `read.cell` |
+| Cell scan step | one live user-cell scan step; historical scans count each cursor advance attempt as specified below | `read.cell_scan` |
+| Bytes read | returned cells on the D4 basis; encoded history bitmap values on their encoded byte length | `read.byte` |
+| Commit-set processing | one history bitmap processed, in addition to its encoded-byte charge | `read.commit_set` |
 | Term lookup | one index term row, present or absent: whether the term exists, and its posting root | `read.term` |
 
 - **Flat charges, calibrated for the maximum size.** A cell point read and a scan step are flat,
@@ -556,33 +561,28 @@ with them, and a query materializes its records with them.
   the cell's bytes are then charged as a step of their own, before the value is decoded and copied
   into the result. Only `str` and `bytes` vary; every other type has a fixed width.
 - **The byte basis is D4's:** a returned cell counts `(8 + |name|) + (1 + |value|)`, the same
-  basis as `#meta`'s `cell_bytes` and as `max_bytes` paging (D6.2). The two system cells a read
-  returns have fixed sizes: `#key` 45 bytes, `#meta` 46 bytes.
+  basis as `#meta`'s `cell_bytes` and as `max_bytes` paging (D6.3). The three system cells a read
+  returns have fixed sizes: `#key` 45 bytes, `#meta` 46 bytes, `#is_live` 18 bytes.
 - **Absent costs the lookup, not the bytes.** A key resolution, cell read or term lookup that finds
   nothing still pays its lookup; it returns no bytes.
-- **Cell reads need a metering-aware method.** Reading a cell must expose its length before
-  decoding or copying it, so that a large `bytes` value that would exceed the budget is detected
-  without copying any of its bytes. MDBX supports this directly: a read returns a reference into
-  the memory-mapped file with its length, and the value's overflow pages are only loaded when its
-  bytes are touched. Today's `CellReader::get` decodes into an owned value at once and needs this
-  amended method.
 
-**Reading a record.** A record is read in one of three shapes; the same rules serve `get` and a
-query's materialization (D6.2):
+**Reading a record.** Live and branch user records have three read shapes; the same rules serve
+`get` and a query's live materialization (D6.3). Historical access adds the traversal and
+resolution charges specified in [D6.2 Historical Cell Reads](#d62-historical-cell-reads).
 
 | Shape | Steps | Bytes returned |
 | --- | --- | --- |
 | projection `.only(names)` | one `read.cell` per distinct name, present or absent | the D4 size of each cell found |
 | existence check `.only([])` | none beyond resolving the record | none |
-| full record | one `read.cell` each of `#key` and `#meta`, which gives the record's exact counts; then one `read.cell_scan` per user cell | `cell_bytes` from `#meta`, plus 45 for `#key` and 46 for `#meta` |
+| full record | one `read.cell` each of `#key` and `#meta`, `#meta` giving the record's exact counts; then one `read.cell_scan` per user cell. `#is_live` is returned without a read: its value is fixed | `cell_bytes` from `#meta`, plus 45 for `#key`, 46 for `#meta` and 18 for `#is_live` |
 
-A full record's charge is known from `#meta` before its user cells are scanned, so the scan is
-charged as one step. A projection may name reserved cells, such as `#meta` alone
+A full live user record's charge is known from `#meta` before its user cells are scanned, so
+the scan is charged as one step. A projection may name reserved cells, such as `#meta` alone
 ([API `#meta`](golemdb-api.md#meta)); they are point reads like any other.
 
 **`get`** is the read call frame (admission and the call base), one key resolution, and then the
-record in its requested shape (D6.3). A missing record costs admission, the call base and the key resolution, and returns
-`NotFound`.
+record in its requested shape (D6.4). A missing record costs admission, the call base and the key resolution, and returns
+`NotFound`. Historical binding resolution additionally pays its history-access charges below.
 
 **Write planning** charges its reads with these steps (D2): the key binding is one `read.key`;
 `#meta` and every touched cell of a `patch` or `delete` one `read.cell` each; every index term a
@@ -600,10 +600,135 @@ the same way. Queries read committed state only, so `get` is the only branch rea
 **`id_of` and `key_of`**, to be specified with the proof API, are core reads with a flat charge:
 `id_of` is one key resolution (`read.key`), `key_of` one cell read of `#key` (`read.cell`).
 
-**Historical reads** (deferred). Resolving an item at a past commit is a flat surcharge per item,
-independent of how far back.
+### D6.2 Historical Cell Reads
 
-### D6.2 Query Reads
+Historical cell reads charge for lookups, scan steps, commit-set processing and returned bytes.
+
+**`read.commit_set`** is a flat processing surcharge per history bitmap.
+It is charged together with `encoded_bitmap_length × read.byte` as one atomic budget step.
+The flat unit does not depend on bitmap length, retention settings or distance to the target
+commit. The byte component uses the stored encoding, excluding the history key; neither
+decoded size nor bitmap cardinality is separately charged.
+
+The cell history schema is:
+
+```text
+Cell[(record_id, name)]                  -> current tagged value
+CellHistory[(record_id, name)]           -> commit set of changes
+CellChangeSet[(commit, record_id, name)]  -> pre-image; empty value means absent
+```
+
+To read a cell at commit T, select the first change commit strictly greater than T and read
+its pre-image. If no such change exists, use the live value. All accesses use one snapshot.
+
+| Operation | Charge | Checkpoint |
+| --- | --- | --- |
+| Point lookup in `CellHistory` | `read.cell` | Before the lookup, including missing history |
+| Advance a `Cell` or `CellHistory` cursor | `read.cell_scan` | Before each advance attempt, including terminal/out-of-prefix probes |
+| Process a commit set | `read.commit_set + encoded_bitmap_length × read.byte` | Before the first bitmap copy, decode, validation or successor seek |
+| Fetch the selected public-key binding | `read.key` | Before its lookup in `Cell` or `CellChangeSet`; no additional `read.cell` for that lookup |
+| Fetch another selected cell, including `#key` or `#meta` | `read.cell` | Before its lookup in `Cell` or `CellChangeSet`, including absence |
+| Materialize a returned cell | `D4_cell_bytes × read.byte` | Before copying/parsing the result, unless its bytes were prepaid |
+
+**Point reads.** First pay for the `CellHistory` lookup. A present bitmap then pays its
+processing package, even if it contains no successor of T. Finally, pay for the selected
+binding or ordinary-cell lookup. Missing history has no bitmap-processing charge. An empty
+pre-image means the cell was absent: its lookup is charged, but it returns no bytes. A selected
+changeset row that is missing is corruption, not absence or a reason to fall back to live data.
+
+**Record scans.** Scan both `Cell` and `CellHistory` within the record-ID prefix, merging their
+names in order. Each scanner keeps one name for comparison until that name is selected.
+A scanner needs its next name only when it has no name waiting and has not finished.
+Initially, both scanners need their first name; when both must advance, live advances first.
+After either scanner advances, no row or a row with a different record ID means that scanner
+has finished. A row for the requested record supplies its next name.
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontSize: 12px
+  flowchart:
+    nodeSpacing: 16
+    rankSpacing: 20
+    padding: 6
+---
+flowchart TD
+    L{"Live scanner needs<br/>its next name?"}
+    L -->|"yes"| LC["Charge read.cell_scan"]
+    LC --> LS["Advance live scanner once:<br/>keep its name or mark scanner finished"]
+    L -->|"no: name waiting<br/>or scanner finished"| H
+    LS --> H{"History scanner needs<br/>its next name?"}
+    H -->|"yes"| HC["Charge read.cell_scan"]
+    HC --> HS["Advance history scanner once"]
+    HS --> HR{"Found a row for<br/>the requested record?"}
+    HR -->|"no"| HE["Mark history scanner finished"]
+    HR -->|"yes"| B["Charge read.commit_set<br/>+ encoded bytes × read.byte;<br/>keep the history name and commit set"]
+    H -->|"no: name waiting<br/>or scanner finished"| M
+    HE --> M
+    B --> M{"Any name waiting?"}
+    M -->|"no"| E["End scan"]
+    M -->|"yes"| S["Choose the next cell name in sorted order;<br/>handle matching names together"]
+    S --> C{"Does this name have<br/>a change after T?"}
+    C -->|"yes"| PV["Charge read.cell;<br/>read the pre-image from<br/>the first change after T"]
+    C -->|"no"| F{"Did the live scanner<br/>supply this name?"}
+    F -->|"yes"| LV["Charge read.cell;<br/>read the live value"]
+    F -->|"no: cell absent at T"| L
+    PV --> P{"Did the selected lookup<br/>return a cell value?"}
+    LV --> P
+    P -->|"no"| L
+    P -->|"yes"| R["Charge returned bytes or check<br/>the prepaid allowance;<br/>add the cell to the result"]
+    R -->|"continue scan"| L
+```
+
+Selecting a name removes it from the scanner or scanners that supplied it; any larger name
+remains waiting. This determines which scanner advances on the next pass:
+
+| Name selected | Live scanner on next pass | History scanner on next pass |
+| --- | --- | --- |
+| Live name only | Advance once | Keep its waiting name, or remain finished |
+| History name only | Keep its waiting name, or remain finished | Advance once |
+| Same name from both | Advance once | Advance once |
+
+These steps apply even when the selected cell was absent at T, so finding one returned cell
+may require several passes. A finished scanner never advances again. A history row's
+processing package is charged when the row is first read for this record, even when its name
+will be selected later. Reusing that row incurs no second bitmap charge or `CellHistory`
+point lookup. A boundary row outside the record prefix
+pays the advance attempt but no bitmap processing. Key comparison and duplicate handling are
+included in scan charges. When only the history scanner supplies a name and there is no
+change after T, the cell is absent. The scan moves to the next name without a point lookup
+or a `read.cell` charge. Otherwise, it pays for one lookup in `CellChangeSet` or `Cell`.
+
+**Full-record byte prepayment.** Historical `#meta` gives the user-cell count and returned byte
+size at T, not the number of names or cursor steps needed to reconstruct that state. Prepay
+`(#meta.cell_bytes + 45 + 46 + 18) × read.byte` once for the user cells, `#key`, `#meta` and
+`#is_live`.
+Do not also prepay `#meta.cells × read.cell_scan`: traversal, selected-value lookups and
+commit-set packages remain incremental.
+
+Track the remaining user-cell count and prepaid bytes. Each emitted user cell
+consumes that allowance before copying; exceeding either counter fails immediately. At the
+end, both must be zero. This checks that selected pre-images and live values together match
+historical `#meta`. The fixed `#key`/`#meta`/`#is_live` bytes are prepaid but those cells are handled
+separately from the user-cell scan. Projections and scans without metadata prepayment charge
+returned bytes per emitted cell. Missing cells return no bytes. Bitmap bytes are always
+charged separately and never enter `#meta`, returned-cell size or query output-size limits.
+
+**Budget and failure order.** Each operation's charge is checked before it runs.
+A refused operation is not performed or added to the ledger. The
+flat and byte components of a commit-set package are admitted together or not at all.
+Earlier admitted charges remain after a later budget, storage or decoding failure; a failed
+scan cannot resume. Historical data uses current prices as specified by D9.
+
+**Retention and calibration.** For historical reads, R1's same-state comparison includes the
+retained history rows and bitmaps. Different retention settings can produce different step
+counts, encoded-byte counts, total costs and budget stopping points for the same logical
+result. The same unit prices apply. The flat processing surcharge is a pricing approximation:
+processing and validating the whole retained bitmap can require more work as it grows.
+
+### D6.3 Query Reads
 
 The steps of `query` and `count` beyond the read call frame and the core reads. Their order is the
 reference execution: the execution rules of the
@@ -611,13 +736,13 @@ reference execution: the execution rules of the
 
 | Step | When | Weight |
 | --- | --- | --- |
-| Term stepped | `Range`, `Prefix`, `Exists`: per further index entry read in a scan | `read.term_step` |
-| Bitmap container loaded | per bitmap container of a term's posting list | `read.container` |
+| Term stepped | `Range`, `Prefix`, `Exists`, `Neq`: per further index entry read in a scan; in a confined read, per container passed over | `read.term_step` |
+| Bitmap container loaded | per bitmap container of a term's posting list; in a confined read, in the running set's regions only | `read.container` |
 | Set combination | per bitmap container processed by a union, intersection or difference | `read.set_container` |
 | Sort comparison | modeled, from the match count and the number of sort terms | `read.sort_compare` (deferred) |
 
-- **Leaves.** An `Eq` is one `read.term`, present or absent. An `In` is one `read.term` per value,
-  in the values' order. Every term found then pays for its posting list, one `read.container` per
+- **Leaves.** An `Eq` is one `read.term`, present or absent. An `In` is one `read.term` per distinct
+  value, in term order. Every term found then pays for its posting list, one `read.container` per
   bitmap container loaded.
 - **Scans.** `Range`, `Prefix` and `Exists` step through one `(name, type)` run in ascending key
   order:
@@ -631,6 +756,11 @@ reference execution: the execution rules of the
     as `Exists` does. Bounds that admit no value read nothing.
   - `Prefix` starts at `name ‖ 0x00 ‖ tag ‖ prefix` and ends at the first entry that does not
     start with it. The empty prefix scans the whole `str` run.
+  - `Neq` is two `Range` scans of its value's run, in this order: `Unbounded` to its value
+    `Excluded`, then its value `Excluded` to `Unbounded`, each charged as a `Range`. Its value's
+    entry, when present, ends the first and is skipped by the second. So a `Neq` scans its whole
+    run, as `Exists` of its type does, but for its value's postings, and pays more only for the
+    second scan's `read.term` and, when its value's entry is present, the step skipping it.
 
   So scans over attributes with many distinct values pay for their width.
 - **Containers are charged one at a time, as they are loaded.** Nothing records how many
@@ -657,14 +787,42 @@ reference execution: the execution rules of the
   work of every roaring implementation (R4). The inputs' containers were already loaded and
   charged, so a combination costs at most about as much again. Record IDs are dense, so the
   number of distinct containers is bounded by the size of the database.
-- **`And` runs in the written order.** The running set starts with the first positive child; each
-  further child is evaluated and charged only when its turn comes, a positive child intersected,
-  a `Not` child subtracted. As soon as the running set is empty, the remaining children are
+- **`And` runs in the written order.** The running set starts with the first child's match set,
+  whatever the child; each further child is evaluated and charged only when its turn comes, a
+  positive child intersected, a `Not` child subtracted. As soon as the running set is empty, the remaining children are
   neither evaluated nor charged. An implementation must not reorder the children, for example by
   size, nor load them in advance.
+- **Further children read confined.** A further child of an `And`, positive or `Not`, and
+  everything under it, reads only the bitmap containers in the **regions** of the running set as
+  it stands before that child: the distinct upper 48-bit values of its record IDs, `C(running)` of
+  them. A container in any other region holds none of the running set's records, so it cannot
+  change the intersection or difference that follows: it is neither loaded nor charged, and the
+  result is the same. The regions narrow with the running set: each further child is confined to
+  the regions before it, and the further children of an `And` nested in it to that `And`'s own
+  running set. At the top of a filter, and in an `And`'s first child beyond the `And`'s own
+  confinement, nothing is confined.
+  - A **confined term read** positions at the term's first wanted region: one `read.term`, as an
+    unconfined lookup. Each of the term's entries it then reads is a container either in a wanted
+    region, loaded and charged one `read.container`, or in a region not wanted, passed over
+    unloaded and charged one `read.term_step`. After a container below the next wanted region, the
+    read repositions at that region, so it passes over at most one container per wanted region,
+    however many the term has. The entry past the term's last container ends the read, uncharged,
+    as for an unconfined read.
+  - A **confined scan** positions once, at the start of its range, and steps through its terms,
+    charged as an unconfined scan (`read.term`, then `read.term_step`s); each term's containers are
+    read confined, as above, on from the entry that ended the term before it rather than from a
+    new position. That first entry, loaded or passed over, never repositions the read. Past a
+    term's last wanted region, the read steps on; an entry still of the term is passed over, and
+    the read then repositions past the term. So a scanned term passes over at most one container
+    per wanted region, plus its first and one past its last wanted region.
+  - A **standalone `Not`** under a further child reads the `#is_live` term confined the same way.
+  - Combinations are charged on the container counts of the confined sets they take.
 - **`Or`** evaluates every child, in the written order, with no early exit, and unions them.
-- **`Not`** is allowed only inside an `And`, after a positive child. A standalone `Not` needs the
-  set of all live records (P08) and returns `NotImplemented` until then.
+- **`Not`** after an `And`'s first child is subtracted from the running set, as above. A
+  standalone `Not` first reads the set of all live records, the `#is_live` term
+  ([design §3](golemdb-design.md#record-shape-the-is_live-cell)), as an equality leaf reads its term;
+  then, unless that set is empty, its child, and one difference per container of both sets. With
+  no live record, the child is neither evaluated nor charged.
 - **No early exit on the match set.** Every query builds its whole match set, sorted or not, so
   `total_matched` is always free and the charge does not depend on where a page falls.
 - **`count`** runs admission, the call base, the leaves and the combinations only: it materializes
@@ -709,7 +867,10 @@ reference execution: the execution rules of the
 | difference: running set (1) minus child (1) | 2 `read.set_container` |
 
 Had the intersection left the running set empty, the last two rows would not happen: the `Not`
-child would be neither loaded nor charged.
+child would be neither loaded nor charged. The example also assumes every container of the price
+terms and of `flagged=true` lies in a region the running set occupies when they are read. One
+outside them would not be loaded: it would cost one `read.term_step` if the read passed over it,
+and nothing if a repositioning skipped it.
 
 **Implementation notes** (not normative). Loading a container today recomputes its hash and
 re-encodes it canonically to compare, on every read, and query sets are rebuilt as a
@@ -720,7 +881,7 @@ sets as a sorted list of containers, combined container by container with the li
 per-container operations, avoids the rebuild, gives `C(s)` as the list's length, and makes the
 charging rules a literal description of the work.
 
-### D6.3 Pricing Formula and Cost Compilation
+### D6.4 Pricing Formula and Cost Compilation
 
 #### Cost and ledger
 
@@ -738,7 +899,7 @@ Modeled terms are counts like any other: a write's trie paths count `depth` per 
 
 The ledger is what makes a cost checkable rather than just a number:
 
-- **Receipts** carry it (D6.4), so anyone holding the pricing snapshot can recompute the cost and
+- **Receipts** carry it (D6.5), so anyone holding the pricing snapshot can recompute the cost and
   see what it was spent on, for example containers or bytes.
 - **Conformance vectors** pin the ledger as `steps`, not only the total: where two implementations
   disagree, the ledger shows which step they count differently, and one vector serves any weight
@@ -750,13 +911,18 @@ The formulas below are the same rule written out per call: each term is a count 
 
 #### Read formulas
 
-Notation: `A(n, b)` is admission over `n` entries and `b` bytes inspected; `KEY` and `META` are
-the D4 sizes of the two system cells a read returns (D6.1),
+The formulas below describe live/branch cell access. Historical cell reads use the additional
+lookup, scan and commit-set charges in [D6.2 Historical Cell Reads](#d62-historical-cell-reads), with
+returned bytes prepaid separately from traversal for full user records.
+
+Notation: `A(n, b)` is admission over `n` entries and `b` bytes inspected; `KEY`, `META` and
+`LIVE` are the D4 sizes of the three system cells a read returns (D6.1),
 
 ```
 A(n, b) = read.admission.base + n × read.admission.entry + b × read.admission.byte
 KEY     = (8 + |"#key"|)  + (1 + 32) = 45                             record ID and name; tag and record key
 META    = (8 + |"#meta"|) + (1 + 32) = 46                             record ID and name; tag and four u64 counts
+LIVE    = (8 + |"#is_live"|) + (1 + 1) = 18                           record ID and name; tag and bool
 ```
 
 **`get`**:
@@ -766,8 +932,8 @@ cost_get    = A(names, name bytes) + read.base + read.key + cost_record
 cost_record = 0                                                       record not found
             | 0                                                       existence check
             | Σ over cell names n:  read.cell + size(n) × read.byte    projection; size 0 if absent
-            | 2 × read.cell + cells × read.cell_scan
-              + (cell_bytes + KEY + META) × read.byte                  full record: #key, #meta, then the scan
+            | 3 × read.cell + cells × read.cell_scan
+              + (cell_bytes + KEY + META + LIVE) × read.byte           full record: #key, #meta, #is_live, then the scan
 ```
 
 **`count`** and **`query`**:
@@ -793,6 +959,7 @@ cost_filter(In t₁…t_k)   = k × read.term + Σᵢ C(tᵢ) × read.container 
 cost_filter(Range, k terms)                                           also Prefix and Exists: a scan
                          = read.term + k × read.term_step             +1 step for a matching Excluded lower bound
                            + Σᵢ C(tᵢ) × read.container + U(t₁…t_k)   every scanned term is found
+cost_filter(Neq v)       = cost_filter(Range < v) + cost_filter(Range > v)  less their two U, plus U over the terms of both
 cost_filter(Or c₁…c_k)   = Σᵢ cost_filter(cᵢ) + U(c₁…c_k)
 cost_filter(And c₁…c_k)  = Σᵢ₌₁…ₘ cost_filter(cᵢ) + I(c₁…c_m)        m: the children evaluated, see below
 U(s₁…s_k)                = Σᵢ C(sᵢ) × read.set_container if k ≥ 2, else 0
@@ -802,10 +969,12 @@ I(s₁…s_m)                = Σᵢ₌₂…ₘ (C(rᵢ₋₁) + C(sᵢ)) × re
                                                                       the running set and of each further set
 ```
 
-`C(s)` is the container count of a set (D6.2). In an `And`, `r₁ = s₁` and `rᵢ = rᵢ₋₁ ∩ sᵢ` is the
+`C(s)` is the container count of a set (D6.3). Under a further child of an `And`, every term read
+is confined (D6.3): `C(t)` counts the containers loaded, those in the running set's regions, and
+each container passed over adds one `read.term_step`. In an `And`, `r₁ = s₁` and `rᵢ = rᵢ₋₁ ∩ sᵢ` is the
 running set after the `i`-th child; a `Not` child subtracts instead, `rᵢ = rᵢ₋₁ − sᵢ`, and is charged
 the same. `m` is the first `i` whose running set `rᵢ` is empty, or `k` if none is: the children after
-it are neither evaluated nor charged. The page and `sort` follow D6.2.
+it are neither evaluated nor charged. The page and `sort` follow D6.3.
 
 **Writes** keep D2's formula; their planning reads are the core reads above.
 
@@ -855,7 +1024,10 @@ Rules for using it:
    | `read.container` | once per container, before it is loaded |
    | `read.set_container` | once per combination, for all its input containers, before it runs |
    | `read.byte` | once per cell of a projection, for its D4 size, after the read and before the copy |
-   | full-record scan | once per record, after the `#key` and `#meta` point reads and before the scan: all scan steps and the bytes of the whole record, `#key` and `#meta` included, from `#meta`'s counts |
+   | live full user-record scan | once per record, after the `#key`, `#meta` and `#is_live` point reads and before the scan: all scan steps and the bytes of the whole record, `#key`, `#meta` and `#is_live` included, from `#meta`'s counts |
+   | historical full user-record scan | prepay returned bytes from historical `#meta`, including `#key`, `#meta` and `#is_live`; charge traversal and resolution incrementally |
+   | historical cursor advance | one `read.cell_scan` before each advance attempt of either cursor, including terminal/out-of-prefix probes |
+   | commit-set processing | one `read.commit_set` plus encoded length × `read.byte`, admitted atomically before the first bitmap copy/processing |
    | `read.sort_compare` | once per sort, before it runs |
 
    A batch whose charge does not fit stops before any of its units.
@@ -872,7 +1044,7 @@ Rules for using it:
    stage: `cost = spent`, the ledger, `priced_at` from the schedule, and for reads the
    `evaluated_at` of the snapshot, if one was opened.
 
-### D6.4 API Impact
+### D6.5 API Impact
 
 What read metering adds to the [API](golemdb-api.md). It extends the record calls' `Metered<T>`
 shape, which is not on `main` yet ([api-priorities](api-priorities.md#priority-1-fix-the-shape-of-the-record-calls-and-add-meta)),
@@ -901,7 +1073,7 @@ pub struct Receipt {
     pub priced_at: Option<CommitId>,      // the pricing snapshot (D9)
     pub evaluated_at: Option<CommitId>,   // reads: the snapshot read; None for writes and early rejections
     pub details: Details,                 // writes' effects (D4); zero for reads
-    pub ledger: Ledger,                   // count per weight name (D6.3)
+    pub ledger: Ledger,                   // count per weight name (D6.4)
 }
 
 /// Counts per weight name, in name order. `cost == Σ count × weight` under the snapshot
@@ -930,7 +1102,7 @@ pub struct Ledger(BTreeMap<WeightName, u64>);
 | top-level part not implemented (`NotImplemented`) | 0 | `None` | `None` |
 | admission error (`InvalidArgument`, `InvalidQuery`, `LimitExceeded`) | admission work done | head at admission | `None` |
 | `CommitUnavailable` | admission + `read.base` | head at admission | the snapshot's head |
-| `NotFound` (`get`) | admission + `read.base` + `read.key` | head at admission, or the branch base | the snapshot read |
+| `NotFound` (`get`) | admission + `read.base` + `read.key`, plus history-access charges if the binding is resolved historically | head at admission, or the branch base | the snapshot read |
 | `OutOfBudget { required: None }` | the steps performed | as above | the snapshot read, if opened |
 | success | the full cost | as above | the snapshot read |
 
@@ -957,7 +1129,7 @@ R13's vectors pin results, costs and stopping points. Each vector contains:
 | `setup` | ordered calls that build the state, so record IDs and index contents follow from the spec, not from one engine's storage |
 | `call` | the call under test: kind, target, operation and budget |
 | `expect` | `ok` with the result, cost, `priced_at` and `evaluated_at`, or `error` with the kind, the cost spent and `required` if any |
-| `steps` | the expected ledger: the count of each weight name, as the receipt reports it (D6.4) |
+| `steps` | the expected ledger: the count of each weight name, as the receipt reports it (D6.5) |
 
 - **Step counts say where two engines disagree;** the cost alone says only that they do. They also
   make a vector reusable under other weights.
@@ -982,31 +1154,31 @@ F1: once every item is settled, the rules above carry its content and the list i
 | --- | --- | --- | --- | --- |
 | 1 | all | Charge checked before each step; the call stops at the first that does not fit | decided | R7; no partial results |
 | 2 | all | Order of checks | decided | `NotImplemented` first, then admission, then snapshot and commit check, then reads |
-| 3 | all | Step list and weights | proposed | [D6.1](#d61-core-reads) and [D6.2](#d62-query-reads) tables; separate weights, similar steps start equal |
-| 22 | all | Ledger and cost as ledger × weights | proposed | [D6.3](#d63-pricing-formula-and-cost-compilation); ledger keyed by weight name |
-| 23 | all | Charge unit per step | proposed | [D6.3](#compiling-the-cost-while-executing) rule 2 |
+| 3 | all | Step list and weights | proposed | [D6.1](#d61-core-reads), [D6.2](#d62-historical-cell-reads) and [D6.3](#d63-query-reads) tables; separate weights, similar steps start equal |
+| 22 | all | Ledger and cost as ledger × weights | proposed | [D6.4](#d64-pricing-formula-and-cost-compilation); ledger keyed by weight name |
+| 23 | all | Charge unit per step | proposed | [D6.4](#compiling-the-cost-while-executing) rule 2 |
 | 24 | core | Core reads shared with write planning | decided (2026-10-20) | D2 charges `read.key`, `read.cell`, `read.term` for its planning reads; no `read.byte` |
 | 10 | core | `get` | proposed | admission, call base, key resolution, then the record's shape |
-| 8 | core | Record shapes and byte basis | proposed | projection, existence check, full record from `#meta`; D4 basis, `#key` 45 and `#meta` 46 bytes |
+| 8 | core | Record shapes and byte basis | proposed | projection, existence check, full record from `#meta`; D4 basis, `#key` 45, `#meta` 46 and `#is_live` 18 bytes |
 | 16 | core | Branch reads | proposed | the same steps and weights as a committed read, calibrated for an overlay miss (R4, R5) |
-| 20 | core | Historical reads | deferred | flat surcharge per item |
+| 20 | core | Historical cell reads | decided | [D6.2 Historical Cell Reads](#d62-historical-cell-reads): lookup/scan charges, flat `read.commit_set` plus encoded bytes, and returned-byte prepayment |
 | 4 | query | Unit for combining sets | decided | per bitmap container, a logical unit (D1) |
 | 25 | query | Container count of a computed set | proposed | distinct upper 48-bit values among its members |
 | 5 | query | Equality lookup, including an absent term | proposed | one `read.term`, present or absent, plus the containers of a term found |
-| 6 | query | `In` | decided | one term read per value; values distinct and ascending by construction |
-| 7 | query | Scans: `Range`, `Prefix`, `Exists` | proposed | `read.term` plus one `read.term_step` per further entry read, including the one ending the scan; two unbounded sides and `Exists` scan the whole run |
+| 6 | query | `In` | decided | one term read per distinct value; values in any order, sorted and deduplicated by construction |
+| 7 | query | Scans: `Range`, `Prefix`, `Exists`, `Neq` | proposed | `read.term` plus one `read.term_step` per further entry read, including the one ending the scan; two unbounded sides and `Exists` scan the whole run; `Neq` is two `Range` scans, below and above its value |
 | 26 | query | Union of fewer than two inputs | proposed | not charged |
 | 9 | all | Admission for reads | proposed | [read call frame](#the-read-call-frame): D2's three-part shape, own weights starting at D2's values; one entry per filter node, operand value, projected name and sort key; operands valid by construction |
 | 11 | query | Purge read: equality, record-ID order, empty projection, limit | decided shape | charges follow from items 5 and 8 |
-| 12 | query | `And` | decided | written order; early exit when the running set is empty, remaining children not charged; intersection and difference per container of both sets |
-| 13 | query | `Or`, `Not` inside `And` | decided | `Or` evaluates every child, one union charged per container of every input; standalone `Not` waits for P08 |
+| 12 | query | `And` | decided; confined-read charges proposed | written order; early exit when the running set is empty, remaining children not charged; intersection and difference per container of both sets; further children read only the running set's regions (D01 1.4-B), loaded containers `read.container`, passed-over ones `read.term_step` |
+| 13 | query | `Or`, `Not` | decided; standalone `Not` proposed | `Or` evaluates every child, one union charged per container of every input; a standalone `Not` reads the `#is_live` term like an equality leaf, then its child unless no record is live, one difference per container of both sets |
 | 14 | query | `count` | decided | admission, call base, leaves and combinations only; no materialization |
 | 27 | query | No early exit on the match set | proposed | every query builds its whole match set; `total_matched` free |
 | 15 | query | `limit`, `offset`, `max_bytes` | proposed | no charge of their own; page ends at `limit` or `max_bytes`, at least one record; caps as defaults |
 | 18 | query | Caps | proposed | depth 16 (ceiling 64), records per page 1,000 (10,000), bytes per page 160 MiB (320 MiB), sort keys 4 (16); `#maxQueryBytes` at least the largest record; [query proposal](query-proposal.md#caps) |
 | 21 | query | Container size | open | a container holds 1 to 65,536 record IDs, as an array or an 8 KiB bitmap; a flat per-container weight overcharges sparse posting lists. Measure loading and combining sparse against dense containers; if the gap is large, add a charge per serialized container byte, which the pinned Roaring encoding (D09) makes deterministic |
 | 19 | query | Sort | deferred | `S × N × ceil_log2(N)` modeled comparisons, `ceil_log2(0) = ceil_log2(1) = 0`; fetches as core cell reads |
-| 28 | API | Receipts for reads | proposed | [D6.4](#d64-api-impact): `Metered<T>` for every read, ledger and `evaluated_at` in the receipt, `priced_at ≤ evaluated_at` |
+| 28 | API | Receipts for reads | proposed | [D6.5](#d65-api-impact): `Metered<T>` for every read, ledger and `evaluated_at` in the receipt, `priced_at ≤ evaluated_at` |
 | 17 | all | Conformance vector format | proposed | [Conformance Vectors](#conformance-vectors): content fixed here, file format shared with the encoding vectors (S13) |
 
 ## D7. Immutable-Log Metering
@@ -1165,7 +1337,7 @@ if that number can be reused after a rewind.
 - **Capture pricing once.** Branch calls retain the pricing snapshot from their base commit; stale branches remain subject to the existing invalidation rules. Calls without a branch capture the current head's snapshot at admission. `priced_at` records that pricing commit, not the data commit being read. A call already in progress keeps its captured snapshot even if head advances.
 - **Historical data does not select historical prices.** A read targeting an old commit uses the same current pricing snapshot as a current-data read admitted at the same head. Each query page is a new call: pinning the data commit does not pin the pricing schedule across pages.
 - **Pre-paid work is not re-priced.** Work paid in advance keeps the schedule of the call that paid it: term removal (`write.index_term_create`), copying bytes into history (write byte weights) and record-induced deferred commit work. Host-funded block/commit overhead is separate (D8). Re-pricing prepaid work after a weight change is impractical; if weights rise, the later work is underpaid, bounded to one term removal per term and one copy per byte. Accepted. The same holds for a host that collects a record's deletion cost in advance, as Arkiv does for expiry: the D5 bound is computed at the weights and depth current when it is collected.
-- **Authorization is the host's.** GolemDB validates the lifecycle; the host decides who may change weights. A host that changes weights inside its own commits needs branch-scoped admin calls, an API extension not yet specified.
+- **Authorization is the host's.** GolemDB validates weight updates and the model lifecycle; the host decides who may change weights. `set_weight` stages changes on ordinary branches alongside data operations. The host chooses when to commit or discard.
 
 For example, a model version with activation commit 100 becomes active when committed head
 reaches 100. Branch work based on head 99 that produces commit 100 still uses the old
@@ -1241,7 +1413,8 @@ implementation, from which weights are calibrated, and are never stored or charg
 | `write.index_trie_update` | Index-trie path, per node × `index_trie_depth` (D2, D3) | `op.indextrie_path_rewrite` |
 | `write.index_byte` | Index storage: bytes written (D2, D4) | byte term (new terms) |
 | Core read weights (`read.key`, `read.cell`, `read.cell_scan`, `read.byte`, `read.term`) | Point reads of records and index terms (D6.1), shared by `get`, write planning (D2) and query materialization | `op.key_resolve`, `op.cell_read`, `op.index_seek` |
-| Query read weights (`read.base`, `read.admission.base`, `read.admission.entry`, `read.admission.byte`, `read.term_step`, `read.container`, `read.set_container`, `read.sort_compare`) | Read steps of `query` and `count` (D6.2); `get` also pays `read.base` and admission | read op classes |
+| `read.commit_set` | Flat processing surcharge per history bitmap; its encoded bytes additionally use `read.byte` ([D6.2 Historical Cell Reads](#d62-historical-cell-reads)) | commit-set copying, checked decoding and successor selection |
+| Query read weights (`read.base`, `read.admission.base`, `read.admission.entry`, `read.admission.byte`, `read.term_step`, `read.container`, `read.set_container`, `read.sort_compare`) | Read steps of `query` and `count` (D6.3); `get` also pays `read.base` and admission | read op classes |
 | `write.log_append.base`, `write.log_append.byte` | Immutable-log append: fixed staging work, row bytes written and their shard residency (D7) | `op.immutable_data_append` plus the byte term |
 | `read.log_row` | Immutable-log row read (D7); bytes read use the `read.byte` read weight (D6) | `op.immutable_data_read` |
 | `host.*` (host-declared) | The host's own prices and limits; never used by GolemDB (D9) | the host's calibration and capacity planning |
@@ -1283,10 +1456,11 @@ Admission weights and exact reference counts are not assigned numerical values h
 | binding in `#recordKeys` | system | (8 + 32) + (1 + 8) = 49 | – |
 | `#key` | system | (8 + 4) + (1 + 32) = 45 | – |
 | `#meta` (four `u64` counts) | system | (8 + 5) + (1 + 32) = 46 | – |
+| `#is_live` (`bool` attribute) | system | (8 + 8) + (1 + 1) = 18 | 8 + 2 + 1 = 11 |
 
 ### Create
 
-The key has no binding. The term `owner` = 0x71C7… is new; the term `status` = "active" already has other members.
+The key has no binding. The term `owner` = 0x71C7… is new; the term `status` = "active" and the `#is_live` term already have other members.
 
 | Operation | Terms | Cost |
 | --- | --- | --- |
@@ -1294,16 +1468,18 @@ The key has no binding. The term `owner` = 0x71C7… is new; the term `status` =
 | Create binding | 350 + 600 + 49 × 2 | 1,048 |
 | Create `#key` | 350 + 600 + 45 × 2 | 1,040 |
 | Create `#meta` | 350 + 600 + 46 × 2 | 1,042 |
+| Create `#is_live` | 350 + 600 + 18 × 2 | 986 |
 | Create `owner` | 350 + 600 + 34 × 2 | 1,018 |
 | Create `status` | 350 + 600 + 21 × 2 | 992 |
 | Create `payload` | 350 + 600 + 272 × 2 | 1,494 |
 | `owner` joins a new term | 100 + 400 + 650 + 600 + 27 × 2 | 1,804 |
 | `status` joins "active" | 100 + 650 + 600 + 14 × 2 | 1,378 |
-| **Subtotal excluding admission** | | **10,116** |
+| `#is_live` joins its term | 100 + 650 + 600 + 11 × 2 | 1,372 |
+| **Subtotal excluding admission** | | **12,474** |
 
-Full cost: `A_create + 10,116`.
+Full cost: `A_create + 12,474`.
 
-No cell reads: the record is new. Receipt: 3 cells created, 2 index joins, 1 term created, 327 cell bytes and 41 index bytes written. `#meta` afterwards: 3 cells, 327 cell bytes, 2 indexed cells, 41 index bytes.
+No cell reads: the record is new. The receipt reports user cells only (D4): 3 cells created, 2 index joins, 1 term created, 327 cell bytes and 41 index bytes written. `#meta` afterwards: 3 cells, 327 cell bytes, 2 indexed cells, 41 index bytes.
 
 ### Patch
 
@@ -1351,27 +1527,29 @@ the call instead stops before that step with `OutOfBudget` and no `required` tot
 | Delete binding | 350 + 600 (read in the record base) | 950 |
 | Read and delete `#key` | 100 + 350 + 600 | 1,050 |
 | Read and delete `#meta` | 100 + 350 + 600 | 1,050 |
+| Read and delete `#is_live` | 100 + 350 + 600 | 1,050 |
 | Read and delete `owner`, `status`, `payload` | 3 × (100 + 350 + 600) | 3,150 |
 | `owner` leaves; term emptied and removed | 100 + 650 + 600 (removal pre-paid) | 1,350 |
 | `status` leaves "closed" | 100 + 650 + 600 | 1,350 |
-| **Subtotal excluding admission** | | **9,150** |
+| `#is_live` leaves its term | 100 + 650 + 600 | 1,350 |
+| **Subtotal excluding admission** | | **11,550** |
 
-Full cost: `A_delete + 9,150`.
+Full cost: `A_delete + 11,550`.
 
 Receipt: 3 cells deleted, 2 index leaves; 171 cell bytes and 41 index bytes deleted, reported only.
 
 ### What the Example Shows
 
-- **D5 holds.** From `#meta` (3 cells, 2 indexed cells) and the fixed admission cost of a valid delete, D5 gives `A_delete + 250 + 3,050 + 3 × 1,050 + 2 × 1,350 = A_delete + 9,150`. Byte counts are not needed.
-- **Structure dominates the non-admission subtotal.** The payload's write-byte term contributes 544 of the create subtotal's 10,116 (about 5%). Any admission byte processing is charged separately; a host that prices storage over time adds that on top.
-- **Deleting and creating have similar non-admission costs** (9,150 against 10,116): every row, trie path and index entry has to be touched either way. Their full costs also include their respective admission charges.
+- **D5 holds.** From `#meta` (3 cells, 2 indexed cells) and the fixed admission cost of a valid delete, D5 gives `A_delete + 250 + 4,100 + 1,350 + 3 × 1,050 + 2 × 1,350 = A_delete + 11,550`: base, system cells, the `#is_live` leave, user cells, user leaves. Byte counts are not needed.
+- **Structure dominates the non-admission subtotal.** The payload's write-byte term contributes 544 of the create subtotal's 12,474 (about 4%). Any admission byte processing is charged separately; a host that prices storage over time adds that on top.
+- **Deleting and creating have similar non-admission costs** (11,550 against 12,474): every row, trie path and index entry has to be touched either way. Their full costs also include their respective admission charges.
 - **An index value change dominates a small patch's non-admission cell work.** Changing `status` costs 3,820 excluding admission and record-level overhead, of which 2,728 is the index leave and join: two terms, two trie paths.
-- **A record's fixed non-admission cost** is 3,430 on `create` (base plus three system cells) and 3,300 on `delete`, before any user cell. Admission is added separately.
+- **A record's fixed non-admission cost** is 5,788 on `create` (base, four system cells and the `#is_live` join) and 5,700 on `delete`, before any user cell. Admission is added separately.
 
 ## Worked Example: Reads
 
 The two reads Arkiv puts into consensus gas ([tokenomics](arkiv-tokenomics.md#inputs-from-golemdb)),
-priced by D6.3: the owner `get` behind every patch, extend and delete, and the expiry purge's query.
+priced by D6.4: the owner `get` behind every patch, extend and delete, and the expiry purge's query.
 Each shows its ledger, the counts the receipt reports, and the cost as those counts times the
 weights.
 

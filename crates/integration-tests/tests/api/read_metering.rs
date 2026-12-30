@@ -1,6 +1,5 @@
 //! Hand-counted get prices and stopping points, shared by both storage backends.
 use golemdb_api::*;
-use golemdb_cells::system;
 
 const KEY: RecordKey = RecordKey([0x42; 32]);
 
@@ -29,6 +28,7 @@ fn genesis() -> Genesis {
             max_cells: 100,
             max_indexed_cells: 100,
         },
+        0,
         None,
         prices,
     )
@@ -73,8 +73,9 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
     each_backend(genesis(), |db| {
         let branch = create(&db);
         let exercise = |target, commit| {
-            // User cells occupy 16 + 17 bytes, and #key/#meta occupy 91.
-            // Base = 2 + 3 + 7; full = base + 2*11 + 2*13 + 124*2 = 308.
+            // User cells occupy 16 + 17 bytes, and #key/#meta/#is_live 45 + 46 + 18.
+            // Base = 2 + 3 + 7; full = base + 2*11 + 2*13 + 142*2 = 344: #is_live
+            // is returned unread.
             for (budget, spent) in [
                 (0, 0),
                 (1, 0),
@@ -87,15 +88,16 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
                 (23, 23),
                 (33, 23),
                 (34, 34),
-                (307, 34),
-                (308, 308),
+                (343, 34),
+                (344, 344),
             ] {
                 let call = db.get(target, RecordOp::get(KEY, Budget::Limited(budget)));
                 check(&call, spent, commit, &db);
-                if budget == 308 {
-                    assert_eq!(call.result.unwrap().cells.len(), 4);
+                if budget == 344 {
+                    assert_eq!(call.result.unwrap().cells.len(), 5);
+                    assert_eq!(call.receipt.ledger.count("read.cell"), 2);
                     assert_eq!(call.receipt.ledger.count("read.cell_scan"), 2);
-                    assert_eq!(call.receipt.ledger.count("read.byte"), 124);
+                    assert_eq!(call.receipt.ledger.count("read.byte"), 142);
                 } else {
                     assert!(matches!(
                         call.result,
@@ -160,7 +162,7 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
             ] {
                 let call = db.get(
                     target,
-                    RecordOp::get(RecordKey(system::ALLOC.key), Budget::Limited(budget)),
+                    RecordOp::get(RecordKey::ALLOC, Budget::Limited(budget)),
                 );
                 check(&call, spent, commit, &db);
                 if budget == 201 {
@@ -178,6 +180,7 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
         exercise(ReadTarget::Branch(branch), db.head().unwrap());
         let head = db.commit(branch).unwrap();
         exercise(ReadTarget::Head, head);
+        exercise(ReadTarget::Commit(head), head);
         let stale = db.get(
             ReadTarget::Branch(branch),
             RecordOp::get(KEY, Budget::Unlimited),
@@ -185,12 +188,12 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
         assert!(matches!(stale.result, Err(ApiError::HandleInvalid)));
         assert_eq!(stale.receipt, Receipt::default());
         let unavailable = db.get(
-            ReadTarget::Commit(CommitId::GENESIS),
+            ReadTarget::Commit(CommitId::new(head.get() + 1)),
             RecordOp::get(KEY, Budget::Unlimited),
         );
         assert!(matches!(
             unavailable.result,
-            Err(ApiError::CommitUnavailable { .. })
+            Err(ApiError::CommitInFuture { .. })
         ));
         check(&unavailable, 0, head, &db); // Existing target-before-admission order.
 
@@ -214,7 +217,7 @@ fn get_shapes_and_budget_cutoffs_match_on_branches_and_committed_storage() {
         )
         .result
         .unwrap();
-        let bindings = || RecordOp::get(RecordKey(system::RECORD_KEYS.key), Budget::Unlimited);
+        let bindings = || RecordOp::get(RecordKey::RECORD_KEYS, Budget::Unlimited);
         let pending = db.get(ReadTarget::Branch(branch), bindings());
         let cells = &pending.result.as_ref().unwrap().cells;
         assert!(cells.contains_key([0x11; 32].as_slice()));
@@ -277,8 +280,8 @@ fn get_zero_missing_and_overflowing_prices_preserve_completed_accounting() {
             RecordOp::get(KEY, Budget::Limited(0)),
         );
         check(&call, 0, db.head().unwrap(), &db);
-        assert_eq!(call.result.unwrap().cells.len(), 4);
+        assert_eq!(call.result.unwrap().cells.len(), 5);
         assert_eq!(call.receipt.ledger.count("read.cell_scan"), 2);
-        assert_eq!(call.receipt.ledger.count("read.byte"), 124);
+        assert_eq!(call.receipt.ledger.count("read.byte"), 142);
     });
 }
