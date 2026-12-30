@@ -10,3 +10,7 @@ publish = false
 [dependencies]
 golemdb-api.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+blake3.workspace = true
+sha3.workspace = true
