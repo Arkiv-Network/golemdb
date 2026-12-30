@@ -8,7 +8,7 @@ use golemdb_immutable_data::{
     ImmutableDataStorage, ImmutableDataStorageError as DataError, metadata,
 };
 use golemdb_merkle::HashProvider;
-use golemdb_pruning::{MAX_SWEEP_ROWS, Pruner};
+use golemdb_pruning::Pruner;
 use golemdb_storage::{Store, WriteTransaction};
 
 use crate::{
@@ -152,10 +152,11 @@ fn stage(
         pruner.sweep_tries(tx, commit)?;
         pruner.sweep_history(tx, commit)?;
         pruner.prune_commit_keyed_rows(tx, crate::ROOTS, commit)?;
+        let max_rows = pruner.config().max_sweep_rows().get();
         for (name, segment) in segments.names_and_ids() {
             let cutoff = pruner.config().segment_retention(name).cutoff(commit);
             let floor = metadata::raise_floor(tx, segment, cutoff)?;
-            metadata::prune(tx, segment, floor, MAX_SWEEP_ROWS)?;
+            metadata::prune(tx, segment, floor, max_rows)?;
         }
         tracing::info!(
             commit_id = commit,

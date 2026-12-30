@@ -7,8 +7,8 @@
 //! a caller's own rows keyed by commit, such as `Roots`, outside the window.
 //! [`Pruner::sweep_history`] groups eligible pre-images by item to update each
 //! bitmap once, then deletes the pre-images in changeset order in the same
-//! transaction. Both sweeps run every commit, capped by [`MAX_SWEEP_ROWS`]; the
-//! rest wait for the next commits.
+//! transaction. Both sweeps run every commit, capped by
+//! [`PruningConfig::max_sweep_rows`]; the rest wait for the next commits.
 
 mod error;
 mod gc;
@@ -17,27 +17,29 @@ mod history;
 pub use error::{PruningError, Result};
 pub use gc::STALE;
 
-use std::{collections::BTreeMap, ops::Bound};
+use std::{collections::BTreeMap, num::NonZeroUsize, ops::Bound};
 
 use golemdb_storage::{ReadTransaction, Table, WriteTransaction, scan};
 
-/// Most rows one commit deletes, independently for trie GC and each changeset
-/// table. Due rows past it wait for the next commits.
-pub const MAX_SWEEP_ROWS: usize = 40_000;
+/// Default for [`PruningConfig::max_sweep_rows`].
+pub const DEFAULT_MAX_SWEEP_ROWS: NonZeroUsize = NonZeroUsize::new(40_000).unwrap();
 
 /// Node-local pruning settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruningConfig {
     window: u64,
     segments: BTreeMap<String, SegmentRetention>,
+    max_sweep_rows: NonZeroUsize,
 }
 
 impl PruningConfig {
     /// Keep every root of the last `window` commits, and the head, readable.
+    /// Each sweep deletes at most [`DEFAULT_MAX_SWEEP_ROWS`] rows per commit.
     pub const fn new(window: u64) -> Self {
         Self {
             window,
             segments: BTreeMap::new(),
+            max_sweep_rows: DEFAULT_MAX_SWEEP_ROWS,
         }
     }
 
@@ -48,6 +50,12 @@ impl PruningConfig {
         retention: SegmentRetention,
     ) -> Self {
         self.segments.insert(name.into(), retention);
+        self
+    }
+
+    /// Delete at most `rows` rows per sweep and commit.
+    pub const fn with_max_sweep_rows(mut self, rows: NonZeroUsize) -> Self {
+        self.max_sweep_rows = rows;
         self
     }
 
@@ -69,6 +77,14 @@ impl PruningConfig {
         self.segments
             .iter()
             .map(|(name, retention)| (name.as_str(), *retention))
+    }
+
+    /// Most due rows one commit takes, independently for trie GC, each changeset
+    /// table and each segment's metadata. Due rows past it wait for the next
+    /// commits, so commits must not keep making more rows due than this, or the
+    /// backlog grows.
+    pub const fn max_sweep_rows(&self) -> NonZeroUsize {
+        self.max_sweep_rows
     }
 }
 
@@ -160,16 +176,17 @@ impl Pruner {
     }
 
     /// Delete the oldest rows superseded at or before `head − window`, at most
-    /// [`MAX_SWEEP_ROWS`].
+    /// [`PruningConfig::max_sweep_rows`].
     pub fn sweep_tries(&self, tx: &mut impl WriteTransaction, head: u64) -> Result<()> {
-        gc::sweep(tx, self.cutoff(head), MAX_SWEEP_ROWS)
+        gc::sweep(tx, self.cutoff(head), self.config.max_sweep_rows.get())
     }
 
     /// Prune the oldest due cell and index-container pre-images, at most
-    /// [`MAX_SWEEP_ROWS`] per table. Returns whether any were pruned.
+    /// [`PruningConfig::max_sweep_rows`] per table. Returns whether any were pruned.
     /// Abort the writer on error.
     pub fn sweep_history(&self, tx: &mut impl WriteTransaction, head: u64) -> Result<bool> {
-        history::sweep(tx, head, self.cutoff(head), MAX_SWEEP_ROWS)
+        let max_rows = self.config.max_sweep_rows.get();
+        history::sweep(tx, head, self.cutoff(head), max_rows)
     }
 
     /// Delete every row of `table` keyed by a big-endian commit before

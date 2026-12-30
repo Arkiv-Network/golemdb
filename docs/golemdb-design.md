@@ -2269,7 +2269,7 @@ A row superseded at commit `s` is reached only by roots before `s`, so it can be
 them have left the node's retention window `W`: once `s ≤ head − W`. Each commit registers the rows
 it supersedes in the uncommitted `Stale` table, one `commitNr ‖ table ‖ key` row each with an empty
 value. A row the same commit wrote is never listed: if the commit replaces it, it is deleted at
-once. Every commit deletes the oldest due rows, at most `MAX_SWEEP_ROWS`, with their `Stale` rows;
+once. Every commit deletes the oldest due rows, at most `max_sweep_rows`, with their `Stale` rows;
 any past the cap go with the next commits. Both steps run in the commit's own transaction, so
 `Stale` itself is the sweep's progress, safe across crashes. The commit also drops `Roots` rows
 before `head − W`, so the first `Roots` row is the node's earliest retained commit. `W` is node
