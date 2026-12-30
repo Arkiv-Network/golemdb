@@ -324,3 +324,34 @@ fn invalid_typed_immutable_configuration_is_rejected_before_mutation() {
         assert!(store.begin_write().unwrap().is_empty().unwrap());
     }
 }
+
+#[test]
+fn a_database_path_the_os_refuses_is_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("immutable-data");
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    // MDBX's lock file is a directory, so MDBX itself fails with an OS error.
+    let lock = dir.path().join("lock");
+    std::fs::create_dir_all(lock.join("mdbx.lck")).unwrap();
+    for path in [file.clone(), file.join("db"), lock] {
+        assert!(
+            matches!(
+                Database::open(&path, &config(&files)),
+                Err(OpenError::Io(_))
+            ),
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn an_immutable_data_directory_the_os_refuses_is_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert!(matches!(
+        Database::open(dir.path().join("db"), &config(&file)),
+        Err(OpenError::Io(_))
+    ));
+}
