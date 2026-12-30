@@ -1,5 +1,5 @@
 use crate::{DEFAULT_MAX_MAP_SIZE, DEFAULT_PAGE_SIZE, MdbxOptions, MdbxStore};
-use golemdb_storage::{ReadTransaction, Store, StoreStats, Table, WriteTransaction};
+use golemdb_storage::{ReadCursor, ReadTransaction, Store, StoreStats, Table, WriteTransaction};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -207,4 +207,27 @@ fn pages_flushed_early_and_changed_again_count_twice() {
         after.session_bytes_written - before.session_bytes_written
             > 2 * (after.db_size - before.db_size)
     );
+}
+
+/// An empty value in the last row of a page has the address of the next page.
+/// Reading it must not depend on what that page holds: here it was allocated by
+/// the same transaction and is not in the file yet.
+#[test]
+fn empty_value_at_page_end_is_readable_in_write_transaction() {
+    // An even key length leaves no padding between the value and the page end.
+    const KEY: &[u8] = b"keys";
+    let empty = Table("Empty");
+    let dir = tempfile::tempdir().unwrap();
+    let db = MdbxStore::open(dir.path()).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.put(empty, KEY, &[]).unwrap();
+    tx.commit().unwrap();
+
+    let mut tx = db.begin_write().unwrap();
+    tx.put(Table("Large"), b"key", &[7; 2 * DEFAULT_PAGE_SIZE])
+        .unwrap();
+    assert_eq!(tx.get(empty, KEY).unwrap(), Some(vec![]));
+    assert!(tx.with_value(empty, KEY, |v| v == Some(&[])).unwrap());
+    let row = tx.cursor(empty, &[]).unwrap().next().unwrap();
+    assert_eq!(row, Some((KEY.to_vec(), vec![])));
 }

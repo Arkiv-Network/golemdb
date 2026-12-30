@@ -631,7 +631,7 @@ can use typed request options where appropriate.
   behavior where the interface explicitly rejects an operation.
 
 Rust edition is 2024; `rust-toolchain.toml` selects Rust 1.97 with rustfmt and Clippy.
-MDBX's pinned bindings are `libmdbx = 0.6.6` and `mdbx-sys = 13.11.0`; native builds
+MDBX's pinned bindings are `libmdbx = 0.9.0` and `mdbx-sys = 14.4.0`; native builds
 require a C compiler and libclang. Unit tests live in the file they test, in an inline
 `#[cfg(test)] mod tests`; some crates keep older ones under `src/tests`. Cross-component tests
 live in `crates/integration-tests`, whole-database benchmarks in `crates/bench`.
