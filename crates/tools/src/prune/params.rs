@@ -1,4 +1,3 @@
-use golemdb_api::FORMAT;
 use golemdb_branch::read_head_state;
 use golemdb_cells::{CellKey, CellNameRef, CellReader, CellValue, reserved, system};
 use golemdb_immutable_data::ImmutableDataConfig;
@@ -6,7 +5,8 @@ use golemdb_merkle::HashAlgorithm;
 use golemdb_pruning::{PruningConfig, SegmentRetention};
 use golemdb_storage::{ReadTransaction, Store};
 
-use super::{PruneError, Result, SUPERBLOCK};
+use super::{PruneError, Result};
+use crate::superblock::{SUPERBLOCK, hash_algorithm};
 
 /// What pruning needs from the store, read in one snapshot.
 pub(crate) struct StoreParams {
@@ -21,15 +21,7 @@ pub(crate) struct StoreParams {
 impl StoreParams {
     pub(crate) fn read(store: &impl Store) -> Result<Self> {
         let tx = store.begin_read()?;
-        let format = tx.get(SUPERBLOCK, b"format")?;
-        if format.as_deref() != Some(&FORMAT.to_be_bytes()[..]) {
-            return Err(PruneError::Format(format));
-        }
-        let hash_fn = tx.get(SUPERBLOCK, b"hash_fn")?;
-        let hash = (hash_fn.as_deref())
-            .and_then(|id| id.try_into().ok())
-            .and_then(|id| HashAlgorithm::from_id(u16::from_be_bytes(id)))
-            .ok_or(PruneError::HashFunction(hash_fn))?;
+        let hash = hash_algorithm::<PruneError>(&tx)?;
         let genesis_id = (tx.get(SUPERBLOCK, b"genesis_id")?)
             .and_then(|id| id.try_into().ok())
             .ok_or(PruneError::Params("genesis_id"))?;

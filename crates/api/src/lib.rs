@@ -57,7 +57,7 @@ use std::ops::Range;
 pub use config::{Genesis, OpenConfig, OpenMode};
 pub use database::Database;
 pub use error::{ApiError, Result};
-pub use genesis::FORMAT;
+pub use genesis::{FORMAT, ROARING};
 pub use golemdb_cells::CellLimits;
 pub use golemdb_immutable_data::{
     FromImmutableDataValue, ImmutableDataAddress, ImmutableDataColumn, ImmutableDataCompression,

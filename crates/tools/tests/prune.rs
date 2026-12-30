@@ -1,15 +1,16 @@
+mod common;
+
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use golemdb_api::{
-    CellLimits, Database, FORMAT, Genesis, HashAlgorithm, OpenConfig, PricingConfig, RecordLimits,
-};
+use common::{ROUNDS, SUPERBLOCK, genesis, genesis_config, history, tags};
+use golemdb_api::{Database, FORMAT, OpenConfig};
 use golemdb_branch::{Branches, CommitId, ROOTS, read_roots};
 use golemdb_cells::{
-    CELL_BRANCH_DOMAIN, CellKey, CellNameRef, CellReader, CellType, CellValue, CellValueRef,
+    CELL_BRANCH_DOMAIN, CellReader, CellValue,
     tables::{CELL, CELL_TRIE},
 };
 use golemdb_immutable_data::{
@@ -23,83 +24,14 @@ use golemdb_storage::{
     MemoryStore, ReadTransaction, StorageError, Store, Table, WriteTransaction, scan,
 };
 use golemdb_storage_mdbx::MdbxStore;
-use golemdb_tools::prune::{PruneError, PruneOptions, Report, SegmentReport, TrieReport, prune};
+use golemdb_tools::{
+    SuperblockError,
+    prune::{PruneError, PruneOptions, Report, SegmentReport, TrieReport, prune},
+};
 
-const SUPERBLOCK: Table = Table("Superblock");
 const OTHER: Table = Table("Other");
 const LIVE: [Table; 2] = [CELL, golemdb_index::tables::INDEX];
 const IMMUTABLE: [Table; 3] = [metadata::KEYS, metadata::COMMIT_RANGES, metadata::FLOORS];
-const ROUNDS: u64 = 80;
-
-fn genesis_config(min_retention: u64, immutable: Option<ImmutableDataConfig>) -> Genesis {
-    Genesis::new(
-        HashAlgorithm::Keccak256,
-        CellLimits {
-            max_cell_name_len: 32,
-            max_str_len: 16,
-            max_bytes_len: 16,
-        },
-        RecordLimits {
-            max_cells: 100,
-            max_indexed_cells: 100,
-        },
-        min_retention,
-        immutable,
-        PricingConfig::zero(),
-    )
-}
-
-fn genesis<S: Store + Clone + Send + Sync + 'static>(db: &S) {
-    Database::from_store(db.clone(), &OpenConfig::new(genesis_config(0, None))).unwrap();
-}
-
-/// The record IDs [`history`] writes a `tag` to.
-fn tags() -> impl Iterator<Item = CellKey> {
-    let tag = CellNameRef::parse_user(b"tag", 64).unwrap();
-    (0..24).map(move |record| CellKey::new((record % 3) << 16 | (64 + record), tag))
-}
-
-/// `ROUNDS` commits of random tag puts and deletes, each with the pruning
-/// `phase` gives its round.
-fn history<S: Store + Clone + Send + Sync + 'static>(
-    db: &S,
-    seed: u64,
-    phase: impl Fn(u64) -> Option<u64>,
-) {
-    genesis(db);
-    let mut state = seed;
-    let mut random = move |bound: u64| {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (state >> 33) % bound
-    };
-    for round in 0..ROUNDS {
-        let pruning = phase(round).map(PruningConfig::new);
-        let branches = Branches::new(db.clone(), Keccak256Hasher, None, pruning).unwrap();
-        let branch = branches.begin().unwrap();
-        let ops: Vec<_> = (0..1 + random(12))
-            .map(|_| (random(24), random(6)))
-            .collect();
-        branches
-            .write(branch, |cells| {
-                for (record, choice) in ops {
-                    let key = tags().nth(record as usize).unwrap();
-                    match choice {
-                        0 => cells.delete(key),
-                        _ => {
-                            let text = format!("t{choice}");
-                            let value = CellValueRef::new(CellType::Str, text.as_bytes(), true);
-                            cells.put(key, CellValue::from(value.unwrap()))
-                        }
-                    }
-                }
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-        branches.commit(branch).unwrap();
-    }
-}
 
 type Rows = BTreeSet<(Table, Vec<u8>, Vec<u8>)>;
 
@@ -382,7 +314,10 @@ fn another_format_is_refused() {
         .unwrap();
         tx.commit().unwrap();
         let refused = prune(&store, &MemoryStore::new(), options(5));
-        assert!(matches!(refused, Err(PruneError::Format(_))));
+        assert!(matches!(
+            refused,
+            Err(PruneError::Superblock(SuperblockError::Format(_)))
+        ));
     }
     assert_eq!(rows(&store, &tries()), before);
 }
