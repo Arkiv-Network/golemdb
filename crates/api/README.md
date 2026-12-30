@@ -199,6 +199,8 @@ configured pruning window and any history already removed. Future commits return
 missing or corrupt history metadata returns `InvalidHistoryMetadata`.
 Explicitly selecting the snapshot's head uses the same live path and charges as `Head`.
 Queries and counts still accept only the head.
+`retention()` reports the supported interval, and the readable commits and ordinals
+of each immutable-data segment.
 `RecordOp::get(key, golemdb_api::Budget::Limited(u64::MAX))` reads all cells. Its `.only(names)` helper accepts text or raw
 byte names for reserved records. The builder preserves duplicates and input order;
 execution deduplicates and sorts after selecting the target. Calling `.only()` again

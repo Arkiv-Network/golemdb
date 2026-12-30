@@ -112,6 +112,7 @@ pub trait Api {
 
     // Branches: unmetered.
     fn head(&self) -> Result<CommitId>;
+    fn retention(&self) -> Result<Retention>;
     fn begin(&self) -> Result<BranchId>;
     fn branch_info(&self, branch: BranchId) -> Result<BranchInfo>;
     fn checkpoint(&self, branch: BranchId) -> Result<()>;
@@ -735,6 +736,15 @@ pub struct BranchId(u64);  // process-local, monotonic, never reused, never pers
 // Both: Copy, Eq, Ord, Hash, Display; new(u64), get() -> u64, From<u64>, Into<u64>.
 pub struct BranchInfo { pub commit_id: CommitId, pub branch_id: BranchId, pub version: u64, pub sealed: bool }
 pub struct SealInfo { pub commit_id: CommitId, pub state_root: [u8; 32], pub index_root: [u8; 32] }
+
+pub struct Retention {
+    pub state: RangeInclusive<CommitId>,             // commits whose state `get` can read
+    pub segments: BTreeMap<String, RetainedSegment>, // every declared segment
+}
+pub struct RetainedSegment {
+    pub commits: RangeInclusive<CommitId>,     // commits whose rows can be read
+    pub ordinals: Range<ImmutableDataOrdinal>, // empty when no row is left
+}
 ```
 
 `CommitId` and `BranchId` are distinct types over a `u64`, so one cannot be passed where the
@@ -747,6 +757,7 @@ from.
 | Call | Behaviour |
 | --- | --- |
 | `head()` | the current committed head |
+| `retention()` | what can still be read, from one snapshot; later commits can prune more, so a read may still fail with `CommitOutsideHistory` or `Pruned` |
 | `begin()` | a new branch over the current head, with one open frame |
 | `branch_info(b)` | `commit_id` = origin; `version` = number of retained undo entries, not a revision counter (rollback lowers it, an identical write adds none); `sealed` |
 | `checkpoint(b)` | ends the current frame and opens a new one |

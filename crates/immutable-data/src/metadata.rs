@@ -207,6 +207,19 @@ pub fn end_ordinal_at(tx: &impl ReadTransaction, segment: u32, commit: u64) -> S
     Ok(last_range_at(tx, segment, commit)?.map_or(0, |(_, range)| range.end))
 }
 
+/// First ordinal appended at or after `commit`, or the next one if none is.
+/// Valid from the segment's floor on, as `end_ordinal_at` is from just before it.
+pub(crate) fn start_ordinal_at(
+    tx: &impl ReadTransaction,
+    segment: u32,
+    commit: u64,
+) -> StorageResult<u64> {
+    match commit.checked_sub(1) {
+        Some(before) => end_ordinal_at(tx, segment, before),
+        None => Ok(0),
+    }
+}
+
 /// Latest nonempty batch at/before the supplied publication snapshot. Its
 /// commit identifies the newest file span a committed reader may inspect.
 pub(crate) fn last_range_at(

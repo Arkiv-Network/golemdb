@@ -1,5 +1,6 @@
 use golemdb_api::*;
 use golemdb_storage::{MemoryStore, ReadTransaction, Store};
+use std::collections::BTreeMap;
 
 fn genesis(hash: HashAlgorithm) -> Genesis {
     Genesis::new(
@@ -708,4 +709,111 @@ fn segment_retention_must_name_a_segment_and_cover_min_retention() {
             Err(OpenError::InvalidConfig(error)) if error.contains(message)
         ));
     }
+}
+
+/// Reads accept exactly the commits and ordinals `retention` reports.
+fn assert_retention_matches_reads(db: &Database) {
+    let retention = db.retention().unwrap();
+    let head = db.head().unwrap();
+    assert_eq!(*retention.state.end(), head);
+    for commit in (0..=head.get()).map(CommitId::new) {
+        let get = RecordOp::get(RecordKey([0x42; 32]), Budget::Unlimited);
+        let refused = matches!(
+            db.get(ReadTarget::Commit(commit), get).into_result(),
+            Err(ApiError::CommitOutsideHistory { .. })
+        );
+        assert_eq!(
+            refused,
+            !retention.state.contains(&commit),
+            "state at {commit:?}"
+        );
+    }
+    for (name, segment) in &retention.segments {
+        assert_eq!(*segment.commits.end(), head);
+        for commit in (0..=head.get()).map(CommitId::new) {
+            let rows = db.immutable_data_rows_of(name, commit, &all());
+            assert_eq!(
+                rows.is_ok(),
+                segment.commits.contains(&commit),
+                "{name} {commit:?}"
+            );
+        }
+        for n in 0..=segment.ordinals.end {
+            let row = db.immutable_data_get(name, ordinal(n), &all());
+            assert_eq!(row.is_ok(), segment.ordinals.contains(&n), "{name} row {n}");
+        }
+    }
+}
+
+#[test]
+fn retention_reports_what_reads_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new();
+    let open = |pruning: Option<PruningConfig>| {
+        let mut config = OpenConfig::new(genesis(HashAlgorithm::Keccak256))
+            .with_immutable_data_directory(dir.path());
+        config.pruning = pruning;
+        Database::from_store(store.clone(), &config).unwrap()
+    };
+    let segment = |commits, ordinals| RetainedSegment { commits, ordinals };
+    let commits = |start, head| CommitId::new(start)..=CommitId::new(head);
+    let keep_events =
+        |window| PruningConfig::new(window).with_segment_retention("events", SegmentRetention::All);
+
+    let db = open(Some(keep_events(1)));
+    assert_eq!(
+        db.retention().unwrap(),
+        Retention {
+            state: commits(0, 0),
+            segments: ["events", "receipts"]
+                .map(|name| (name.into(), segment(commits(0, 0), 0..0)))
+                .into(),
+        }
+    );
+    for n in 1..=4 {
+        let id = db.begin().unwrap();
+        db.immutable_data_append(id, "events", None, row(n))
+            .unwrap();
+        let receipt = ImmutableDataRow::new(vec![CellValue::from_bytes(&[n])]);
+        db.immutable_data_append(id, "receipts", None, receipt)
+            .unwrap();
+        db.commit(id).unwrap();
+    }
+    let retention = db.retention().unwrap();
+    assert_eq!(retention.state, commits(3, 4));
+    assert_eq!(retention.segments["events"], segment(commits(0, 4), 0..4));
+    assert_eq!(retention.segments["receipts"], segment(commits(3, 4), 2..4));
+    assert_retention_matches_reads(&db);
+
+    // Commits without rows leave the receipts window empty.
+    for _ in 5..=6 {
+        db.commit(db.begin().unwrap()).unwrap();
+    }
+    let retention = db.retention().unwrap();
+    assert_eq!(retention.segments["receipts"], segment(commits(5, 6), 4..4));
+    assert_retention_matches_reads(&db);
+    drop(db);
+
+    // A wider window, or none, brings no pruned rows back.
+    for pruning in [Some(keep_events(4)), None] {
+        let db = open(pruning);
+        let retention = db.retention().unwrap();
+        assert_eq!(retention.segments["receipts"], segment(commits(5, 6), 4..4));
+        assert_retention_matches_reads(&db);
+    }
+}
+
+#[test]
+fn retention_without_segments_or_pruning_covers_all_history() {
+    let mut genesis = genesis(HashAlgorithm::Keccak256);
+    genesis.immutable_data = None;
+    let db = Database::open_memory(&genesis).unwrap();
+    let head = db.commit(db.begin().unwrap()).unwrap();
+    assert_eq!(
+        db.retention().unwrap(),
+        Retention {
+            state: CommitId::GENESIS..=head,
+            segments: BTreeMap::new(),
+        }
+    );
 }
