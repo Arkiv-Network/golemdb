@@ -12,7 +12,7 @@ use golemdb_merkle::Keccak256Hasher;
 use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransaction, scan_prefix};
 
 use crate::publication_tests::{key, reachable_rows, seed, value};
-use golemdb_pruning::{MAX_WAIT_COMMITS, PruningConfig, STALE};
+use golemdb_pruning::{PruningConfig, STALE};
 
 use crate::{Branches, ROOTS};
 
@@ -106,14 +106,14 @@ impl Case {
     }
 }
 
-/// Commits per run: enough for listed rows to wait out [`MAX_WAIT_COMMITS`].
+/// Commits per run.
 const ROUNDS: u64 = 120;
 
 /// Random commits of creates, updates and deletes over indexed cells spread
-/// across several containers. These runs never fill a batch, so due rows go
-/// once they have waited [`MAX_WAIT_COMMITS`]. After every commit: the window's
-/// rows are all stored, every other stored row is listed in `Stale`, nothing
-/// listed is already gone or has waited longer, `Roots` holds exactly the
+/// across several containers. These runs never reach the per-commit cap, so
+/// due rows go with the commit that makes them due. After every commit: the
+/// window's rows are all stored, every other stored row is listed in `Stale`,
+/// nothing listed is already gone or due, `Roots` holds exactly the
 /// window, and the head matches a run without pruning. Halfway, the store goes
 /// through `reopen` and a new manager takes over, so `Stale` must carry the
 /// sweep's progress; with a shrunk window, `Roots` follows at once.
@@ -188,7 +188,7 @@ fn run<S: Store + Clone>(db: S, case: Case, reopen: impl Fn(S) -> S) {
         for key in &stale_keys {
             let commit = u64::from_be_bytes(key[..8].try_into().unwrap());
             assert!(
-                commit + window + MAX_WAIT_COMMITS > head,
+                commit + window > head,
                 "a row superseded at {commit} is still listed at head {head}"
             );
         }
@@ -210,7 +210,7 @@ fn gc_keeps_the_window_and_lists_every_dead_row() {
 }
 
 /// Reopening with a smaller window drops `Roots` at once, and the rows it
-/// makes due go with the next batch.
+/// makes due go with the next commit.
 #[test]
 fn gc_follows_a_shrunk_window() {
     for (window, shrunk) in [(100, 2), (80, 0)] {
@@ -264,21 +264,19 @@ fn malformed_stale_rows_are_dropped_without_failing_the_commit() {
             Some(PruningConfig::new(0)),
         )
         .unwrap();
-        // Listed by commit 0, the row sorts before any later commit's and has
-        // waited long enough once the head passes the wait.
+        // Listed by commit 0, the row sorts before any later commit's and is
+        // due at once.
         let mut tx = db.begin_write().unwrap();
         tx.put(STALE, row, &[]).unwrap();
         tx.commit().unwrap();
-        for round in 0..=MAX_WAIT_COMMITS {
-            let branch = branches.begin().unwrap();
-            branches
-                .write(branch, |cells| {
-                    cells.put(key(64, b"tag"), value(&format!("t{round}"), true));
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
-            branches.commit(branch).unwrap();
-        }
+        let branch = branches.begin().unwrap();
+        branches
+            .write(branch, |cells| {
+                cells.put(key(64, b"tag"), value("t", true));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        branches.commit(branch).unwrap();
         let tx = db.begin_read().unwrap();
         assert!(tx.get(STALE, row).unwrap().is_none());
     }

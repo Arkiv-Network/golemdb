@@ -486,20 +486,7 @@ fn pruning_groups_history_accesses_then_deletes_changesets_in_cursor_order() {
         writes: vec![],
         fail_at: usize::MAX,
     };
-    assert_eq!(
-        HISTORY
-            .prune_batch(&mut tx, 2, 10, |rows, oldest| {
-                assert_eq!((rows, oldest), (3, 1));
-                false
-            })
-            .unwrap(),
-        None
-    );
-    assert!(tx.writes.is_empty() && tx.reads.borrow().is_empty());
-    assert_eq!(
-        HISTORY.prune_batch(&mut tx, 2, 10, |_, _| true).unwrap(),
-        Some(2)
-    );
+    assert_eq!(HISTORY.prune(&mut tx, 2, 10).unwrap(), Some(2));
     let history = [
         (HISTORY.history, b"a".to_vec()),
         (HISTORY.history, b"z".to_vec()),
@@ -518,16 +505,6 @@ fn pruning_groups_history_accesses_then_deletes_changesets_in_cursor_order() {
         [u64::MAX].into_iter().collect()
     );
     assert_eq!(tx.get(HISTORY.history, b"z").unwrap(), None);
-    assert_eq!(
-        HISTORY
-            .prune_batch(&mut tx, u64::MAX, 1, |_, _| true)
-            .unwrap(),
-        Some(u64::MAX)
-    );
-    assert_eq!(
-        HISTORY
-            .prune_batch(&mut tx, u64::MAX, 1, |_, _| panic!("empty batch"))
-            .unwrap(),
-        None
-    );
+    assert_eq!(HISTORY.prune(&mut tx, u64::MAX, 1).unwrap(), Some(u64::MAX));
+    assert_eq!(HISTORY.prune(&mut tx, u64::MAX, 1).unwrap(), None);
 }

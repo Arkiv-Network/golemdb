@@ -623,9 +623,7 @@ fn check_partial_cleanup(store: &impl Store) {
     let mut earliest = 0;
     loop {
         let mut tx = store.begin_write().unwrap();
-        let highest = tables::HISTORY
-            .prune_batch(&mut tx, 2, 3, |_, _| true)
-            .unwrap();
+        let highest = tables::HISTORY.prune(&mut tx, 2, 3).unwrap();
         tx.commit().unwrap();
         let Some(highest) = highest else { break };
         earliest = highest as usize;

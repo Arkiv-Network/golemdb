@@ -4,8 +4,7 @@ use golemdb_storage::{MemoryStore, ReadTransaction, Store, Table, WriteTransacti
 
 const KEY: RecordKey = RecordKey([0x42; 32]);
 const BUDGET: Budget = Budget::Limited(u64::MAX);
-/// Past the wait after which rows go without a full batch.
-const COMMITS: i32 = golemdb_pruning::MAX_WAIT_COMMITS as i32 + 10;
+const COMMITS: i32 = 10;
 
 fn config() -> OpenConfig {
     OpenConfig::new(Genesis::new(
@@ -30,9 +29,8 @@ fn count(db: &MemoryStore, table: Table) -> usize {
     scan_prefix(&tx, table, vec![]).unwrap().count()
 }
 
-/// Commits patching one record, past the wait before rows go without a full
-/// batch: the run with pruning keeps only the window's `Roots` and fewer trie
-/// rows, and both reach the same head.
+/// Commits patching one record: the run with pruning keeps only the window's
+/// `Roots` and fewer trie rows, and both reach the same head.
 #[test]
 fn open_config_pruning_deletes_superseded_rows() {
     let run = |config: OpenConfig| {
@@ -138,7 +136,7 @@ fn publication_sweep<S: Store + Clone + Send + Sync + 'static>(store: S) {
     .into_result()
     .unwrap();
     db.commit(branch).unwrap();
-    let cutoff = 1 + golemdb_pruning::MAX_WAIT_COMMITS;
+    let cutoff = 10;
     for _ in 2..=cutoff {
         db.commit(db.begin().unwrap()).unwrap();
     }

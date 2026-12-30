@@ -1,6 +1,6 @@
 use golemdb_storage::{ReadCursor, Table, WriteTransaction};
 
-use crate::{Batch, PruningError, Result};
+use crate::{PruningError, Result};
 
 /// Superseded rows awaiting deletion, one `commit ‖ table ‖ key` row each with
 /// an empty value; `commit` is the one that superseded the row.
@@ -32,35 +32,25 @@ pub(crate) fn register<'a>(
     Ok(())
 }
 
-/// Delete the oldest rows superseded at or before `cutoff`, at most
-/// `batch.max`, sorted by table and key, once at least `batch.min` are due or
-/// the oldest has been due for `batch.max_wait` commits. A `Stale` row too short
-/// to name a commit counts as listed at commit 0.
-pub(crate) fn sweep(tx: &mut impl WriteTransaction, cutoff: u64, batch: Batch) -> Result<()> {
-    let (mut due, mut oldest) = (Vec::new(), None);
+/// Delete the oldest rows superseded at or before `cutoff`, at most `max_rows`.
+/// A `Stale` row too short to name a commit counts as listed at commit 0.
+pub(crate) fn sweep(tx: &mut impl WriteTransaction, cutoff: u64, max_rows: usize) -> Result<()> {
+    let mut due = Vec::new();
     let mut cursor = tx.cursor(STALE, b"")?;
-    while due.len() < batch.max {
+    while due.len() < max_rows {
         let Some((key, _)) = cursor.next()? else {
             break;
         };
-        let commit = commit(&key).unwrap_or(0);
-        if commit > cutoff {
+        if commit(&key).unwrap_or(0) > cutoff {
             break;
         }
-        oldest.get_or_insert(commit);
         due.push(key);
     }
     drop(cursor);
-    if !oldest.is_some_and(|oldest| batch.ready(due.len(), oldest, cutoff)) {
-        return Ok(());
-    }
-    // Trie rows sorted, so rows sharing a page go together.
-    let mut rows: Vec<_> = due.iter().filter_map(|key| row(key)).collect();
-    rows.sort_unstable();
-    for (table, row) in rows {
-        tx.delete(table, row)?;
-    }
     for key in &due {
+        if let Some((table, row)) = row(key) {
+            tx.delete(table, row)?;
+        }
         tx.delete(STALE, key)?;
     }
     Ok(())
@@ -86,7 +76,7 @@ fn code(table: Table) -> Result<u8> {
 mod tests {
     use golemdb_storage::{MemoryStore, ReadTransaction, Store, WriteTransaction, scan_prefix};
 
-    use super::{Batch, STALE, code, register, sweep};
+    use super::{STALE, code, register, sweep};
     use crate::{Pruner, PruningConfig};
 
     const CELL_TRIE: golemdb_storage::Table = golemdb_cells::tables::CELL_TRIE.table();
@@ -108,7 +98,7 @@ mod tests {
     /// Commit `c` writes a few rows and supersedes those of `c − 1`. After every
     /// commit, no row is gone before it leaves the window, and once the rows
     /// stop coming every due row is eventually gone.
-    fn run(window: u64, min: usize, max: usize, max_wait: u64) {
+    fn run(window: u64, max_rows: usize) {
         let db = MemoryStore::new();
         let (mut written, mut superseded) = (Vec::new(), Vec::new());
         for commit in 1..=200u64 {
@@ -131,7 +121,7 @@ mod tests {
             )
             .unwrap();
             let cutoff = commit.saturating_sub(window);
-            sweep(&mut tx, cutoff, Batch { min, max, max_wait }).unwrap();
+            sweep(&mut tx, cutoff, max_rows).unwrap();
             superseded.extend(old.into_iter().map(|row| (commit, row)));
             tx.commit().unwrap();
 
@@ -156,64 +146,23 @@ mod tests {
     #[test]
     fn rows_are_deleted_only_after_they_leave_the_window() {
         for window in [0, 1, 3, 10] {
-            for (min, max, max_wait) in [(1, 1000, 50), (5, 8, 50), (1000, 1000, 3)] {
-                run(window, min, max, max_wait);
+            for max_rows in [1, 3, 1000] {
+                run(window, max_rows);
             }
         }
     }
 
-    /// Nothing is deleted until a batch of `min` rows is due; then it all goes.
+    /// A sweep takes the oldest due rows, at most `max_rows`; the rest go with
+    /// the next.
     #[test]
-    fn a_batch_waits_for_min_rows() {
-        let db = MemoryStore::new();
-        let mut tx = db.begin_write().unwrap();
-        let batch = || Batch {
-            min: 3,
-            max: 10,
-            max_wait: 50,
-        };
-        supersede(&mut tx, 1, &[[1], [2]]);
-        sweep(&mut tx, 1, batch()).unwrap();
-        assert_eq!(keys_of(&tx, CELL_TRIE), [[1], [2]]);
-        supersede(&mut tx, 2, &[[3]]);
-        sweep(&mut tx, 2, batch()).unwrap();
-        assert!(keys_of(&tx, CELL_TRIE).is_empty());
-        assert!(keys_of(&tx, STALE).is_empty());
-    }
-
-    /// A batch takes the oldest due rows, at most `max`.
-    #[test]
-    fn a_batch_takes_the_oldest_rows_up_to_max() {
+    fn a_sweep_takes_the_oldest_rows_up_to_max() {
         let db = MemoryStore::new();
         let mut tx = db.begin_write().unwrap();
         supersede(&mut tx, 1, &[[5], [6]]);
         supersede(&mut tx, 2, &[[1], [2]]);
-        let batch = || Batch {
-            min: 1,
-            max: 3,
-            max_wait: 50,
-        };
-        sweep(&mut tx, 2, batch()).unwrap();
+        sweep(&mut tx, 2, 3).unwrap();
         assert_eq!(keys_of(&tx, CELL_TRIE), [[2]]);
-        sweep(&mut tx, 2, batch()).unwrap();
-        assert!(keys_of(&tx, CELL_TRIE).is_empty());
-    }
-
-    /// Fewer than `min` due rows still go once the oldest has waited long
-    /// enough.
-    #[test]
-    fn an_old_row_goes_without_a_full_batch() {
-        let db = MemoryStore::new();
-        let mut tx = db.begin_write().unwrap();
-        supersede(&mut tx, 1, &[[1]]);
-        let batch = || Batch {
-            min: 1000,
-            max: 1000,
-            max_wait: 3,
-        };
-        sweep(&mut tx, 3, batch()).unwrap();
-        assert_eq!(keys_of(&tx, CELL_TRIE), [[1]]);
-        sweep(&mut tx, 4, batch()).unwrap();
+        sweep(&mut tx, 2, 3).unwrap();
         assert!(keys_of(&tx, CELL_TRIE).is_empty());
     }
 
@@ -243,12 +192,7 @@ mod tests {
         tx.put(STALE, &[&0u64.to_be_bytes()[..], &[9], b"x"].concat(), &[])
             .unwrap();
         supersede(&mut tx, 0, &[[1]]);
-        let batch = Batch {
-            min: 1,
-            max: 1000,
-            max_wait: 50,
-        };
-        sweep(&mut tx, 0, batch).unwrap();
+        sweep(&mut tx, 0, 1000).unwrap();
         assert!(keys_of(&tx, STALE).is_empty());
         assert!(keys_of(&tx, CELL_TRIE).is_empty());
     }

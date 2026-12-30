@@ -13,8 +13,8 @@
 //!
 //! Record each net item change once, after coalescing branch operations. The
 //! caller publishes history and live state atomically and must abort after a
-//! mutation error. [`HistoryTables::prune_batch`] updates the paired tables
-//! in a caller's writer. The pruning crate chooses the cutoff and batch sizes
+//! mutation error. [`HistoryTables::prune`] updates the paired tables
+//! in a caller's writer. The pruning crate chooses the cutoff and row cap
 //! and advances the persisted floor in that transaction.
 //!
 //! History rows grow with retained changes and have no fixed 16 KiB ceiling.

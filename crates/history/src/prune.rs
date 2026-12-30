@@ -14,16 +14,14 @@ impl Change {
 }
 
 impl HistoryTables {
-    /// Scan up to `max_rows` changesets through `cutoff` inclusive. For a
-    /// nonempty batch, the caller decides whether its count and oldest commit
-    /// trigger cleanup. Return the highest commit actually removed.
-    /// Abort the enclosing writer on error, including after a partial batch.
-    pub fn prune_batch(
+    /// Prune the oldest changesets through `cutoff` inclusive, at most
+    /// `max_rows`. Return the highest commit removed, if any.
+    /// Abort the enclosing writer on error, including after a partial prune.
+    pub fn prune(
         &self,
         tx: &mut impl WriteTransaction,
         cutoff: u64,
         max_rows: usize,
-        should_prune: impl FnOnce(usize, u64) -> bool,
     ) -> Result<Option<u64>> {
         let mut changes = Vec::new();
         let mut cursor = tx.cursor(self.changeset, b"")?;
@@ -46,12 +44,6 @@ impl HistoryTables {
             changes.push(change);
         }
         drop(cursor);
-        let (Some(first), Some(last)) = (changes.first(), changes.last()) else {
-            return Ok(None);
-        };
-        if !should_prune(changes.len(), first.commit) {
-            return Ok(None);
-        }
 
         // Sort references only. The owned keys stay in changeset cursor order.
         let mut by_item: Vec<_> = changes.iter().collect();
@@ -90,6 +82,6 @@ impl HistoryTables {
                 });
             }
         }
-        Ok(Some(last.commit))
+        Ok(changes.last().map(|change| change.commit))
     }
 }
