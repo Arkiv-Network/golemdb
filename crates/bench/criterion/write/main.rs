@@ -11,13 +11,14 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use criterion::{Criterion, SamplingMode, criterion_group};
-use golemdb_api::{Api, BranchId, Database, OpenMode};
+use criterion::measurement::WallTime;
+use criterion::{BatchSize, BenchmarkGroup, Criterion, SamplingMode, criterion_group};
+use golemdb_api::{Api, BranchId, CommitId, Database, OpenMode, ReadTarget, RecordOp};
 use golemdb_storage::{Store, StoreStats};
 use golemdb_storage_mdbx::{MdbxOptions, MdbxStore};
 use tempfile::TempDir;
 
-use common::{RETENTION, bench_dir, config};
+use common::{BUDGET, RETENTION, bench_dir, config, key};
 use workload::{Batch, Workload};
 
 const RECORDS: u64 = 100_000;
@@ -26,6 +27,12 @@ const _: () = assert!(RECORDS.is_multiple_of(PRELOAD_BATCH));
 /// Mixed commits after preloading, so cases run on a churned database with a
 /// pruned history rather than a freshly loaded one.
 const CHURN: u64 = 2 * RETENTION.window();
+/// The last records of the preload, patched in every churn commit. Deletes,
+/// oldest first, reach them last.
+const HOT: u64 = 100;
+/// How far back history cases read when the distance is not what they vary:
+/// half the window.
+const BACK: u64 = RETENTION.window() / 2;
 
 const DATA: &str = "mdbx.dat";
 const MIB: f64 = 1024.0 * 1024.0;
@@ -68,7 +75,11 @@ impl Snapshot {
             });
         }
         for _ in 0..CHURN {
-            fixture.commit(MIXED);
+            let hot = RECORDS - HOT..RECORDS;
+            fixture
+                .workload
+                .commit_patching(&fixture.db, MIXED, hot)
+                .unwrap();
         }
         // Not `fs::copy`, which can clone: a clone makes the timed commits
         // allocate blocks. Copied now, the disk settles before commits are timed.
@@ -200,6 +211,104 @@ fn write(c: &mut Criterion) {
         }
     }
     group.finish();
+    history(c, &mut snapshot);
+}
+
+/// Times `get` at earlier commits on the snapshot, which they leave unchanged.
+fn history(c: &mut Criterion, snapshot: &mut Option<Snapshot>) {
+    let mut group = c.benchmark_group(format!("history/{}k", RECORDS / 1000));
+    // Reads vary less than commits: the query suite's settings.
+    group
+        .sample_size(100)
+        .measurement_time(Duration::from_secs(5))
+        .noise_threshold(0.03);
+    let hot = || (RECORDS - HOT..RECORDS).collect();
+    // At the head, of the records the next cases read in the past.
+    get(&mut group, snapshot, "head", 0, |_, _| hot());
+    // A record changed in every commit, changed once since.
+    get(&mut group, snapshot, "hot/1", 1, |_, _| hot());
+    // The same, at the oldest commit the window keeps.
+    get(
+        &mut group,
+        snapshot,
+        "hot/100",
+        RETENTION.window(),
+        |_, _| hot(),
+    );
+    // A record not changed since.
+    get(&mut group, snapshot, "unchanged", BACK, unchanged);
+    // A record deleted since: the churn deletes the oldest records first.
+    let deleted = |db: &Database, at| {
+        let records = (CHURN - BACK) * MIXED.deletes..CHURN * MIXED.deletes;
+        assert!(records.clone().all(|n| !found(db, ReadTarget::Head, n)));
+        assert!(records.clone().all(|n| found(db, at, n)));
+        records.collect()
+    };
+    get(&mut group, snapshot, "deleted", BACK, deleted);
+    // A key no record had yet: the churn creates records after the preload.
+    let created_after = |db: &Database, at| {
+        let first = |commits| RECORDS + commits * MIXED.creates;
+        let records = first(CHURN - BACK)..first(CHURN);
+        assert!(records.clone().all(|n| found(db, ReadTarget::Head, n)));
+        assert!(records.clone().all(|n| !found(db, at, n)));
+        records.collect()
+    };
+    get(&mut group, snapshot, "created_after", BACK, created_after);
+    group.finish();
+}
+
+/// Times `get` `back` commits before the head, of a different record of those
+/// `records` picks each call; `records` runs once, untimed.
+fn get(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    snapshot: &mut Option<Snapshot>,
+    name: &str,
+    back: u64,
+    records: impl Fn(&Database, ReadTarget) -> Vec<u64>,
+) {
+    const STRIDE: usize = 7_919;
+    let mut picked = None;
+    group.bench_function(format!("get/{name}"), |b| {
+        let db = &snapshot.get_or_insert_with(Snapshot::build).fixture.db;
+        let at = match back {
+            0 => ReadTarget::Head,
+            back => ReadTarget::Commit(CommitId::new(db.head().unwrap().get() - back)),
+        };
+        let records = picked.get_or_insert_with(|| records(db, at));
+        let mut i = 0;
+        b.iter_batched(
+            || {
+                i = (i + STRIDE) % records.len();
+                records[i]
+            },
+            |n| found(db, at, n),
+            BatchSize::SmallInput,
+        )
+    });
+}
+
+/// Live records the churn never changed after `at`, spread over the preload.
+/// Every patch rewrites `last_commit`, so a record equal at `at` and at the head
+/// did not change in between.
+fn unchanged(db: &Database, at: ReadTarget) -> Vec<u64> {
+    let read = |at, n| {
+        db.get(at, RecordOp::get(key(n), BUDGET))
+            .into_result()
+            .unwrap()
+    };
+    let records: Vec<u64> = (CHURN * MIXED.deletes..RECORDS - HOT)
+        .step_by(37)
+        .filter(|&n| read(at, n) == read(ReadTarget::Head, n))
+        .collect();
+    assert!(!records.is_empty());
+    records
+}
+
+/// Whether record `n` exists at `at`.
+fn found(db: &Database, at: ReadTarget, n: u64) -> bool {
+    db.get(at, RecordOp::get(key(n), BUDGET))
+        .into_result()
+        .is_ok()
 }
 
 /// Storage work per commit, and the database size after the last.

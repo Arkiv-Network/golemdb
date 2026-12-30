@@ -25,6 +25,7 @@ cargo bench -p golemdb-bench --bench index -- 'index/keccak-256/memory/chunks=64
 cargo bench -p golemdb-bench --bench index -- 'transaction_begin_apply_durable_commit'
 cargo bench -p golemdb-bench --bench write -- 'seal/create'
 cargo bench -p golemdb-bench --bench write -- 'commit/'
+cargo bench -p golemdb-bench --bench write -- 'history/'
 cargo bench -p golemdb-bench --bench query -- 'query/100k/eq'
 ```
 
@@ -106,17 +107,18 @@ amplification even when it hardly moves the times.
 | `query/100k/sort` | `quarter = 'q0'` sorted by `number`, its first page and one 80% of the way in; every record by `number`, and by `quarter` then `number`; the latest 10 `q0` records, by `unique` descending |
 | `query/100k/scan` | `Prefix` matching 11 terms, about 18% of records; `Exists` of any type over 4 terms |
 | `query/100k/get` | `get` by key, a different record each call, and of keys no record has |
+| `history/100k/get` | `get` on the write cases' database: at the head and 1 and 100 commits back of records changed in every commit; 50 commits back of records not changed since, deleted since, and created since |
 
 Every benchmark database is opened with a 100-commit window. Write cases run
 on a database preloaded with 100,000 records, then 200 commits of 70 creates,
-60 patches and 70 deletes, so they measure a database with a pruned history
-rather than a freshly loaded one. A seal case times one seal on that database;
-a commit case reports the mean of 100 commits, so pruning done every few
-commits is included. Each case's batch is 200 creates, 200 patches or 200
-deletes, or 70 creates, 60 patches and 70 deletes, so a regression shows which
-operation it affects. The record shape is described in
-`criterion/write/workload.rs`. To add a case, add a line to `BATCHES` in
-`criterion/write/main.rs`.
+60 patches and 70 deletes, each also patching the last 100 preloaded records,
+so they measure a database with a pruned history rather than a freshly loaded
+one. A seal case times one seal on that database; a commit case reports the
+mean of 100 commits, so pruning done every few commits is included. Each case's
+batch is 200 creates, 200 patches or 200 deletes, or 70 creates, 60 patches and
+70 deletes, so a regression shows which operation it affects. The record shape
+is described in `criterion/write/workload.rs`. To add a case, add a line to
+`BATCHES` in `criterion/write/main.rs`.
 
 Trie paths are either clustered (zero leading bytes and a unique four-byte suffix)
 or spread (hash-derived leading bytes and the same unique suffix). Both widths
@@ -173,6 +175,7 @@ only in its time.
   iterations from wall time, untimed work included, so 10 s of measurement runs
   fewer commits than seals. A commit sample is at least one run of 100 commits,
   so commit cases run past it.
+- History cases time only the `get` call, with the query cases' settings below.
 - Query cases time only the `query`, `count` or `get` call; building and
   cloning the request happen outside timing. They use Criterion's defaults of
   3 s of warm-up, 5 s of measurement and 100 samples, and treat changes under

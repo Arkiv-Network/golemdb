@@ -13,6 +13,8 @@
 //! - `last_commit`: new terms in every commit;
 //! - `unique`: a new term for every create.
 
+use std::ops::Range;
+
 use golemdb_api::{Api, ApiError, BranchId, CellValue, Database, RecordOp, op};
 
 use crate::common::{BUDGET, key};
@@ -76,8 +78,25 @@ impl Workload {
 
     /// Commits `batch`, then moves the workload past it.
     pub fn commit(&mut self, db: &Database, batch: Batch) -> Result<(), ApiError> {
-        db.commit(self.apply(db, batch)?)?;
-        *self = self.after(batch);
+        self.commit_patching(db, batch, 0..0)
+    }
+
+    /// [`Workload::commit`], also patching every record in `hot` in the same
+    /// commit.
+    pub fn commit_patching(
+        &mut self,
+        db: &Database,
+        batch: Batch,
+        hot: Range<u64>,
+    ) -> Result<(), ApiError> {
+        let branch = self.apply(db, batch)?;
+        let after = self.after(batch);
+        for n in hot {
+            db.checkpoint(branch)?;
+            db.patch(branch, patch(n, after.commits)).into_result()?;
+        }
+        db.commit(branch)?;
+        *self = after;
         Ok(())
     }
 }
