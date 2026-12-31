@@ -14,7 +14,7 @@ use golemdb_cells::{
 };
 use golemdb_immutable_data::{
     ImmutableDataColumn, ImmutableDataCompression, ImmutableDataConfig, ImmutableDataKey,
-    ImmutableDataRow, ImmutableDataSegment, ImmutableDataStorage, metadata,
+    ImmutableDataRow, ImmutableDataSegment, ImmutableDataSegmentId, ImmutableDataStorage, metadata,
 };
 use golemdb_index::{INDEX_BRANCH_DOMAIN, tables::INDEX_TRIE};
 use golemdb_merkle::{Keccak256Hasher, Trie};
@@ -638,7 +638,12 @@ fn the_binary_prunes_segments_and_deletes_their_files() {
     // Refused before pruning anything.
     let store = MdbxStore::open(&path).unwrap();
     assert_eq!(
-        metadata::floor(&store.begin_read().unwrap(), 1, ROUNDS).unwrap(),
+        metadata::floor(
+            &store.begin_read().unwrap(),
+            ImmutableDataSegmentId(1),
+            ROUNDS
+        )
+        .unwrap(),
         0
     );
     drop(store);

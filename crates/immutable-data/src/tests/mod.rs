@@ -3,7 +3,7 @@ mod storage;
 
 use crate::{
     FromImmutableDataValue, ImmutableDataAddress, ImmutableDataColumn, ImmutableDataError,
-    ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataReadOptions, ImmutableDataRow,
+    ImmutableDataKey, ImmutableDataOrdinal as Ordinal, ImmutableDataReadOptions, ImmutableDataRow,
     ImmutableDataSchema,
 };
 use golemdb_cells::{CellKind, CellType, CellValue, FloatWidth, Width};
@@ -488,10 +488,10 @@ fn payloads_are_not_subject_to_cell_size_limits() {
 
 #[test]
 fn addresses_preserve_the_full_ordinal_width() {
-    let ordinal: ImmutableDataOrdinal = u64::MAX;
+    let ordinal: Ordinal = Ordinal(u64::MAX);
     assert_eq!(
         ImmutableDataAddress::Ordinal(ordinal),
-        ImmutableDataAddress::Ordinal(u64::MAX)
+        ImmutableDataAddress::Ordinal(Ordinal(u64::MAX))
     );
     assert_ne!(
         ImmutableDataAddress::Ordinal(ordinal),

@@ -1,5 +1,5 @@
 use crate::{
-    ImmutableDataStorageError as Error, StorageResult,
+    ImmutableDataSegmentId, ImmutableDataStorageError as Error, StorageResult,
     backend::{PayloadRow, span_start},
     storage::Segment,
 };
@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, ops::Range};
 /// Rows retain only their file-span coordinate, not per-commit associations.
 pub(crate) struct MemoryStorage {
     span: u64,
-    rows: BTreeMap<u32, Vec<(u64, PayloadRow)>>,
+    rows: BTreeMap<ImmutableDataSegmentId, Vec<(u64, PayloadRow)>>,
 }
 impl MemoryStorage {
     pub(crate) fn recover(

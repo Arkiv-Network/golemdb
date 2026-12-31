@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{ImmutableDataSegmentId as SegmentId, *};
 use golemdb_cells::{CellType, Width};
 
 fn segment(name: &str) -> ImmutableDataSegment {
@@ -47,7 +47,7 @@ fn canonical_schema_vector_and_ids_preserve_column_order() {
             .into_iter()
             .map(|(id, s)| (id, s.name.as_str()))
             .collect::<Vec<_>>(),
-        vec![(0, "a"), (1, "z")]
+        vec![(SegmentId(0), "a"), (SegmentId(1), "z")]
     );
     assert_eq!(
         ImmutableDataConfig::new(u64::MAX, vec![])

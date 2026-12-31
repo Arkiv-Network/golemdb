@@ -1,7 +1,10 @@
 use crate::{
-    ImmutableDataAddress, ImmutableDataKey, ImmutableDataOrdinal, ImmutableDataReadOptions,
-    ImmutableDataRow, ImmutableDataSchema, ImmutableDataStorageError as Error, StorageResult,
-    backend::Reader, metadata, storage::Catalogue,
+    ImmutableDataAddress, ImmutableDataKey, ImmutableDataOrdinal as Ordinal,
+    ImmutableDataReadOptions, ImmutableDataRow, ImmutableDataSchema,
+    ImmutableDataSegmentId as SegmentId, ImmutableDataStorageError as Error, StorageResult,
+    backend::{Reader, raw},
+    metadata,
+    storage::Catalogue,
 };
 use golemdb_storage::ReadTransaction;
 use std::{
@@ -62,7 +65,7 @@ impl ImmutableDataReader {
             .read_range(
                 segment,
                 shard_start_commit,
-                ordinal..ordinal + 1,
+                ordinal.0..ordinal.0 + 1,
                 projection.indices(),
             )
             .map_err(|error| match (error, address) {
@@ -84,7 +87,7 @@ impl ImmutableDataReader {
         visible_commits: RangeInclusive<u64>,
         segment: &str,
         key: ImmutableDataKey,
-    ) -> StorageResult<ImmutableDataOrdinal> {
+    ) -> StorageResult<Ordinal> {
         let segment = self.catalogue.segment(segment)?;
         let address = ImmutableDataAddress::Key(key);
         Ok(resolve_address(tx, visible_commits, segment.id, address)?.ordinal)
@@ -98,14 +101,14 @@ impl ImmutableDataReader {
         visible_commits: RangeInclusive<u64>,
         segment: &str,
         commit: u64,
-    ) -> StorageResult<Range<ImmutableDataOrdinal>> {
+    ) -> StorageResult<Range<Ordinal>> {
         let segment = self.catalogue.segment(segment)?;
         check_commit(visible_commits, commit)?;
         // Pruning keeps the last nonempty range before the segment floor.
         Ok(match metadata::last_range_at(tx, segment.id, commit)? {
             Some((batch, range)) if batch == commit => range,
             Some((_, range)) => range.end..range.end,
-            None => 0..0,
+            None => Ordinal(0)..Ordinal(0),
         })
     }
 
@@ -127,7 +130,7 @@ impl ImmutableDataReader {
             return Ok(vec![]);
         };
         self.backend
-            .read_range(segment, commit, range, projection.indices())
+            .read_range(segment, commit, raw(range), projection.indices())
             .map_err(missing_row)?
             .into_iter()
             .map(|row| Ok(projection.decode(&row.iter().map(Vec::as_slice).collect::<Vec<_>>())?))
@@ -149,15 +152,15 @@ fn check_commit(visible_commits: RangeInclusive<u64>, commit: u64) -> StorageRes
 }
 
 struct ResolvedAddress {
-    ordinal: ImmutableDataOrdinal,
+    ordinal: Ordinal,
     // Reuse the published end lookup when get needs to locate the shard.
-    latest_batch: (u64, Range<u64>),
+    latest_batch: (u64, Range<Ordinal>),
 }
 
 fn resolve_address(
     tx: &impl ReadTransaction,
     visible_commits: RangeInclusive<u64>,
-    segment: u32,
+    segment: SegmentId,
     address: ImmutableDataAddress,
 ) -> StorageResult<ResolvedAddress> {
     let latest_batch = metadata::last_range_at(tx, segment, *visible_commits.end())?;
@@ -175,7 +178,7 @@ fn resolve_address(
     };
     let first_kept = match visible_commits.start().checked_sub(1) {
         Some(before) => metadata::end_ordinal_at(tx, segment, before)?,
-        None => 0,
+        None => Ordinal(0),
     };
     if ordinal < first_kept {
         return Err(match address {
