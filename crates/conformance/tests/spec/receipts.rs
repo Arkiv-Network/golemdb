@@ -1,14 +1,6 @@
 //! Receipts.
 //!
 //! Where the specs disagree, the tests follow the code:
-//! - `cost`, budgets and the ledger: the API spec's Receipts section says `cost` is
-//!   always 0, `OutOfBudget` is never returned and the ledger is not implemented,
-//!   while its Order-of-checks table charges admission and state reads. The code
-//!   meters every call, enforces the budget and fills the ledger as the metering spec
-//!   defines them; under the zero pricing and unlimited budget of `TestDb::new()`
-//!   and `B`, every cost is 0. Tested under real prices: bad handles and later
-//!   commits cost 0, admission and record state are charged, a plan-phase failure
-//!   is charged no writes, the cost is the priced ledger, and `OutOfBudget` receipts.
 //! - The cost of `CommitInFuture`: the API spec checks the target at no cost; the
 //!   metering spec, which still names it `CommitUnavailable`, charges admission and
 //!   `read.base`. The code charges nothing.
@@ -25,10 +17,13 @@
 //!
 //! Not reachable through the public API:
 //! - a failed head read (`priced_at: None`): needs a broken store;
-//! - "priced at the origin" apart from "priced at the head": any commit makes every
-//!   open branch stale, so a live branch's origin is always the head;
+//! - "the branch's origin commit" apart from "the head of the snapshot read": any
+//!   commit makes every open branch stale, so a live branch's origin is always the
+//!   head.
+//!
+//! Not covered here:
 //! - a weight change applying to reads of historical data from the next head on:
-//!   the API cannot change weights (`@modelWeight` is reserved).
+//!   it needs `set_weight`, which no module tests yet.
 
 use golemdb_conformance::*;
 
@@ -129,8 +124,8 @@ fn pricing() -> PricingConfig {
     pricing
 }
 
-/// "`Metered::new(result, receipt)`; `Metered::unmetered(result, priced_at)` for
-/// mocks; `into_result()` drops the receipt."
+/// "Metered::new(result, receipt); Metered::unmetered(result, priced_at) for mocks;"
+/// "into_result() drops the receipt."
 #[test]
 fn metered_constructors_keep_the_result() {
     let metered = Metered::unmetered(Ok(7), Some(CommitId::new(3)));
@@ -154,8 +149,6 @@ fn metered_constructors_keep_the_result() {
 }
 
 /// "| 1. Handle | … | 0 |"
-/// "**Bad handles cost 0.** A call on an unknown, consumed, stale or sealed handle is
-/// rejected before admission and charged nothing (metering D8)."
 /// "Order of checks: the target first, at no cost (an invalid branch handle →
 /// `HandleInvalid`; a later commit → `CommitInFuture`"
 /// "| unknown or consumed handle; failed head read | `None`: no snapshot was
@@ -322,7 +315,7 @@ fn committed_reads_are_priced_at_the_head() {
 
 /// "| create a cell | `cells_created`; `cell_bytes_written` += its size; if an
 /// attribute, `index_joins` and `index_bytes_written` |"
-/// "System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted."
+/// "System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted"
 /// "`#meta` and the receipt's details come from the same computed effects."
 #[test]
 fn create_counts_each_cell() {
@@ -375,7 +368,7 @@ fn create_counts_each_cell() {
 /// "| delete a cell | `cells_deleted`; `cell_bytes_deleted`; if an attribute,
 /// `index_leaves` and `index_bytes_deleted` |"
 /// "Effects, not requests: a no-op counts nothing."
-/// "System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted."
+/// "System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted"
 #[test]
 fn patch_counts_each_change_by_size() {
     let db = setup(PricingConfig::zero());
@@ -469,7 +462,7 @@ fn patch_counts_each_change_by_size() {
 
 /// "| delete a cell | `cells_deleted`; `cell_bytes_deleted`; if an attribute,
 /// `index_leaves` and `index_bytes_deleted` |"
-/// "System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted."
+/// "System cells (`#key`, `#meta`, `#is_live`, the binding) are not counted"
 /// "`#meta` and the receipt's details come from the same computed effects."
 #[test]
 fn delete_counts_what_meta_counted() {
@@ -642,8 +635,8 @@ fn handles_and_targets_are_checked_before_the_budget() {
     );
 }
 
-/// "`OutOfBudget` exists and is never returned yet; when it is, the amount spent is
-/// the receipt's `cost`, and the error carries `required`"
+/// "a call its budget cannot cover fails with `OutOfBudget { required }`, and the
+/// amount spent is the receipt's `cost`."
 /// "Failed calls and reads report all zeros."
 #[test]
 fn out_of_budget_counts_nothing_and_spends_within_the_budget() {

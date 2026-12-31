@@ -3,8 +3,8 @@
 //! Where the spec is stale or silent, so nothing here tests it:
 //! - The trait's methods: the spec lists record, branch and immutable-data calls;
 //!   the code also has `query`, `count`, `metering_model`, `model_weights`,
-//!   `set_weight`, `install_model`, `immutable_data_schema` and
-//!   `immutable_data_truncate`, has no `immutable_data_range_of`, and its
+//!   `set_weight`, `install_model`, `immutable_data_schema`,
+//!   `immutable_data_truncate` and `immutable_data_ordinal_of`, and its
 //!   immutable-data reads take read options.
 //!   Each call is, or will be, tested or listed in its own section's module.
 //! - The trait block's "Immutable data: interface only, every call returns

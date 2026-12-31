@@ -1,9 +1,5 @@
 //! Record operations: `delete`.
 //!
-//! Agreed changes the code already implements, tested as agreed:
-//! - the handle before the reserved key: the spec says the implementations check
-//!   reserved keys before the handle; the code checks the handle first.
-//!
 //! Where the spec is stale or silent, so nothing here tests it:
 //! - A failed delete writing nothing: the spec says only that it counts nothing
 //!   (Receipts), not that it writes nothing, as it does for `create` and `patch`.
