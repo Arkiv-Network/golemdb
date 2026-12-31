@@ -2,13 +2,6 @@
 //!
 //! Where the code breaks the spec, the test is `#[ignore]`d with the reason.
 //!
-//! Agreed changes the code already implements, tested as agreed:
-//! - `.set(n, v)` and `CellNotFound { name }`;
-//! - admission before record state: the spec says `patch` checks the limits after
-//!   `NotFound` today; the code checks them before;
-//! - the handle before admission: the spec says the implementations check reserved
-//!   keys before the handle; the code checks the handle first.
-//!
 //! Where the spec is stale or silent, so nothing here tests it:
 //! - Per-record caps: the spec lists `#maxRecordCells` and `#maxRecordIndexedCells`
 //!   as not implemented; the code enforces them with `InvalidArgument`.
@@ -381,7 +374,7 @@ fn admission_errors_come_before_not_found() {
 
 /// "3. Record state: key not bound → `NotFound`; then `#meta` and each named cell, in
 /// name order, as below."
-/// "| missing | `set` (agreed) | **`CellNotFound { name }`**; the whole patch fails and
+/// "| missing | `set` | **`CellNotFound { name }`**; the whole patch fails and
 /// nothing is written |"
 #[test]
 fn cells_are_checked_in_name_order() {
@@ -522,7 +515,7 @@ fn an_equal_write_is_a_no_op() {
 
 /// "| present, different | `attribute` / `field` | update |"
 /// "| present | remove | delete |"
-/// "| present | `set` (agreed) | the new value with the stored cell's kind; a no-op if
+/// "| present | `set` | the new value with the stored cell's kind; a no-op if
 /// type and payload are also unchanged, an update otherwise |"
 #[test]
 fn changes_index_like_a_direct_create() {
@@ -667,7 +660,7 @@ fn remove_deletes_present_cells_and_skips_missing_ones() {
     assert_eq!(state(&db, branch), before);
 }
 
-/// "| present | `set` (agreed) | the new value with the stored cell's kind; a no-op if
+/// "| present | `set` | the new value with the stored cell's kind; a no-op if
 /// type and payload are also unchanged, an update otherwise |"
 #[test]
 fn set_keeps_the_stored_kind() {
@@ -740,7 +733,7 @@ fn set_keeps_the_stored_kind() {
     );
 }
 
-/// "| missing | `set` (agreed) | **`CellNotFound { name }`**; the whole patch fails and
+/// "| missing | `set` | **`CellNotFound { name }`**; the whole patch fails and
 /// nothing is written |"
 #[test]
 fn a_recreated_record_has_none_of_the_old_cells_to_set() {
@@ -789,7 +782,7 @@ fn a_recreated_record_has_none_of_the_old_cells_to_set() {
     }
 }
 
-/// "| missing | `set` (agreed) | **`CellNotFound { name }`**; the whole patch fails and
+/// "| missing | `set` | **`CellNotFound { name }`**; the whole patch fails and
 /// nothing is written |"
 /// "The whole patch is one atomic branch operation."
 #[test]

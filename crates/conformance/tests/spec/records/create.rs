@@ -2,10 +2,6 @@
 //!
 //! Where the code breaks the spec, the test is `#[ignore]`d with the reason.
 //!
-//! Agreed changes the code already implements, tested as agreed:
-//! - the handle before admission: the spec says the implementations check reserved
-//!   keys before the handle; the code checks the handle first.
-//!
 //! Where the spec is stale or silent, so nothing here tests it:
 //! - Key modes: the spec has `RecordOp::create(budget).key(k)`, generated keys,
 //!   `KeyModeMismatch` and the `.key` given twice error; the code takes the key in
