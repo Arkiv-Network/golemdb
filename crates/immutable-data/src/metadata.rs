@@ -33,28 +33,29 @@ pub(crate) fn range_key(segment: u32, commit: u64) -> Vec<u8> {
 /// A segment's floor in a snapshot whose head is `head`: rows of commits before
 /// it may be pruned. 0 until raised; it never decreases or exceeds the head.
 pub fn floor(tx: &impl ReadTransaction, segment: u32, head: u64) -> StorageResult<u64> {
-    let floor = stored_floor(tx, segment)?;
+    let Some(bytes) = tx.get(FLOORS, &segment.to_be_bytes())? else {
+        return Ok(0);
+    };
+    let floor = u64::from_be_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| Error::Corrupt("invalid segment floor"))?,
+    );
     if floor > head {
         return Err(Error::Corrupt("segment floor exceeds published head"));
     }
     Ok(floor)
 }
 
-fn stored_floor(tx: &impl ReadTransaction, segment: u32) -> StorageResult<u64> {
-    let Some(bytes) = tx.get(FLOORS, &segment.to_be_bytes())? else {
-        return Ok(0);
-    };
-    Ok(u64::from_be_bytes(
-        bytes
-            .try_into()
-            .map_err(|_| Error::Corrupt("invalid segment floor"))?,
-    ))
-}
-
-/// Raise a segment's floor to `to`, never lowering it; `to` must not exceed the
-/// head being published. Returns the floor.
-pub fn raise_floor(tx: &mut impl WriteTransaction, segment: u32, to: u64) -> StorageResult<u64> {
-    let current = stored_floor(tx, segment)?;
+/// Raise a segment's floor to `to`, never lowering it; `to` must not exceed
+/// `head`, the head being published. Returns the floor.
+pub fn raise_floor(
+    tx: &mut impl WriteTransaction,
+    segment: u32,
+    to: u64,
+    head: u64,
+) -> StorageResult<u64> {
+    let current = floor(tx, segment, head)?;
     if to > current {
         tx.put(FLOORS, &segment.to_be_bytes(), &to.to_be_bytes())?;
     }

@@ -907,12 +907,18 @@ fn segment_floors_never_decrease_or_exceed_the_head() {
     let store = MemoryStore::new();
     let mut tx = store.begin_write().unwrap();
     assert_eq!(metadata::floor(&tx, 0, 0).unwrap(), 0);
-    assert_eq!(metadata::raise_floor(&mut tx, 0, 5).unwrap(), 5);
-    assert_eq!(metadata::raise_floor(&mut tx, 0, 3).unwrap(), 5);
+    assert_eq!(metadata::raise_floor(&mut tx, 0, 5, 5).unwrap(), 5);
+    assert_eq!(metadata::raise_floor(&mut tx, 0, 3, 5).unwrap(), 5);
     assert_eq!(metadata::floor(&tx, 0, 5).unwrap(), 5);
     assert_eq!(metadata::floor(&tx, 1, 9).unwrap(), 0);
     assert!(matches!(
         metadata::floor(&tx, 0, 4),
+        Err(ImmutableDataStorageError::Corrupt(
+            "segment floor exceeds published head"
+        ))
+    ));
+    assert!(matches!(
+        metadata::raise_floor(&mut tx, 0, 4, 4),
         Err(ImmutableDataStorageError::Corrupt(
             "segment floor exceeds published head"
         ))
@@ -995,7 +1001,7 @@ fn recovery_from_a_floor_deletes_pruned_files_and_keeps_ordinals() {
                 .unwrap();
         }
         storage.sync().unwrap();
-        metadata::raise_floor(&mut tx, 0, floor).unwrap();
+        metadata::raise_floor(&mut tx, 0, floor, head).unwrap();
         if pruned {
             metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
         }
@@ -1088,7 +1094,7 @@ fn reads_before_the_floor_are_refused_before_and_after_pruning() {
     // range as the last before the floor, then let recovery delete the files of
     // spans 0 and 4.
     let mut tx = db.begin_write().unwrap();
-    metadata::raise_floor(&mut tx, 0, floor).unwrap();
+    metadata::raise_floor(&mut tx, 0, floor, head).unwrap();
     metadata::prune(&mut tx, 0, floor, usize::MAX).unwrap();
     tx.commit().unwrap();
     drop(storage);
@@ -1162,7 +1168,7 @@ fn metadata_lookups_enforce_visibility_before_key_cleanup_finishes() {
     }
     metadata::record_commit_range(&mut tx, 0, 1, 0..2).unwrap();
     metadata::record_commit_range(&mut tx, 0, 2, 2..3).unwrap();
-    metadata::raise_floor(&mut tx, 0, 2).unwrap();
+    metadata::raise_floor(&mut tx, 0, 2, 2).unwrap();
     // The batch limit allows deletion of just one forward/reverse pair.
     assert_eq!(metadata::prune(&mut tx, 0, 2, 2).unwrap(), 2);
     tx.commit().unwrap();
@@ -1225,15 +1231,7 @@ fn deleting_pruned_files_refuses_older_snapshots_and_keeps_the_newest() {
     };
     assert_eq!(get(0).unwrap(), row(0));
     // Floor 13 puts every span before it; the newest file stays, unread.
-    let mut write = db.begin_write().unwrap();
-    metadata::raise_floor(&mut write, 0, 13).unwrap();
-    write.commit().unwrap();
-    assert_eq!(
-        storage
-            .delete_pruned_files(&db.begin_read().unwrap(), 13)
-            .unwrap(),
-        2
-    );
+    assert_eq!(storage.delete_pruned_files("events_v1", 13).unwrap(), 2);
     for (start, kept) in [(0, false), (4, false), (8, true)] {
         assert_eq!(path(dir.path(), start).exists(), kept);
     }

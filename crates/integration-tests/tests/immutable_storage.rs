@@ -307,7 +307,7 @@ fn opening_recovers_from_the_segment_floor() {
     };
     write_head(&mut tx, CommitId::new(4), &empty, &Keccak256Hasher).unwrap();
     // Floor 4 prunes commit 1's span (0..3).
-    metadata::raise_floor(&mut tx, 0, 4).unwrap();
+    metadata::raise_floor(&mut tx, 0, 4, 4).unwrap();
     tx.commit().unwrap();
     drop(files);
     let files = ImmutableDataStorage::open(config(), [9; 32], dir.path().join("files")).unwrap();
