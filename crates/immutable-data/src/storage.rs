@@ -143,24 +143,13 @@ impl ImmutableDataStorage {
         backend.sync()
     }
 
-    /// Delete each segment's files wholly before its floor in the published
-    /// snapshot `tx`, whose head is `head`, except its newest. Returns how many
-    /// were deleted.
-    pub fn delete_pruned_files(
-        &mut self,
-        tx: &impl ReadTransaction,
-        head: u64,
-    ) -> StorageResult<usize> {
-        let backend = self
-            .backend
+    /// Delete a segment's files wholly before `floor`, its published floor,
+    /// except its newest. Returns how many were deleted.
+    pub fn delete_pruned_files(&mut self, segment: &str, floor: u64) -> StorageResult<usize> {
+        self.backend
             .get_mut()
-            .map_err(|_| Error::Invalid("physical storage lock poisoned"))?;
-        let mut deleted = 0;
-        for segment in &self.catalogue.segments {
-            let floor = metadata::floor(tx, segment.id, head)?;
-            deleted += backend.delete_pruned_files(segment, floor)?;
-        }
-        Ok(deleted)
+            .map_err(|_| Error::Invalid("physical storage lock poisoned"))?
+            .delete_pruned_files(self.catalogue.segment(segment)?, floor)
     }
 
     /// Append one complete typed row. `commit` selects the file's commit span;

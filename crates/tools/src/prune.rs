@@ -25,7 +25,7 @@ use golemdb_branch::{BranchError, ROOTS};
 use golemdb_cells::{CellError, tables::CELL_TRIE};
 use golemdb_immutable_data::{
     ImmutableDataConfig, ImmutableDataConfigError, ImmutableDataStorage, ImmutableDataStorageError,
-    metadata,
+    StorageResult, metadata,
 };
 use golemdb_index::tables::INDEX_TRIE;
 use golemdb_merkle::{Blake3Hasher, HashAlgorithm, HashProvider, Keccak256Hasher, MerkleError};
@@ -249,7 +249,9 @@ fn prune_with<H: HashProvider>(
     // Safety net: catches a kept row deleted by mistake.
     verify_head(store, hasher)?;
     let files = match files {
-        Some(mut files) => files.delete_pruned_files(&store.begin_read()?, head)?,
+        Some(mut files) => (segments.iter())
+            .map(|segment| files.delete_pruned_files(&segment.name, segment.floor))
+            .sum::<StorageResult<usize>>()?,
         None => 0,
     };
     Ok(Report {
@@ -310,7 +312,7 @@ fn prune_segments(
             let cutoff = (pruner.config().segment_retention(&segment.name)).cutoff(head);
             let (mut floor, mut pruned) = (0, 0);
             drain(store, |tx| {
-                floor = metadata::raise_floor(tx, id, cutoff)?;
+                floor = metadata::raise_floor(tx, id, cutoff, head)?;
                 let rows = metadata::prune(tx, id, floor, batch)?;
                 pruned += rows as u64;
                 Ok(rows > 0)

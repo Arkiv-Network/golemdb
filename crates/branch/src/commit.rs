@@ -5,7 +5,7 @@ use std::{
 };
 
 use golemdb_immutable_data::{
-    ImmutableDataStorage, ImmutableDataStorageError as DataError, metadata,
+    ImmutableDataStorage, ImmutableDataStorageError as DataError, StorageResult, metadata,
 };
 use golemdb_merkle::HashProvider;
 use golemdb_pruning::{MAX_BATCH_ROWS, Pruner};
@@ -39,6 +39,7 @@ pub(crate) fn publish(
         return Err(BranchError::RecoveryRequired);
     }
     let mut tx = store.begin_write()?;
+    let mut floors = Vec::new();
     // Set once files may change.
     let mut before = None;
     let staging = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
@@ -48,7 +49,10 @@ pub(crate) fn publish(
         if head.commit_id != origin {
             return Err(BranchError::Conflict);
         }
-        stage(&mut tx, origin, sealed, hasher, pruner, segments)?;
+        stage(&mut tx, origin, sealed, hasher)?;
+        if let Some(pruner) = pruner {
+            floors = prune(&mut tx, pruner, sealed, segments)?;
+        }
         if let Some(writer) = writer.as_deref_mut() {
             before = Some(head);
             writer.recovery_required = true;
@@ -84,9 +88,7 @@ pub(crate) fn publish(
     let failure = match outcome {
         Ok(()) => {
             writer.recovery_required = false;
-            if pruner.is_some() {
-                delete_pruned_files(store, &mut writer.storage, sealed.commit_id);
-            }
+            delete_pruned_files(&mut writer.storage, &floors, sealed.commit_id);
             return Ok(sealed.commit_id);
         }
         Err(failure) => failure,
@@ -119,8 +121,6 @@ fn stage(
     origin: CommitId,
     sealed: &SealedCommit,
     hasher: &impl HashProvider,
-    pruner: Option<&Pruner>,
-    segments: &ImmutableSegments,
 ) -> Result<()> {
     for (table, rows) in &sealed.writes {
         // `rows` is in key order, and this commit's version keys sort last.
@@ -142,30 +142,40 @@ fn stage(
         state: sealed.cells.root,
         index: sealed.index.root,
     };
-    if let Some(pruner) = pruner {
-        let started = Instant::now();
-        let commit = sealed.commit_id.get();
-        let superseded = (sealed.cells.superseded.iter())
-            .chain(&sealed.index.superseded)
-            .map(|(table, key)| (*table, key.as_slice()));
-        pruner.register_tries(tx, commit, superseded)?;
-        pruner.sweep_tries(tx, commit)?;
-        pruner.sweep_history(tx, commit)?;
-        pruner.prune_commit_keyed_rows(tx, crate::ROOTS, commit)?;
-        for (name, segment) in segments.names_and_ids() {
-            let cutoff = pruner.config().segment_retention(name).cutoff(commit);
-            let floor = metadata::raise_floor(tx, segment, cutoff)?;
-            metadata::prune(tx, segment, floor, MAX_BATCH_ROWS)?;
-        }
-        tracing::info!(
-            commit_id = commit,
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "pruning staged"
-        );
-    }
     // Publishes `origin + 1`, the commit seal wrote these rows under.
     advance_head(tx, origin, &roots, hasher)?;
     Ok(())
+}
+
+/// Prune what `sealed` moves out of retention. Returns each immutable segment's floor.
+fn prune<'a>(
+    tx: &mut impl WriteTransaction,
+    pruner: &Pruner,
+    sealed: &SealedCommit,
+    segments: &'a ImmutableSegments,
+) -> Result<Vec<(&'a str, u64)>> {
+    let started = Instant::now();
+    let commit = sealed.commit_id.get();
+    let superseded = (sealed.cells.superseded.iter())
+        .chain(&sealed.index.superseded)
+        .map(|(table, key)| (*table, key.as_slice()));
+    pruner.register_tries(tx, commit, superseded)?;
+    pruner.sweep_tries(tx, commit)?;
+    pruner.sweep_history(tx, commit)?;
+    pruner.prune_commit_keyed_rows(tx, crate::ROOTS, commit)?;
+    let mut floors = Vec::new();
+    for (name, segment) in segments.names_and_ids() {
+        let cutoff = pruner.config().segment_retention(name).cutoff(commit);
+        let floor = metadata::raise_floor(tx, segment, cutoff, commit)?;
+        metadata::prune(tx, segment, floor, MAX_BATCH_ROWS)?;
+        floors.push((name, floor));
+    }
+    tracing::info!(
+        commit_id = commit,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "pruning staged"
+    );
+    Ok(floors)
 }
 
 /// Append staged rows, bind their keys and record their ranges, then sync.
@@ -220,15 +230,14 @@ fn append(
 /// Delete files before each segment's published floor. Failures are only
 /// logged: files they leave wait at most for the next span or reopen.
 fn delete_pruned_files(
-    store: &impl Store,
     storage: &mut ImmutableDataStorage,
+    floors: &[(&str, u64)],
     commit_id: CommitId,
 ) {
     let started = Instant::now();
-    let deleted = store
-        .begin_read()
-        .map_err(BranchError::from)
-        .and_then(|tx| Ok(storage.delete_pruned_files(&tx, commit_id.get())?));
+    let deleted = (floors.iter())
+        .map(|&(segment, floor)| storage.delete_pruned_files(segment, floor))
+        .sum::<StorageResult<usize>>();
     match deleted {
         Ok(0) => {}
         Ok(files) => tracing::info!(
