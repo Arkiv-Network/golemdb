@@ -62,6 +62,33 @@ fn configured_map_ceiling_is_applied() {
     assert_eq!(map_size(&db), 64 * MIB);
 }
 
+/// Whether MDBX reuses the most recently freed pages first.
+fn liforeclaim(db: &MdbxStore) -> bool {
+    let mut flags = 0;
+    // SAFETY: the environment is open and outlives this read-only query.
+    let rc = unsafe { mdbx_sys::mdbx_env_get_flags(db.inner.ptr().0, &mut flags) };
+    assert_eq!(rc, 0);
+    flags & mdbx_sys::MDBX_LIFORECLAIM != 0
+}
+
+#[test]
+fn liforeclaim_is_off_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MdbxStore::open(dir.path()).unwrap();
+    assert!(!liforeclaim(&db));
+}
+
+#[test]
+fn configured_liforeclaim_is_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = MdbxOptions {
+        liforeclaim: true,
+        ..Default::default()
+    };
+    let db = MdbxStore::open_with_options(dir.path(), options).unwrap();
+    assert!(liforeclaim(&db));
+}
+
 /// The storage stats MDBX reports for this database.
 fn stats(db: &MdbxStore) -> StoreStats {
     db.stats().unwrap().unwrap()
